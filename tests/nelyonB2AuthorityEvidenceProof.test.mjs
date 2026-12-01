@@ -24,6 +24,7 @@ test('reviewed OCI index, amd64 manifest and image config remain distinct immuta
   assert.match(preparation, /imageMetadata\.Os !== 'linux'.*imageMetadata\.Architecture !== 'amd64'/su);
   assert.match(preparation, /RepoDigests\.includes\(REVIEWED_POSTGRES_IMAGE\)/u);
   assert.match(preparation, /input\.archiveFormat === 'oci'/u);
+  assert.match(preparation, /input\.archiveFormat === 'oci-platform'/u);
   assert.match(preparation, /input\.archiveFormat === 'docker-legacy'/u);
   assert.match(preparation, /const diffIds = config\.rootfs\?\.diff_ids/u);
   assert.match(preparation, /imageMetadata\.RootFS\.Layers.*diffIds/su);
@@ -106,7 +107,7 @@ test('real pg_cron evidence binds the exact extension, hosted role, image and da
     'the config identity must come from a portable exact local archive, not Docker image inspect .Id');
   assert.doesNotMatch(cronProof, /'image',\s*'save',\s*'--platform'/u);
   assert.doesNotMatch(cronProof, /'image',\s*'inspect',\s*'--platform'/u);
-  assert.match(cronProof, /archiveFormat:\s*hasOciLayout\s*\?\s*'oci'\s*:\s*'docker-legacy'/u);
+  assert.match(cronProof, /hasReviewedIndexBlob\s*\?\s*'oci'\s*:\s*'oci-platform'/u);
   assert.match(cronProof, /unsafe or duplicate reviewed image archive entry/u);
   assert.doesNotMatch(cronProof, /imageId\s*=\s*imageMetadata\.Id/u,
     'Docker 29 may expose the index or platform manifest through .Id, so .Id is not a config identity');
@@ -138,7 +139,7 @@ test('catalog proof authority mode is portable and bound to the same reviewed im
     'catalog config identity must come from the portable exact local archive');
   assert.doesNotMatch(catalogProof, /'image',\s*'save',\s*'--platform'/u);
   assert.doesNotMatch(catalogProof, /'image',\s*'inspect',\s*'--platform'/u);
-  assert.match(catalogProof, /archiveFormat:\s*hasOciLayout\s*\?\s*'oci'\s*:\s*'docker-legacy'/u);
+  assert.match(catalogProof, /hasReviewedIndexBlob\s*\?\s*'oci'\s*:\s*'oci-platform'/u);
   assert.match(catalogProof, /unsafe or duplicate reviewed image archive entry/u);
   assert.doesNotMatch(catalogProof, /imageId\s*=\s*imageMetadata\.Id/u,
     'catalog evidence cannot treat Docker image inspect .Id as the config digest');
@@ -154,6 +155,10 @@ test('catalog proof authority mode is portable and bound to the same reviewed im
     'catalog proof must not execute a Docker shim found through PATH');
   assert.doesNotMatch(catalogProof, /supabase\/postgres:(?!@)/u,
     'catalog proof cannot fall back to a mutable image tag');
+  assert.match(catalogProof, /rmSync\(cluster,\{recursive:true,force:true,maxRetries:10,retryDelay:100\}\)/u,
+    'cleanup must remain idempotent when an empty disposable cluster directory was already removed');
+  assert.match(catalogProof, /rmSync\(scratch,\{recursive:true,force:true,maxRetries:10,retryDelay:100\}\)/u,
+    'cleanup must remain idempotent while retaining the exact verified scratch boundary');
 });
 
 test('reviewed proof child environment rejects preload and package-manager hooks', () => {
