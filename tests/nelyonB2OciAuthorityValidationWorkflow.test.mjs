@@ -19,6 +19,7 @@ const expectedPaths = [
   'scripts/nelyon-private-authority-issuer.mjs',
   'scripts/nelyon-private-authority-provider.mjs',
   'scripts/nelyon-private-authority-runtime.mjs',
+  'scripts/nelyon-production-snapshot-adapter.mjs',
   'scripts/prove-web-control-centers-b2-disposable.mjs',
   'scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs',
   'tests/nelyonB2AuthorityEvidenceProof.test.mjs',
@@ -37,6 +38,7 @@ const expectedPaths = [
   'tests/nelyonPrivateAuthorityProvider.test.mjs',
   'tests/nelyonPrivateAuthorityRuntime.test.mjs',
   'tests/nelyonPrivateAuthorityWorkflow.test.mjs',
+  'tests/nelyonProductionSnapshotAdapter.test.mjs',
 ];
 
 const step = (job, name) => {
@@ -125,10 +127,14 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
     'node --test --test-name-pattern="owner approval" tests/nelyonB2AuthorityIssuer.test.mjs');
   const install = step(job, 'Install exact dependencies without scripts');
   const pooler = step(job, 'Run protected pooler fallback regressions');
+  const health = step(job, 'Run bounded snapshot health regressions');
   assert.equal(install.run, 'npm ci --ignore-scripts --no-audit --no-fund');
   const transport = step(job, 'Run protected provider and probe regressions');
   const issuance = step(job, 'Run protected issuance diagnostics');
   assert.ok(job.steps.indexOf(install) < job.steps.indexOf(pooler));
+  assert.ok(job.steps.indexOf(install) < job.steps.indexOf(health));
+  assert.equal(health.run,
+    'node --test --test-name-pattern="health|B2 pre capture" tests/nelyonProductionSnapshotAdapter.test.mjs');
   assert.ok(job.steps.indexOf(pooler) < job.steps.indexOf(transport));
   assert.ok(job.steps.indexOf(transport) < job.steps.indexOf(issuance));
   assert.deepEqual(transport.env, {

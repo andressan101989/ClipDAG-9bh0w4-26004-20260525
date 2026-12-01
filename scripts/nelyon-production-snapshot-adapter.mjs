@@ -668,6 +668,9 @@ const PRODUCTION_PROJECT_REF = 'aewwdlvbwpczqyvkwvvj';
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const GET_TIMEOUT_MS = 15_000;
 const SQL_TIMEOUT_MS = 60_000;
+const HEALTH_MAX_ATTEMPTS = 3;
+const HEALTH_RETRY_DELAY_MS = 1_000;
+const defaultHealthRetryWait = delayMs => new Promise(resolve => setTimeout(resolve, delayMs));
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
 const GIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const AUTHORITY_OBSERVATION_REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
@@ -5306,8 +5309,8 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
     fail('INVALID_SNAPSHOT_IDENTITY', 'snapshot adapter or query identity has drifted');
   }
   const base = `/v1/projects/${PRODUCTION_PROJECT_REF}`;
+  const healthRequest = ['GET', `${base}/health?services=${REQUIRED_HEALTH_SERVICES.join(',')}`, 200];
   const expectedRequests = [
-    ['GET', `${base}/health?services=${REQUIRED_HEALTH_SERVICES.join(',')}`, 200],
     ['GET', `${base}/database/migrations`, 200],
     ['GET', `${base}/functions`, 200],
     ['GET', `${base}/advisors/security`, 200],
@@ -5333,14 +5336,20 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
   if (b2DatabaseFunctions) expectedRequests.push(['POST', `${base}/database/query/read-only`, 201]);
   if (b2 && phase === 'pre') expectedRequests.push(['POST', `${base}/database/query/read-only`, 201]);
   if (b2DatabaseRelations) expectedRequests.push(['POST', `${base}/database/query/read-only`, 201]);
-  if (!Array.isArray(evidence.requests) || evidence.requests.length !== expectedRequests.length
+  const healthRequestCount = Array.isArray(evidence.requests)
+    ? evidence.requests.length - expectedRequests.length
+    : 0;
+  const completeExpectedRequests = healthRequestCount >= 1 && healthRequestCount <= HEALTH_MAX_ATTEMPTS
+    ? [...Array.from({ length: healthRequestCount }, () => healthRequest), ...expectedRequests]
+    : [];
+  if (!Array.isArray(evidence.requests) || completeExpectedRequests.length !== evidence.requests.length
     || evidence.requests.some((receipt, index) => {
       try {
         exactKeys(receipt, ['method', 'path', 'response_sha256', 'status'], 'INVALID_SNAPSHOT');
       } catch {
         return true;
       }
-      const [method, path, status] = expectedRequests[index];
+      const [method, path, status] = completeExpectedRequests[index];
       return receipt.method !== method || receipt.path !== path || receipt.status !== status
         || !HASH_PATTERN.test(receipt.response_sha256 ?? '');
     })) {
@@ -6537,15 +6546,22 @@ function singleSnapshot(body, validator, label) {
   return validator(body[0].snapshot);
 }
 
-function normalizeHealth(body) {
+function inspectHealth(body) {
   if (!Array.isArray(body)) fail('INVALID_REMOTE_INVENTORY', 'health inventory is invalid');
   const services = body.map(item => ({ healthy: item?.healthy, name: item?.name, status: item?.status }))
     .sort((a, b) => String(a.name).localeCompare(String(b.name)));
   if (canonicalJson(services.map(item => item.name)) !== canonicalJson(REQUIRED_HEALTH_SERVICES)
     || new Set(services.map(item => item.name)).size !== REQUIRED_HEALTH_SERVICES.length
-    || services.some(item => item.healthy !== true || item.status !== 'ACTIVE_HEALTHY')) {
-    fail('UNHEALTHY_REMOTE_PROJECT', 'one or more required services are unhealthy');
+    || services.some(item => typeof item.healthy !== 'boolean'
+      || typeof item.status !== 'string' || item.status.length === 0)) {
+    fail('INVALID_REMOTE_INVENTORY', 'health inventory shape is invalid');
   }
+  return { services, healthy: services.every(item => item.healthy === true && item.status === 'ACTIVE_HEALTHY') };
+}
+
+function normalizeHealth(body) {
+  const { services, healthy } = inspectHealth(body);
+  if (!healthy) fail('UNHEALTHY_REMOTE_PROJECT', 'one or more required services are unhealthy');
   return { complete: true, status: 'ACTIVE_HEALTHY', services };
 }
 
@@ -7944,6 +7960,7 @@ async function captureLegacyProductionSnapshot({
   observedAt = new Date().toISOString(),
   adapterSourceSha256,
   authorityContext,
+  healthRetryWait = defaultHealthRetryWait,
 }) {
   const identity = validateIdentity({ phase, policy, request, manifest, token, observedAt, adapterSourceSha256 });
   const validateStage = authorityContext
@@ -7952,7 +7969,9 @@ async function captureLegacyProductionSnapshot({
   const validateAsyncStage = authorityContext
     ? (category, operation) => b2SnapshotCaptureAsyncStage(phase, category, operation)
     : async (_category, operation) => operation();
-  if (typeof fetchImpl !== 'function') fail('INVALID_TRANSPORT', 'fetch implementation is unavailable');
+  if (typeof fetchImpl !== 'function' || typeof healthRetryWait !== 'function') {
+    fail('INVALID_TRANSPORT', 'fetch implementation or health retry wait is unavailable');
+  }
   assertReadOnlySql(FINANCE_SNAPSHOT_SQL);
   assertReadOnlySql(CRON_SNAPSHOT_SQL);
   assertReadOnlySql(RPC_SECURITY_ATTESTATION_SQL);
@@ -7984,7 +8003,21 @@ async function captureLegacyProductionSnapshot({
     calls.push(result.receipt);
     return result.body;
   };
-  const healthBody = await get(`${base}/health?services=${REQUIRED_HEALTH_SERVICES.join(',')}`, 'project health');
+  const healthPath = `${base}/health?services=${REQUIRED_HEALTH_SERVICES.join(',')}`;
+  let health;
+  for (let attempt = 1; attempt <= HEALTH_MAX_ATTEMPTS; attempt += 1) {
+    const healthBody = await get(healthPath, 'project health');
+    const sample = validateStage('HEALTH_NORMALIZATION', () => inspectHealth(healthBody));
+    if (sample.healthy) {
+      health = { complete: true, status: 'ACTIVE_HEALTHY', services: sample.services };
+      break;
+    }
+    if (attempt === HEALTH_MAX_ATTEMPTS) {
+      validateStage('HEALTH_NORMALIZATION', () => normalizeHealth(healthBody));
+    }
+    await healthRetryWait(HEALTH_RETRY_DELAY_MS);
+  }
+  if (!health) fail('UNHEALTHY_REMOTE_PROJECT', 'project health did not stabilize');
   const migrationsBody = await get(`${base}/database/migrations`, 'migration inventory');
   const migrations = validateStage('MIGRATION_NORMALIZATION', () => normalizeMigrations(migrationsBody));
   const storiesRequirement = storiesB1StateRequirement(policy, manifest, phase, { request, migrations });
@@ -8141,7 +8174,7 @@ async function captureLegacyProductionSnapshot({
       ],
     },
     observed_at: new Date(observedAt).toISOString(),
-    health: validateStage('HEALTH_NORMALIZATION', () => normalizeHealth(healthBody)),
+    health,
     backup: validateStage('BACKUP_NORMALIZATION', () =>
       selectRecentCompletedBackup(backupsBody, observedAt, policy.supabase.backup)),
     migrations,

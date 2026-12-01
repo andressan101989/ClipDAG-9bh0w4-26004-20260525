@@ -3946,6 +3946,92 @@ test('health evidence requires the exact documented service set with healthy=tru
   }), /UNHEALTHY_REMOTE_PROJECT|INVALID_REMOTE_INVENTORY/);
 });
 
+test('health capture retries one exact transient sample before reading unrelated state', async () => {
+  const adapter = await loadAdapter();
+  const calls = [];
+  const waits = [];
+  let healthReads = 0;
+  const baseFetch = successfulFetch(calls);
+  const fetchImpl = async (url, options = {}) => {
+    if (new URL(url).pathname.endsWith('/health')) {
+      calls.push({ url: String(url), options });
+      healthReads += 1;
+      return jsonResponse(healthReads === 1
+        ? healthyServices().map(item => item.name === 'storage'
+          ? { ...item, healthy: false, status: 'COMING_UP' }
+          : item)
+        : healthyServices());
+    }
+    assert.equal(healthReads, 2, 'no unrelated state may be read before health stabilizes');
+    return baseFetch(url, options);
+  };
+  const result = await adapter.captureProductionSnapshot({
+    phase: 'pre', policy, request: request(), manifest: manifest(),
+    token: 'private-read-token', fetchImpl,
+    healthRetryWait: async delayMs => { waits.push(delayMs); },
+    observedAt: '2026-10-12T12:00:01.000Z', adapterSourceSha256: '6'.repeat(64),
+  });
+  assert.equal(result.health.status, 'ACTIVE_HEALTHY');
+  assert.equal(healthReads, 2);
+  assert.deepEqual(waits, [1_000]);
+  assert.equal(result.requests.filter(receipt => receipt.path.includes('/health?services=')).length, 2);
+});
+
+test('health capture exhausts bounded transient samples before any unrelated read', async () => {
+  const adapter = await loadAdapter();
+  let healthReads = 0;
+  let unrelatedReads = 0;
+  const waits = [];
+  const transient = healthyServices().map(item => item.name === 'storage'
+    ? { ...item, healthy: false, status: 'COMING_UP' }
+    : item);
+  await assert.rejects(adapter.captureProductionSnapshot({
+    phase: 'pre', policy, request: request(), manifest: manifest(), token: 'private-read-token',
+    fetchImpl: async url => {
+      if (new URL(url).pathname.endsWith('/health')) {
+        healthReads += 1;
+        return jsonResponse(transient);
+      }
+      unrelatedReads += 1;
+      return jsonResponse({});
+    },
+    healthRetryWait: async delayMs => { waits.push(delayMs); },
+    observedAt: '2026-10-12T12:00:01.000Z', adapterSourceSha256: '6'.repeat(64),
+  }), /UNHEALTHY_REMOTE_PROJECT/);
+  assert.equal(healthReads, 3);
+  assert.equal(unrelatedReads, 0);
+  assert.deepEqual(waits, [1_000, 1_000]);
+});
+
+test('health capture rejects malformed or duplicate inventory without retry', async t => {
+  const adapter = await loadAdapter();
+  const malformedSamples = [
+    healthyServices().map(item => item.name === 'storage' ? { ...item, name: 'db' } : item),
+    healthyServices().map(item => item.name === 'storage' ? { ...item, healthy: 'true' } : item),
+  ];
+  for (const [index, health] of malformedSamples.entries()) await t.test(`malformed sample ${index + 1}`, async () => {
+    let healthReads = 0;
+    let unrelatedReads = 0;
+    let waits = 0;
+    await assert.rejects(adapter.captureProductionSnapshot({
+      phase: 'pre', policy, request: request(), manifest: manifest(), token: 'private-read-token',
+      fetchImpl: async url => {
+        if (new URL(url).pathname.endsWith('/health')) {
+          healthReads += 1;
+          return jsonResponse(health);
+        }
+        unrelatedReads += 1;
+        return jsonResponse({});
+      },
+      healthRetryWait: async () => { waits += 1; },
+      observedAt: '2026-10-12T12:00:01.000Z', adapterSourceSha256: '6'.repeat(64),
+    }), /INVALID_REMOTE_INVENTORY/);
+    assert.equal(healthReads, 1);
+    assert.equal(unrelatedReads, 0);
+    assert.equal(waits, 0);
+  });
+});
+
 test('adapter uses only fixed documented read-only endpoints and produces sanitized bound evidence', async () => {
   const adapter = await loadAdapter();
   const calls = [];
@@ -4100,6 +4186,25 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
     return successfulFetch([], { functions: preFunctionRows })(url, options);
   };
   const pre = await adapter.captureProductionSnapshot({ ...args, authorityContext, requestedAt: at, fetchImpl: preFetch });
+  await t.test('protected pre-capture stabilizes one exact transient health sample', async () => {
+    let healthReads = 0;
+    const fetchImpl = async (url, options) => {
+      if (new URL(url).pathname.endsWith('/health')) {
+        healthReads += 1;
+        return jsonResponse(healthReads === 1
+          ? healthyServices().map(item => item.name === 'storage'
+            ? { ...item, healthy: false, status: 'COMING_UP' }
+            : item)
+          : healthyServices());
+      }
+      return preFetch(url, options);
+    };
+    const actual = await adapter.captureProductionSnapshot({ ...args, authorityContext, requestedAt: at,
+      fetchImpl, healthRetryWait: async () => {} });
+    assert.equal(healthReads, 2);
+    assert.equal(actual.health.status, 'ACTIVE_HEALTHY');
+    assert.equal(actual.requests.filter(receipt => receipt.path.includes('/health?services=')).length, 2);
+  });
   for (const variant of ['metadata', 'native subclass']) await t.test(`native Response ${variant} preserves successful capture`, async () => {
     class SnapshotResponse extends Response {}
     const fetchImpl = async (url, options) => {
@@ -4169,6 +4274,22 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
     ['Premium state', successfulFetch([], { premiumState: {} }), 'PREMIUM_STATE_NORMALIZATION'],
   ]) await t.test(`trusted ${name} validation exposes only its fixed stage`, () => captureFailure(fetchImpl,
     { phase: 'PRE_SNAPSHOT_CAPTURE', category }));
+  await t.test('persistent exact transient health remains fail-closed at its protected stage', async () => {
+    let healthReads = 0;
+    const transient = healthyServices().map(item => item.name === 'storage'
+      ? { ...item, healthy: false, status: 'COMING_UP' }
+      : item);
+    await captureFailure(async (url, options) => {
+      if (new URL(url).pathname.endsWith('/health')) {
+        healthReads += 1;
+        return jsonResponse(transient);
+      }
+      return preFetch(url, options);
+    }, { phase: 'PRE_SNAPSHOT_CAPTURE', category: 'HEALTH_NORMALIZATION' }, {
+      healthRetryWait: async () => {},
+    });
+    assert.equal(healthReads, 3);
+  });
   const failedStage = new Error('DIAGNOSTIC_SECRET_SENTINEL');
   const requestQuery = options => options?.body ? JSON.parse(options.body).query : '';
   await t.test('generic finance read failure exposes only its fixed stage', () => captureFailure(
