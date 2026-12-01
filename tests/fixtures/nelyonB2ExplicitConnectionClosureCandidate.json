@@ -25,7 +25,7 @@
       },
       {
         "path": "scripts/nelyon-b2-authority-preparation.mjs",
-        "sha256": "6e405496e9c35c142d9341fbbed0fa31696a46abfa9928e6fffb6282a96c4acc"
+        "sha256": "67ffed265fa6f16d13f815bed60d58c1f5fcd0de7427ce75649c47a948e743cc"
       },
       {
         "path": "scripts/nelyon-b2-explicit-connection.mjs",
@@ -85,11 +85,11 @@
       },
       {
         "path": "scripts/prove-web-control-centers-b2-disposable.mjs",
-        "sha256": "11bad2f12441fcc525faf6a4b1191fae9805dbfae524b73870f757a8977d5730"
+        "sha256": "39c113e7e49f7318910395f6c2531c8924be858dafa1d8ad898bb71a4df0a162"
       },
       {
         "path": "scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs",
-        "sha256": "8856b435971b2a0553ef987cbef2bf90c61d41b1cf8bed46f885c8d45804c200"
+        "sha256": "39a270eff21f829b18001e3f0ce6d5f914f82d3f68fd689f9755b6923ee58b93"
       },
       {
         "path": "shared/web-deployment/publicSupabaseBuildEnv.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "ef8269eb5a4b7f0786d85fb7e3877dd957967abf7d2471895f5d00f4df05a048"
+    "closure_sha256": "365965be67b77c997bf9cd63af7a1f33a5978a770aa89a2511b7a2caf7af0f51"
   },
   "proposed_members": [
     {
