@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { sanitizeB2ReviewedProofEnvironment } from '../scripts/nelyon-b2-authority-preparation.mjs';
+import {
+  sanitizeB2ReviewedProofEnvironment,
+  verifyB2ReviewedOciLayerIdentity,
+} from '../scripts/nelyon-b2-authority-preparation.mjs';
 
 const catalogProof = readFileSync(new URL('../scripts/prove-web-control-centers-b2-disposable.mjs', import.meta.url), 'utf8');
 const cronProof = readFileSync(new URL('../scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs', import.meta.url), 'utf8');
@@ -32,6 +35,71 @@ test('reviewed OCI index, amd64 manifest and image config remain distinct immuta
   assert.match(preparation, /bytes\.length !== expectedBytes.*sha256\(bytes\).*expectedDigest/su);
   assert.doesNotMatch(preparation, /imageMetadata\.Descriptor/u,
     'classic Docker stores do not expose Descriptor and must remain supported');
+});
+
+test('portable OCI archive readers bind the local manifest and every referenced layer', () => {
+  assert.match(preparation,
+    /input\.archiveFormat === 'oci-platform'[\s\S]*exactReviewedJsonBytes\(\s*input\.platformManifestJson,\s*layoutDescriptor\.digest,\s*layoutDescriptor\.size/su,
+  'a Docker-local OCI manifest must be verified against its own layout descriptor');
+  for (const proof of [catalogProof, cronProof]) {
+    assert.match(proof, /imageLayoutVersion\s*!==\s*'1\.0\.0'/u,
+      'oci-layout must be parsed and version checked');
+    assert.match(proof,
+      /const layoutManifestPath\s*=\s*`blobs\/sha256\/\$\{layoutDescriptor\.digest\.slice\(7\)\}`/u,
+    'the local manifest path must come from the verified layout descriptor');
+    assert.match(proof, /const verifyArchiveBlob\s*=\s*descriptor\s*=>/u,
+      'archive descriptors must be checked against exact blob bytes');
+    assert.match(proof,
+      /for\s*\(const \[index, layer\] of platformManifest\.layers\.entries\(\)\)[\s\S]*verifyArchiveBlobStream\(layer, diffIds\[index\]\)/u,
+    'every referenced OCI layer must be streamed and checked against its ordered config DiffID');
+    assert.match(proof, /createGunzip\(\)/u,
+      'compressed OCI layers must be streamed through gzip before DiffID comparison');
+  }
+});
+
+test('portable OCI layers remain bound to exact config diff IDs', () => {
+  const descriptor = {
+    mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+    digest: `sha256:${'1'.repeat(64)}`,
+    size: 123,
+  };
+  const proof = {
+    descriptor,
+    compressedBytes: 123,
+    compressedSha256: descriptor.digest,
+    expectedDiffId: `sha256:${'2'.repeat(64)}`,
+    uncompressedSha256: `sha256:${'2'.repeat(64)}`,
+  };
+  assert.equal(verifyB2ReviewedOciLayerIdentity(proof), true);
+  assert.throws(() => verifyB2ReviewedOciLayerIdentity({
+    ...proof,
+    uncompressedSha256: `sha256:${'3'.repeat(64)}`,
+  }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
+  assert.throws(() => verifyB2ReviewedOciLayerIdentity({
+    ...proof,
+    compressedSha256: proof.expectedDiffId,
+  }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
+
+  const tarDiffId = `sha256:${'4'.repeat(64)}`;
+  const tarProof = {
+    descriptor: {
+      mediaType: 'application/vnd.oci.image.layer.v1.tar',
+      digest: tarDiffId,
+      size: 456,
+    },
+    compressedBytes: 456,
+    compressedSha256: tarDiffId,
+    expectedDiffId: tarDiffId,
+    uncompressedSha256: tarDiffId,
+  };
+  assert.equal(verifyB2ReviewedOciLayerIdentity(tarProof), true);
+  for (const mutation of [
+    { expectedDiffId: `sha256:${'5'.repeat(64)}` },
+    { compressedBytes: 455 },
+    { compressedSha256: `sha256:${'6'.repeat(64)}` },
+    { descriptor: { ...tarProof.descriptor, mediaType: 'application/octet-stream' } },
+  ]) assert.throws(() => verifyB2ReviewedOciLayerIdentity({ ...tarProof, ...mutation }),
+    error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
 });
 
 test('PG17 catalog evidence is branded as a component and excludes every synthetic cron row', () => {
@@ -107,7 +175,8 @@ test('real pg_cron evidence binds the exact extension, hosted role, image and da
     'the config identity must come from a portable exact local archive, not Docker image inspect .Id');
   assert.doesNotMatch(cronProof, /'image',\s*'save',\s*'--platform'/u);
   assert.doesNotMatch(cronProof, /'image',\s*'inspect',\s*'--platform'/u);
-  assert.match(cronProof, /hasReviewedIndexBlob\s*\?\s*'oci'\s*:\s*'oci-platform'/u);
+  assert.match(cronProof,
+    /layoutDescriptor\.digest\s*===\s*expectedImageIndexDigest\s*\?\s*'oci'\s*:\s*'oci-platform'/u);
   assert.match(cronProof, /unsafe or duplicate reviewed image archive entry/u);
   assert.doesNotMatch(cronProof, /imageId\s*=\s*imageMetadata\.Id/u,
     'Docker 29 may expose the index or platform manifest through .Id, so .Id is not a config identity');
@@ -139,7 +208,8 @@ test('catalog proof authority mode is portable and bound to the same reviewed im
     'catalog config identity must come from the portable exact local archive');
   assert.doesNotMatch(catalogProof, /'image',\s*'save',\s*'--platform'/u);
   assert.doesNotMatch(catalogProof, /'image',\s*'inspect',\s*'--platform'/u);
-  assert.match(catalogProof, /hasReviewedIndexBlob\s*\?\s*'oci'\s*:\s*'oci-platform'/u);
+  assert.match(catalogProof,
+    /layoutDescriptor\.digest\s*===\s*expectedImageIndexDigest\s*\?\s*'oci'\s*:\s*'oci-platform'/u);
   assert.match(catalogProof, /unsafe or duplicate reviewed image archive entry/u);
   assert.doesNotMatch(catalogProof, /imageId\s*=\s*imageMetadata\.Id/u,
     'catalog evidence cannot treat Docker image inspect .Id as the config digest');
