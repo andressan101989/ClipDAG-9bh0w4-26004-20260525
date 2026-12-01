@@ -242,7 +242,7 @@ test('Docker 28 classic archives stream DiffID paths while descriptor archives r
   }), true);
 
   for (const invalid of [
-    { ...classicInput, archiveEntries: [] },
+    { ...classicInput, archiveEntries: [compressedPath] },
     { ...classicInput, record: { ...classicRecord, Layers: [compressedPath] }, archiveEntries: [compressedPath] },
     { ...classicInput, record: { ...classicRecord, LayerSources: { [classicDiffId]: { ...remoteDescriptor, size: 18 } } } },
   ]) assert.throws(() => resolveB2ReviewedOciArchiveLayer(invalid),
