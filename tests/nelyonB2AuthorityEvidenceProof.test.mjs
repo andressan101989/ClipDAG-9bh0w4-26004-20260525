@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
   sanitizeB2ReviewedProofEnvironment,
+  resolveB2ReviewedOciArchiveLayer,
+  verifyB2ReviewedOciArchiveLayerBytes,
   verifyB2ReviewedOciDockerManifestRecord,
   verifyB2ReviewedOciLayerIdentity,
 } from '../scripts/nelyon-b2-authority-preparation.mjs';
+
+const hash = value => `sha256:${createHash('sha256').update(value).digest('hex')}`;
 
 const catalogProof = readFileSync(new URL('../scripts/prove-web-control-centers-b2-disposable.mjs', import.meta.url), 'utf8');
 const cronProof = readFileSync(new URL('../scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs', import.meta.url), 'utf8');
@@ -51,8 +56,13 @@ test('portable OCI archive readers bind the local manifest and every referenced 
     assert.match(proof, /const verifyArchiveBlob\s*=\s*descriptor\s*=>/u,
       'archive descriptors must be checked against exact blob bytes');
     assert.match(proof,
-      /for\s*\(const \[index, layer\] of platformManifest\.layers\.entries\(\)\)[\s\S]*verifyArchiveBlobStream\(layer, diffIds\[index\]\)/u,
-    'every referenced OCI layer must be streamed and checked against its ordered config DiffID');
+      /const verifyArchiveBlobStream\s*=\s*layerInput\s*=>\s*\{\s*const selection\s*=\s*resolveB2ReviewedOciArchiveLayer\(layerInput\)/u,
+    'streaming must resolve the exact local archive layer');
+    assert.match(proof,
+      /const dockerManifestJson\s*=\s*readEntry\('manifest\.json'\)[\s\S]*await verifyArchiveBlobStream\(\{\s*record:\s*dockerManifest\[0\]/u,
+    'manifest.json must be parsed and supplied before streaming');
+    assert.doesNotMatch(proof, /verifyArchiveBlobStream\(layer, diffIds\[index\]\)/u,
+      'readers must not assume the remote descriptor digest is the local Docker archive path');
     assert.match(proof, /createGunzip\(\)/u,
       'compressed OCI layers must be streamed through gzip before DiffID comparison');
   }
@@ -156,6 +166,95 @@ test('Docker 28 LayerSources remain exactly bound to OCI descriptors and config 
     assert.throws(() => verifyB2ReviewedOciDockerManifestRecord({ ...proof, record: changed }),
       error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
   }
+});
+
+test('Docker 28 classic archives stream DiffID paths while descriptor archives retain gzip identity', () => {
+  const classicBytes = Buffer.from('classic-moby-uncompressed-layer-tar', 'utf8');
+  const classicDiffId = hash(classicBytes);
+  const remoteDescriptor = {
+    mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+    digest: `sha256:${'c'.repeat(64)}`,
+    size: 17,
+  };
+  const classicPath = `blobs/sha256/${classicDiffId.slice(7)}`;
+  const compressedPath = `blobs/sha256/${remoteDescriptor.digest.slice(7)}`;
+  const classicRecord = {
+    Config: `blobs/sha256/${reviewedImageId.slice(7)}`,
+    RepoTags: null,
+    Layers: [classicPath],
+    LayerSources: { [classicDiffId]: remoteDescriptor },
+  };
+  const classicInput = {
+    record: classicRecord,
+    diffIds: [classicDiffId],
+    platformLayers: [remoteDescriptor],
+    index: 0,
+    archiveEntries: [classicPath],
+  };
+  const classicSelection = resolveB2ReviewedOciArchiveLayer(classicInput);
+  assert.deepEqual(classicSelection, {
+    path: classicPath,
+    storage: 'diff-id-tar',
+    descriptor: remoteDescriptor,
+    expectedDiffId: classicDiffId,
+  });
+  assert.notEqual(classicSelection.path, compressedPath);
+  assert.equal(classicInput.archiveEntries.includes(compressedPath), false,
+    'a classic Moby archive need not contain the remote compressed blob');
+  assert.equal(verifyB2ReviewedOciArchiveLayerBytes({
+    ...classicInput,
+    archiveBytes: classicBytes.length,
+    archiveSha256: classicDiffId,
+    uncompressedSha256: classicDiffId,
+  }), true);
+
+  const compressedBytes = Buffer.from('descriptor-gzip-bytes', 'utf8');
+  const uncompressedBytes = Buffer.from('descriptor-uncompressed-tar', 'utf8');
+  const descriptor = {
+    mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+    digest: hash(compressedBytes),
+    size: compressedBytes.length,
+  };
+  const diffId = hash(uncompressedBytes);
+  const descriptorPath = `blobs/sha256/${descriptor.digest.slice(7)}`;
+  const descriptorInput = {
+    record: {
+      Config: `blobs/sha256/${reviewedImageId.slice(7)}`,
+      RepoTags: null,
+      Layers: [descriptorPath],
+    },
+    diffIds: [diffId],
+    platformLayers: [descriptor],
+    index: 0,
+    archiveEntries: [descriptorPath],
+  };
+  assert.deepEqual(resolveB2ReviewedOciArchiveLayer(descriptorInput), {
+    path: descriptorPath,
+    storage: 'descriptor-blob',
+    descriptor,
+    expectedDiffId: diffId,
+  });
+  assert.equal(verifyB2ReviewedOciArchiveLayerBytes({
+    ...descriptorInput,
+    archiveBytes: compressedBytes.length,
+    archiveSha256: descriptor.digest,
+    uncompressedSha256: diffId,
+  }), true);
+
+  for (const invalid of [
+    { ...classicInput, archiveEntries: [] },
+    { ...classicInput, record: { ...classicRecord, Layers: [compressedPath] }, archiveEntries: [compressedPath] },
+    { ...classicInput, record: { ...classicRecord, LayerSources: { [classicDiffId]: { ...remoteDescriptor, size: 18 } } } },
+  ]) assert.throws(() => resolveB2ReviewedOciArchiveLayer(invalid),
+    error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
+
+  assert.throws(() => verifyB2ReviewedOciArchiveLayerBytes({
+    ...classicInput,
+    archiveBytes: classicBytes.length,
+    archiveSha256: remoteDescriptor.digest,
+    uncompressedSha256: classicDiffId,
+  }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID',
+  'classic archive bytes must hash to the DiffID rather than the remote compressed digest');
 });
 
 test('PG17 catalog evidence is branded as a component and excludes every synthetic cron row', () => {
