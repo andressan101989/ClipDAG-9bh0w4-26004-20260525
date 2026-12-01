@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   sanitizeB2ReviewedProofEnvironment,
+  verifyB2ReviewedOciDockerManifestRecord,
   verifyB2ReviewedOciLayerIdentity,
 } from '../scripts/nelyon-b2-authority-preparation.mjs';
 
@@ -55,6 +56,9 @@ test('portable OCI archive readers bind the local manifest and every referenced 
     assert.match(proof, /createGunzip\(\)/u,
       'compressed OCI layers must be streamed through gzip before DiffID comparison');
   }
+  assert.match(cronProof,
+    /encoding:\s*Object\.hasOwn\(options, 'encoding'\)\s*\?\s*options\.encoding\s*:\s*'utf8'/u,
+  'pg_cron archive reads must preserve an explicit null encoding as exact Buffer bytes');
 });
 
 test('portable OCI layers remain bound to exact config diff IDs', () => {
@@ -100,6 +104,58 @@ test('portable OCI layers remain bound to exact config diff IDs', () => {
     { descriptor: { ...tarProof.descriptor, mediaType: 'application/octet-stream' } },
   ]) assert.throws(() => verifyB2ReviewedOciLayerIdentity({ ...tarProof, ...mutation }),
     error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
+});
+
+test('Docker 28 LayerSources remain exactly bound to OCI descriptors and config DiffIDs', () => {
+  const diffIds = [
+    `sha256:${'7'.repeat(64)}`,
+    `sha256:${'8'.repeat(64)}`,
+  ];
+  const platformLayers = [
+    {
+      mediaType: 'application/vnd.oci.image.layer.v1.tar',
+      digest: diffIds[0],
+      size: 512,
+    },
+    {
+      mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+      digest: `sha256:${'9'.repeat(64)}`,
+      size: 256,
+    },
+  ];
+  const record = {
+    Config: `blobs/sha256/${reviewedImageId.slice(7)}`,
+    RepoTags: null,
+    Layers: diffIds.map(digest => `blobs/sha256/${digest.slice(7)}`),
+    LayerSources: Object.fromEntries(diffIds.map((digest, index) => [digest, platformLayers[index]])),
+  };
+  const proof = { record, diffIds, platformLayers };
+  assert.equal(verifyB2ReviewedOciDockerManifestRecord(proof), true);
+
+  const withoutLayerSources = {
+    ...record,
+    Layers: platformLayers.map(layer => `blobs/sha256/${layer.digest.slice(7)}`),
+  };
+  delete withoutLayerSources.LayerSources;
+  assert.equal(verifyB2ReviewedOciDockerManifestRecord({
+    ...proof,
+    record: withoutLayerSources,
+  }), true, 'containerd archives without compatibility LayerSources remain supported');
+
+  for (const mutation of [
+    value => { value.LayerSources[diffIds[0]].digest = `sha256:${'a'.repeat(64)}`; },
+    value => { value.LayerSources[diffIds[0]].size += 1; },
+    value => { value.LayerSources[diffIds[0]].unexpected = true; },
+    value => { value.LayerSources[`sha256:${'b'.repeat(64)}`] = platformLayers[0]; },
+    value => { delete value.LayerSources[diffIds[0]]; },
+    value => { value.Layers.reverse(); },
+    value => { value.Unexpected = true; },
+  ]) {
+    const changed = structuredClone(record);
+    mutation(changed);
+    assert.throws(() => verifyB2ReviewedOciDockerManifestRecord({ ...proof, record: changed }),
+      error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
+  }
 });
 
 test('PG17 catalog evidence is branded as a component and excludes every synthetic cron row', () => {

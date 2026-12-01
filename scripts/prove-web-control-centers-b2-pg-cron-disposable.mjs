@@ -58,7 +58,7 @@ let imageArchive = null;
 const run = (command, args, options = {}) => {
   const result = spawnSync(command, args, {
     cwd: repository,
-    encoding: options.encoding ?? 'utf8',
+    encoding: Object.hasOwn(options, 'encoding') ? options.encoding : 'utf8',
     windowsHide: true,
     timeout: options.timeout ?? 45_000,
     input: options.input,
