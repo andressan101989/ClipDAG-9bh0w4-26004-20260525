@@ -22,11 +22,13 @@ const PROJECT = 'aewwdlvbwpczqyvkwvvj';
 const DIRECT_HOST = `db.${PROJECT}.supabase.co`;
 const POOLER_CONFIG_URL = `https://api.supabase.com/v1/projects/${PROJECT}/config/database/pooler`;
 const LOGIN_ROLE_URL = `https://api.supabase.com/v1/projects/${PROJECT}/cli/login-role`;
+const NETWORK_BANS_URL = `https://api.supabase.com/v1/projects/${PROJECT}/network-bans`;
 const SESSION_POOLER_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.pooler\.supabase\.com$/;
 const READINESS_SQL = "select session_user = 'cli_login_postgres' and current_user = 'postgres' and current_database() = 'postgres' as ok";
 const READINESS_ATTEMPTS = 9;
 const READINESS_TIMEOUT_MS = 15000;
 const MIN_READINESS_TIMEOUT_MS = 10000;
+const NETWORK_RECONCILIATION_TIMEOUT_MS = 15000;
 const PUSH_TIMEOUT_MS = 120000;
 const ROLE_EXPIRY_SAFETY_MS = 5000;
 const fail = () => { throw new Error('B2_EXPLICIT_CONNECTION_FAILED'); };
@@ -315,6 +317,34 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       lastReadinessFailure = executionFailure({ boundary:'READINESS', attempt,
         elapsedMs:attemptElapsedMs, result:probe, inherited });
       const delay = Math.min(3000 * (1.5 ** (attempt - 1)), 60000);
+      const readinessDiagnostic = readB2ExplicitConnectionDiagnostic(lastReadinessFailure);
+      if (attempt >= 3 && readinessDiagnostic?.kind === 'EXIT_NONZERO') {
+        let reconciliationContext;
+        try { reconciliationContext = await verifyContext({ phase, projectRef, cwd, manifest }); }
+        catch {
+          throw connectionDiagnosticError({ boundary:'READINESS', kind:'CONTEXT_INVALID', attempt });
+        }
+        if (reconciliationContext?.cliVersion !== '2.120.0'
+          || reconciliationContext?.effectiveConfigVerified !== true) {
+          throw connectionDiagnosticError({ boundary:'READINESS', kind:'CONTEXT_INVALID', attempt });
+        }
+        const reconciliationObservedAt = readClock();
+        const requiredAfterReconciliation = NETWORK_RECONCILIATION_TIMEOUT_MS + delay
+          + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS;
+        if (roleExpiresAt - reconciliationObservedAt >= requiredAfterReconciliation) {
+          try {
+            await request({
+              url:NETWORK_BANS_URL,
+              method:'DELETE', redirect:'error', timeoutMs:NETWORK_RECONCILIATION_TIMEOUT_MS,
+              headers:{Authorization:`Bearer ${token}`},
+              body:{ipv4_addresses:[],requester_ip:true},
+            });
+          } catch {
+            // The pinned CLI also treats reconciliation as best-effort. This narrower form
+            // can remove only this runner's requester IP; readiness must still prove access.
+          }
+        }
+      }
       if (roleExpiresAt - readClock() < delay + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
         throw lastReadinessFailure;
       }
@@ -402,23 +432,33 @@ export async function runB2HermeticConnection({workspace,verifyContext,execute,.
 export function createB2HttpAdapter({fetchImpl=globalThis.fetch}={}) {
   if(typeof fetchImpl!=='function')fail();
   return async specification=>{
-    let reader;let poolerRequest;let roleRequest;let response;
+    let reader;let poolerRequest;let roleRequest;let requesterUnbanRequest;let response;
     try{
       const s=specification;
       poolerRequest=s?.url===POOLER_CONFIG_URL&&s.method==='GET'
         &&s.body===undefined;
       roleRequest=s?.url===LOGIN_ROLE_URL&&s.method==='POST'
         &&JSON.stringify(s.body)==='{"read_only":false}';
-      if((!poolerRequest&&!roleRequest)||s.redirect!=='error'||s.timeoutMs!==15000
+      requesterUnbanRequest=s?.url===NETWORK_BANS_URL&&s.method==='DELETE'
+        &&JSON.stringify(s.body)==='{"ipv4_addresses":[],"requester_ip":true}';
+      if((!poolerRequest&&!roleRequest&&!requesterUnbanRequest)||s.redirect!=='error'||s.timeoutMs!==15000
         ||Object.keys(s.headers??{}).join(',')!=='Authorization'
         ||typeof s.headers.Authorization!=='string'||!/^Bearer [^\r\n\0]+$/.test(s.headers.Authorization))fail();
       response=await fetchImpl(s.url,{method:s.method,redirect:'error',signal:AbortSignal.timeout(15000),
-        headers:roleRequest?{Authorization:s.headers.Authorization,'Content-Type':'application/json'}
-          :{Authorization:s.headers.Authorization},...(roleRequest?{body:'{"read_only":false}'}:{})});
+        headers:(roleRequest||requesterUnbanRequest)
+          ?{Authorization:s.headers.Authorization,'Content-Type':'application/json'}
+          :{Authorization:s.headers.Authorization},
+        ...(roleRequest?{body:'{"read_only":false}'}:{}),
+        ...(requesterUnbanRequest?{body:'{"ipv4_addresses":[],"requester_ip":true}'}:{}),
+      });
     }catch{fail();}
-    const invalid=()=>{throw connectionDiagnosticError({boundary:poolerRequest?'POOLER_CONFIG':'LOGIN_ROLE',
+    const invalid=()=>{throw connectionDiagnosticError({boundary:poolerRequest?'POOLER_CONFIG':roleRequest?'LOGIN_ROLE':'READINESS',
       kind:'OUTPUT_INVALID',attempt:0});};
     if(response.status!==(roleRequest?201:200)||response.redirected===true)invalid();
+    if(requesterUnbanRequest){
+      try{await response.body?.cancel();}catch{invalid();}
+      return {requesterUnbanned:true};
+    }
     const length=response.headers.get('content-length');
     if(length!==null && (!/^\d+$/.test(length)||Number(length)>65536))invalid();
     reader=response.body?.getReader();if(!reader)invalid();

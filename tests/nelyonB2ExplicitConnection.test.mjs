@@ -21,8 +21,9 @@ const fixture=()=>{
  return {calls, input:{phase:'dry-run',projectRef:ref,host:`db.${ref}.supabase.co`,token,cwd:'fixture-workdir',
    manifest:{resources:{migrations:[{path:'supabase/migrations/20260102000000_b2.sql',version:'20260102000000'}]}},
    verifyContext:async()=>{calls.push('gate');return {cliVersion:'2.120.0',effectiveConfigVerified:true};},
-   request:async spec=>{calls.push(spec);return spec.method==='GET'
-    ?primaryPoolerConfig():{role:'cli_login_postgres',password:secret,ttl_seconds:300};},
+   request:async spec=>{calls.push(spec);if(spec.method==='GET')return primaryPoolerConfig();
+    if(spec.method==='POST')return {role:'cli_login_postgres',password:secret,ttl_seconds:300};
+    if(spec.method==='DELETE')return {requesterUnbanned:true};throw new Error('unexpected request');},
    execute:async spec=>{calls.push(spec);return {exitCode:0,stdout:spec.args[1]==='query'
     ?JSON.stringify([{ok:true}]):JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};},
    wait:async()=>{},
@@ -239,6 +240,68 @@ test('retries only the read-only readiness probe with the same role before migra
  };
  assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
  assert.equal(mints,1);assert.equal(probes,2);assert.equal(pushes,1);assert.deepEqual(waits,[3000]);
+});
+test('reconciles only the requester network ban after the third nonzero readiness failure',async()=>{
+ const {input,calls}=fixture();let probes=0;let pushes=0;const waits=[];const unbans=[];
+ input.request=async spec=>{
+  calls.push(spec);
+  if(spec.method==='GET')return primaryPoolerConfig();
+  if(spec.method==='POST')return {role:'cli_login_postgres',password:secret,ttl_seconds:300};
+  if(spec.method==='DELETE'){unbans.push(spec);return {requesterUnbanned:true};}
+  throw new Error('unexpected request');
+ };
+ input.wait=async delay=>waits.push(delay);
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){
+   probes++;return probes<=3?{exitCode:1,stdout:'',stderr:secret}:{exitCode:0,stdout:'[{"ok":true}]'};
+  }
+  pushes++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ };
+ assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
+ assert.equal(probes,4);assert.equal(pushes,1);assert.deepEqual(waits,[3000,4500,6750]);
+ assert.equal(unbans.length,1);
+ assert.equal(unbans[0].url,`https://api.supabase.com/v1/projects/${ref}/network-bans`);
+ assert.equal(unbans[0].method,'DELETE');assert.equal(unbans[0].redirect,'error');assert.equal(unbans[0].timeoutMs,15000);
+ assert.deepEqual(unbans[0].headers,{Authorization:`Bearer ${token}`});
+ assert.deepEqual(unbans[0].body,{ipv4_addresses:[],requester_ip:true});
+ assert.doesNotMatch(JSON.stringify(unbans),new RegExp(secret));
+});
+test('never unbans before the third nonzero readiness failure',async()=>{
+ const {input}=fixture();let probes=0;let unbans=0;
+ const baseRequest=input.request;
+ input.request=async spec=>{if(spec.method==='DELETE'){unbans++;return {requesterUnbanned:true};}return baseRequest(spec);};
+ input.execute=async spec=>spec.args[1]==='query'
+  ?(++probes<=2?{exitCode:1,stdout:'',stderr:''}:{exitCode:0,stdout:'[{"ok":true}]'})
+  :{exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ await runB2ExplicitConnection(input);assert.equal(probes,3);assert.equal(unbans,0);
+});
+test('requester unban is best-effort and cannot replace a successful readiness proof',async()=>{
+ const {input}=fixture();let probes=0;let unbans=0;let pushes=0;
+ const baseRequest=input.request;
+ input.request=async spec=>{if(spec.method==='DELETE'){unbans++;throw new Error(secret+token);}return baseRequest(spec);};
+ input.execute=async spec=>{
+  if(spec.args[1]==='query')return ++probes<=3?{exitCode:1,stdout:'',stderr:''}:{exitCode:0,stdout:'[{"ok":true}]'};
+  pushes++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ };
+ assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
+ assert.equal(unbans,1);assert.equal(probes,4);assert.equal(pushes,1);
+});
+test('requester unban never broadens to listed addresses during readiness exhaustion',async()=>{
+ const {input}=fixture();let probes=0;const unbans=[];
+ const baseRequest=input.request;
+ input.request=async spec=>{if(spec.method==='DELETE'){unbans.push(spec);return {requesterUnbanned:true};}return baseRequest(spec);};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:''};}assert.fail('push must not run');};
+ await assert.rejects(()=>runB2ExplicitConnection(input),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
+ assert.equal(probes,9);assert.equal(unbans.length,6);
+ for(const spec of unbans)assert.deepEqual(spec.body,{ipv4_addresses:[],requester_ip:true});
+});
+test('local spawn failures never trigger a provider security mutation',async()=>{
+ const {input}=fixture();let unbans=0;let probes=0;
+ const baseRequest=input.request;
+ input.request=async spec=>{if(spec.method==='DELETE'){unbans++;return {requesterUnbanned:true};}return baseRequest(spec);};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;throw new Error(secret+token);}assert.fail('push must not run');};
+ await assert.rejects(()=>runB2ExplicitConnection(input),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
+ assert.equal(probes,9);assert.equal(unbans,0);
 });
 test('rejects a readiness response that does not prove the exact role and database contract',async()=>{
  const {input}=fixture();let pushes=0;input.execute=async spec=>{

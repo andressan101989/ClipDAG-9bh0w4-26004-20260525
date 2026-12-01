@@ -11,6 +11,7 @@ const ref='aewwdlvbwpczqyvkwvvj';
 const poolerHost='aws-0-us-east-1.pooler.supabase.com';
 const request=()=>({url:'https://api.supabase.com/v1/projects/aewwdlvbwpczqyvkwvvj/cli/login-role',method:'POST',redirect:'error',timeoutMs:15000,headers:{Authorization:'Bearer test-token'},body:{read_only:false}});
 const poolerRequest=()=>({url:`https://api.supabase.com/v1/projects/${ref}/config/database/pooler`,method:'GET',redirect:'error',timeoutMs:15000,headers:{Authorization:'Bearer test-token'}});
+const unbanRequest=()=>({url:`https://api.supabase.com/v1/projects/${ref}/network-bans`,method:'DELETE',redirect:'error',timeoutMs:15000,headers:{Authorization:'Bearer test-token'},body:{ipv4_addresses:[],requester_ip:true}});
 const poolerConfig=()=>{const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;return [{identifier:'primary-fixture',database_type:'PRIMARY',is_using_scram_auth:true,db_user:`postgres.${ref}`,db_host:poolerHost,db_port:6543,db_name:'postgres',connection_string:connection,connectionString:connection,default_pool_size:15,max_client_conn:200,pool_mode:'transaction'}];};
 test('HTTP adapter uses fixed role endpoint with bounded timeout and redirect rejection',async()=>{
  assert.equal(typeof implementation.createB2HttpAdapter,'function');let seen;
@@ -25,6 +26,28 @@ test('HTTP adapter reads only the fixed primary pooler endpoint with no body',as
  assert.equal(seen.url,`https://api.supabase.com/v1/projects/${ref}/config/database/pooler`);
  assert.equal(seen.options.method,'GET');assert.equal(seen.options.redirect,'error');
  assert.equal(seen.options.body,undefined);assert.deepEqual(seen.options.headers,{Authorization:'Bearer test-token'});
+});
+test('HTTP adapter can remove only the current requester network ban',async()=>{
+ let seen;const adapter=implementation.createB2HttpAdapter({fetchImpl:async(url,options)=>{seen={url,options};return new Response(null,{status:200});}});
+ assert.deepEqual(await adapter(unbanRequest()),{requesterUnbanned:true});
+ assert.equal(seen.url,`https://api.supabase.com/v1/projects/${ref}/network-bans`);
+ assert.equal(seen.options.method,'DELETE');assert.equal(seen.options.redirect,'error');
+ assert.deepEqual(seen.options.headers,{Authorization:'Bearer test-token','Content-Type':'application/json'});
+ assert.equal(seen.options.body,'{"ipv4_addresses":[],"requester_ip":true}');
+});
+for(const [name,change] of [
+ ['listed address',s=>s.body.ipv4_addresses=['203.0.113.10']],
+ ['requester disabled',s=>s.body.requester_ip=false],
+ ['extra property',s=>s.body.identifier='broad'],
+ ['wrong method',s=>s.method='POST'],
+ ['wrong endpoint',s=>s.url+='?all=true'],
+]) test(`HTTP requester-unban rejects ${name} before fetch`,async()=>{
+ let calls=0;const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>{calls++;return new Response(null,{status:200});}});
+ const spec=unbanRequest();change(spec);await assert.rejects(()=>adapter(spec),{message:'B2_EXPLICIT_CONNECTION_FAILED'});assert.equal(calls,0);
+});
+test('HTTP requester-unban rejects provider failure without exposing its body',async()=>{
+ const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('SYNTHETIC_SECRET_MARKER',{status:403})});
+ await assert.rejects(()=>adapter(unbanRequest()),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
 });
 test('orchestration classifies a structurally invalid provider response as output, not transport',async()=>{
  const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('not-json',{status:200})});
