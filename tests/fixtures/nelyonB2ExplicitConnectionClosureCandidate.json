@@ -77,7 +77,7 @@
       },
       {
         "path": "scripts/nelyon-production-snapshot-adapter.mjs",
-        "sha256": "c4b253d69adf9d1641f52cfa45c49a2bba1e336aa923d723e1017edadaa3aa4b"
+        "sha256": "53c22ba7b54ab576320ac6e00866e0eedb71b294c5605f88b4372626b6a822dd"
       },
       {
         "path": "scripts/nelyon-release-authority-context.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "dfce2d9d8cd5462ea7647f4ed0261b89e899c7d850465fd47f918c23b4e825ca"
+    "closure_sha256": "41bef501a08c757bb422f2f1e3a1a9db1c079c2e5fbddfa9255fd442278582c3"
   },
   "proposed_members": [
     {

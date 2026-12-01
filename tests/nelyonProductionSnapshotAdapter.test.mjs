@@ -4008,6 +4008,9 @@ test('health capture rejects malformed or duplicate inventory without retry', as
   const malformedSamples = [
     healthyServices().map(item => item.name === 'storage' ? { ...item, name: 'db' } : item),
     healthyServices().map(item => item.name === 'storage' ? { ...item, healthy: 'true' } : item),
+    healthyServices().map(item => item.name === 'storage'
+      ? { ...item, healthy: false, status: 'SCHEMA_DRIFT' }
+      : item),
   ];
   for (const [index, health] of malformedSamples.entries()) await t.test(`malformed sample ${index + 1}`, async () => {
     let healthReads = 0;
@@ -4186,6 +4189,13 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
     return successfulFetch([], { functions: preFunctionRows })(url, options);
   };
   const pre = await adapter.captureProductionSnapshot({ ...args, authorityContext, requestedAt: at, fetchImpl: preFetch });
+  await t.test('deserialized evidence without request receipts is rejected after resigning', () => {
+    const missingReceipts = structuredClone(pre);
+    missingReceipts.requests = [];
+    resignEvidence(missingReceipts);
+    assert.throws(() => adapter.verifyProductionPreSnapshot({ ...args, pre: missingReceipts,
+      authorityContext, requestedAt: at }), { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+  });
   await t.test('protected pre-capture stabilizes one exact transient health sample', async () => {
     let healthReads = 0;
     const fetchImpl = async (url, options) => {

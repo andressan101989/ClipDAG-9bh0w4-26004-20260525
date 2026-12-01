@@ -678,6 +678,7 @@ const AUTHORITY_OBSERVATION_KIND = 'nelyon-b2-authority-observation-v1';
 const VAULT_EDGE_PARITY_MECHANISM = 'supabase-vault-edge-nonce-hmac-sha256-v1';
 const VAULT_EDGE_PARITY_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const REQUIRED_HEALTH_SERVICES = ['auth', 'db', 'pooler', 'realtime', 'rest', 'storage'];
+const VALID_HEALTH_STATUSES = new Set(['COMING_UP', 'ACTIVE_HEALTHY', 'UNHEALTHY']);
 export const B2_VAULT_EDGE_PARITY_SQL = `with target as materialized (
  select decrypted_secret
  from vault.decrypted_secrets
@@ -5339,10 +5340,12 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
   const healthRequestCount = Array.isArray(evidence.requests)
     ? evidence.requests.length - expectedRequests.length
     : 0;
-  const completeExpectedRequests = healthRequestCount >= 1 && healthRequestCount <= HEALTH_MAX_ATTEMPTS
+  const validHealthRequestCount = healthRequestCount >= 1 && healthRequestCount <= HEALTH_MAX_ATTEMPTS;
+  const completeExpectedRequests = validHealthRequestCount
     ? [...Array.from({ length: healthRequestCount }, () => healthRequest), ...expectedRequests]
     : [];
-  if (!Array.isArray(evidence.requests) || completeExpectedRequests.length !== evidence.requests.length
+  if (!Array.isArray(evidence.requests) || !validHealthRequestCount
+    || completeExpectedRequests.length !== evidence.requests.length
     || evidence.requests.some((receipt, index) => {
       try {
         exactKeys(receipt, ['method', 'path', 'response_sha256', 'status'], 'INVALID_SNAPSHOT');
@@ -6553,7 +6556,7 @@ function inspectHealth(body) {
   if (canonicalJson(services.map(item => item.name)) !== canonicalJson(REQUIRED_HEALTH_SERVICES)
     || new Set(services.map(item => item.name)).size !== REQUIRED_HEALTH_SERVICES.length
     || services.some(item => typeof item.healthy !== 'boolean'
-      || typeof item.status !== 'string' || item.status.length === 0)) {
+      || typeof item.status !== 'string' || !VALID_HEALTH_STATUSES.has(item.status))) {
     fail('INVALID_REMOTE_INVENTORY', 'health inventory shape is invalid');
   }
   return { services, healthy: services.every(item => item.healthy === true && item.status === 'ACTIVE_HEALTHY') };
