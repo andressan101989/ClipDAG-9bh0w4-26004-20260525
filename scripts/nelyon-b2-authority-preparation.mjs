@@ -233,6 +233,52 @@ export function verifyB2ReviewedOciLayerIdentity(input) {
   } catch { fail(); }
 }
 
+/** Bind Docker's OCI compatibility manifest to the exact config and layer identities. */
+export function verifyB2ReviewedOciDockerManifestRecord(input) {
+  try {
+    own(input, ['record', 'diffIds', 'platformLayers']);
+    const record = copy(input.record);
+    const diffIds = copy(input.diffIds);
+    const platformLayers = copy(input.platformLayers);
+    const digest = /^sha256:[0-9a-f]{64}$/u;
+    if (!Array.isArray(diffIds) || diffIds.length < 1
+      || diffIds.some(value => typeof value !== 'string' || !digest.test(value))
+      || new Set(diffIds).size !== diffIds.length
+      || !Array.isArray(platformLayers) || platformLayers.length !== diffIds.length
+      || platformLayers.some((layer, index) => ![
+        'application/vnd.oci.image.layer.v1.tar',
+        'application/vnd.oci.image.layer.v1.tar+gzip',
+      ].includes(layer?.mediaType)
+        || typeof layer.digest !== 'string' || !digest.test(layer.digest)
+        || !Number.isSafeInteger(layer.size) || layer.size < 1
+        || layer.mediaType === 'application/vnd.oci.image.layer.v1.tar'
+          && layer.digest !== diffIds[index])) fail();
+
+    const hasLayerSources = Object.hasOwn(record, 'LayerSources');
+    own(record, hasLayerSources
+      ? ['Config', 'RepoTags', 'Layers', 'LayerSources']
+      : ['Config', 'RepoTags', 'Layers']);
+    if (record.Config !== 'blobs/sha256/' + REVIEWED_POSTGRES_IMAGE_ID.slice(7)
+      || !(record.RepoTags === null || Array.isArray(record.RepoTags) && record.RepoTags.length === 0)
+      || !Array.isArray(record.Layers) || record.Layers.length !== diffIds.length
+      || new Set(record.Layers).size !== record.Layers.length) fail();
+
+    let expectedLayers;
+    if (hasLayerSources) {
+      own(record.LayerSources, diffIds);
+      for (const [index, diffId] of diffIds.entries()) {
+        if (canonicalB2AuthorityJson(record.LayerSources[diffId])
+          !== canonicalB2AuthorityJson(platformLayers[index])) fail();
+      }
+      expectedLayers = diffIds.map(value => 'blobs/sha256/' + value.slice(7));
+    } else {
+      expectedLayers = platformLayers.map(layer => 'blobs/sha256/' + layer.digest.slice(7));
+    }
+    if (canonicalB2AuthorityJson(record.Layers) !== canonicalB2AuthorityJson(expectedLayers)) fail();
+    return true;
+  } catch { fail(); }
+}
+
 /** Verify the reviewed index and config across OCI/containerd and Docker legacy archives. */
 export function verifyB2ReviewedPostgresImageIdentity(input) {
   try {
@@ -254,11 +300,7 @@ export function verifyB2ReviewedPostgresImageIdentity(input) {
 
     const dockerManifest = copy(JSON.parse(input.dockerManifestJson));
     if (!Array.isArray(dockerManifest) || dockerManifest.length !== 1) fail();
-    own(dockerManifest[0], ['Config', 'RepoTags', 'Layers']);
     const record = dockerManifest[0];
-    if (!(record.RepoTags === null || Array.isArray(record.RepoTags) && record.RepoTags.length === 0)
-      || !Array.isArray(record.Layers) || record.Layers.length !== diffIds.length
-      || new Set(record.Layers).size !== record.Layers.length) fail();
 
     if (input.archiveFormat === 'oci' || input.archiveFormat === 'oci-platform') {
       const layoutIndex = copy(JSON.parse(input.layoutIndexJson));
@@ -305,7 +347,7 @@ export function verifyB2ReviewedPostgresImageIdentity(input) {
         || platformManifest.config.digest !== REVIEWED_POSTGRES_IMAGE_ID
         || platformManifest.config.size !== 13540
         || !Array.isArray(platformManifest.layers) || platformManifest.layers.length !== diffIds.length) fail();
-      const expectedLayers = platformManifest.layers.map((layer, index) => {
+      platformManifest.layers.forEach((layer, index) => {
         const acceptedMediaTypes = input.archiveFormat === 'oci-platform'
           ? ['application/vnd.oci.image.layer.v1.tar', 'application/vnd.oci.image.layer.v1.tar+gzip']
           : ['application/vnd.oci.image.layer.v1.tar+gzip'];
@@ -314,12 +356,18 @@ export function verifyB2ReviewedPostgresImageIdentity(input) {
           || !Number.isSafeInteger(layer.size) || layer.size < 1
           || layer.mediaType === 'application/vnd.oci.image.layer.v1.tar'
             && layer.digest !== diffIds[index]) fail();
-        return 'blobs/sha256/' + layer.digest.slice(7);
       });
-      if (record.Config !== 'blobs/sha256/' + REVIEWED_POSTGRES_IMAGE_ID.slice(7)
-        || canonicalB2AuthorityJson(record.Layers) !== canonicalB2AuthorityJson(expectedLayers)) fail();
+      verifyB2ReviewedOciDockerManifestRecord({
+        record,
+        diffIds,
+        platformLayers: platformManifest.layers,
+      });
     } else if (input.archiveFormat === 'docker-legacy') {
-      if (input.layoutIndexJson !== null || input.imageIndexJson !== null || input.platformManifestJson !== null
+      own(record, ['Config', 'RepoTags', 'Layers']);
+      if (!(record.RepoTags === null || Array.isArray(record.RepoTags) && record.RepoTags.length === 0)
+        || !Array.isArray(record.Layers) || record.Layers.length !== diffIds.length
+        || new Set(record.Layers).size !== record.Layers.length
+        || input.layoutIndexJson !== null || input.imageIndexJson !== null || input.platformManifestJson !== null
         || imageMetadata.Id !== REVIEWED_POSTGRES_IMAGE_ID
         || record.Config !== REVIEWED_POSTGRES_IMAGE_ID.slice(7) + '.json'
         || record.Layers.some(path => typeof path !== 'string'
