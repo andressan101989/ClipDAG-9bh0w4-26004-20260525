@@ -228,6 +228,7 @@ function makeFixture({
   mutateJobs,
   mutateArtifacts,
   mutateArchive,
+  gateExtraEntries = [],
   functionScenario = 'complete',
 } = {}) {
   const proofs = baseProofs();
@@ -240,6 +241,7 @@ function makeFixture({
     ['function-deployment-proof.json', functionProofBytes],
     ['gate-proof.json', Buffer.from('{}\n')],
     ['release-observation.json', Buffer.from('{}\n')],
+    ...gateExtraEntries,
   ]);
   if (mutateArchive) archive = mutateArchive(Buffer.from(archive));
 
@@ -440,6 +442,21 @@ test('recovery archive downloads negotiate the GitHub REST media type before rec
   for (const call of archiveCalls) {
     assert.equal(call.init?.headers?.accept, 'application/vnd.github+json');
   }
+});
+
+test('recovery archive accepts the two sanitized migration reconciliation records and rejects other extras', async () => {
+  const accepted = makeFixture({
+    gateExtraEntries: [
+      ['migration-network-reconciliation-intent.json', '{"phase":"dry-run","state":"DELETE_INTENT"}\n'],
+      ['migration-network-reconciliation-result.json', '{"phase":"dry-run","state":"COMPLETE"}\n'],
+    ],
+  });
+  await assert.doesNotReject(loader(fakeGithub(accepted).fetchImpl)
+    .loadExactAttempt({ approvedSource: approved(accepted) }));
+
+  const rejected = makeFixture({ gateExtraEntries: [['migration-network-reconciliation-extra.json', '{}\n']] });
+  await assertRejected(loader(fakeGithub(rejected).fetchImpl)
+    .loadExactAttempt({ approvedSource: approved(rejected) }));
 });
 
 test('separate Admin authorization pins the exact unexpired Admin artifact', async () => {

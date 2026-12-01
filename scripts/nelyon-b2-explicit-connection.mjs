@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { Buffer } from 'node:buffer';
+import { isIPv4 } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { verifyHermeticMigrationWorkspace, verifyHermeticMigrationManifest, verifyHermeticGitSource } from './nelyon-b2-hermetic-workspace.mjs';
@@ -23,17 +24,21 @@ const DIRECT_HOST = `db.${PROJECT}.supabase.co`;
 const POOLER_CONFIG_URL = `https://api.supabase.com/v1/projects/${PROJECT}/config/database/pooler`;
 const LOGIN_ROLE_URL = `https://api.supabase.com/v1/projects/${PROJECT}/cli/login-role`;
 const NETWORK_BANS_URL = `https://api.supabase.com/v1/projects/${PROJECT}/network-bans`;
+const NETWORK_BANS_RETRIEVE_URL = `${NETWORK_BANS_URL}/retrieve`;
 const SESSION_POOLER_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.pooler\.supabase\.com$/;
 const READINESS_SQL = "select session_user = 'cli_login_postgres' and current_user = 'postgres' and current_database() = 'postgres' as ok";
 const READINESS_ATTEMPTS = 9;
-const MAX_NETWORK_RECONCILIATIONS = READINESS_ATTEMPTS - 3;
+const MAX_NETWORK_RECONCILIATIONS = 1;
 const READINESS_TIMEOUT_MS = 15000;
 const MIN_READINESS_TIMEOUT_MS = 10000;
-const NETWORK_RECONCILIATION_TIMEOUT_MS = 15000;
+const NETWORK_REQUEST_TIMEOUT_MS = 15000;
+const NETWORK_RECONCILIATION_TIMEOUT_MS = NETWORK_REQUEST_TIMEOUT_MS * 3;
 const PUSH_TIMEOUT_MS = 120000;
 const ROLE_EXPIRY_SAFETY_MS = 5000;
 const fail = () => { throw new Error('B2_EXPLICIT_CONNECTION_FAILED'); };
 const connectionDiagnostics = new WeakMap();
+const networkReconciliationPermits = new WeakMap();
+const successfulNetworkReconciliations = new WeakMap();
 const CONNECTION_DIAGNOSTIC_BOUNDARIES = new Set([
   'POOLER_CONFIG', 'LOGIN_ROLE', 'READINESS', 'DRY_RUN', 'APPLY', 'HERMETIC_POSTCHECK',
 ]);
@@ -42,7 +47,12 @@ const CONNECTION_DIAGNOSTIC_KINDS = new Set([
   'WORKSPACE_DRIFT', 'CONTEXT_INVALID', 'EXPIRY_BUDGET', 'HTTP_REJECTED',
 ]);
 const NETWORK_RECONCILIATION_OUTCOMES = new Set([
-  'NOT_ATTEMPTED', 'SUCCESS', 'HTTP_REJECTED', 'TRANSPORT', 'OUTPUT_INVALID', 'SKIPPED_BUDGET',
+  'NOT_ATTEMPTED', 'SUCCESS', 'NO_MATCH', 'READBACK_MISMATCH',
+  'HTTP_REJECTED', 'TRANSPORT', 'OUTPUT_INVALID', 'SKIPPED_BUDGET',
+]);
+const READINESS_FAILURE_CLASSES = new Set([
+  'CONNECTION_REFUSED', 'NETWORK_RESTRICTION', 'AUTHENTICATION_REJECTED',
+  'TENANT_OR_USER_NOT_FOUND', 'DNS_FAILURE', 'TLS_FAILURE', 'NETWORK_TIMEOUT', 'UNCLASSIFIED',
 ]);
 const MAX_DIAGNOSTIC_ELAPSED_MS = 300000;
 const MAX_DIAGNOSTIC_BYTES = 1048577;
@@ -60,6 +70,114 @@ function boundedBytes(value) {
 function boundedElapsed(startedAt, completedAt) {
   if (!Number.isFinite(startedAt) || !Number.isFinite(completedAt) || completedAt < startedAt) return 0;
   return Math.min(Math.max(Math.ceil(completedAt - startedAt), 0), MAX_DIAGNOSTIC_ELAPSED_MS);
+}
+
+function snapshotNetworkBanInventory(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail();
+  let descriptors;
+  try { descriptors = Object.getOwnPropertyDescriptors(value); } catch { fail(); }
+  if (Object.keys(descriptors).join(',') !== 'bannedIpv4Addresses'
+    || !Object.hasOwn(descriptors.bannedIpv4Addresses, 'value')
+    || !Array.isArray(descriptors.bannedIpv4Addresses.value)
+    || descriptors.bannedIpv4Addresses.value.length > 64) fail();
+  const addresses = [];
+  const seen = new Set();
+  for (const address of descriptors.bannedIpv4Addresses.value) {
+    if (typeof address !== 'string' || !isIPv4(address) || seen.has(address)) fail();
+    seen.add(address);
+    addresses.push(address);
+  }
+  addresses.sort();
+  return Object.freeze(addresses);
+}
+
+function normalizeProviderNetworkBanInventory(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail();
+  let descriptors;
+  try { descriptors = Object.getOwnPropertyDescriptors(value); } catch { fail(); }
+  if (Object.keys(descriptors).join(',') !== 'banned_ipv4_addresses'
+    || !Object.hasOwn(descriptors.banned_ipv4_addresses, 'value')) fail();
+  const result = { bannedIpv4Addresses: descriptors.banned_ipv4_addresses.value };
+  return Object.freeze({ bannedIpv4Addresses: snapshotNetworkBanInventory(result) });
+}
+
+function assertUniqueJsonKeys(source) {
+  const stack = [];
+  for (const match of source.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}\[\],]/gu)) {
+    const token = match[0];
+    if (token === '{') stack.push({ keys: new Set(), keyNext: true });
+    else if (token === '[') stack.push(null);
+    else if (token === '}' || token === ']') stack.pop();
+    else if (token === ',') {
+      if (stack.at(-1)) stack.at(-1).keyNext = true;
+    } else if (stack.at(-1)?.keyNext) {
+      const object = stack.at(-1);
+      const key = JSON.parse(token);
+      if (object.keys.has(key)) fail();
+      object.keys.add(key);
+      object.keyNext = false;
+    }
+  }
+  if (stack.length !== 0) fail();
+}
+
+function isRequesterNetworkBanDelete(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    if (Object.keys(descriptors).join(',') !== 'ipv4_addresses,requester_ip'
+      || !Object.hasOwn(descriptors.ipv4_addresses, 'value')
+      || !Object.hasOwn(descriptors.requester_ip, 'value')
+      || descriptors.requester_ip.value !== true
+      || !Array.isArray(descriptors.ipv4_addresses.value)
+      || descriptors.ipv4_addresses.value.length !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createNetworkReconciliationPermit(consumed = false) {
+  if (typeof consumed !== 'boolean') fail();
+  const permit = Object.freeze(Object.create(null));
+  networkReconciliationPermits.set(permit, consumed);
+  return permit;
+}
+
+function consumeNetworkReconciliationPermit(permit) {
+  if (!networkReconciliationPermits.has(permit)) fail();
+  if (networkReconciliationPermits.get(permit) === true) return false;
+  networkReconciliationPermits.set(permit, true);
+  return true;
+}
+
+function classifyReadinessStderr(stderr) {
+  if (typeof stderr !== 'string' || Buffer.byteLength(stderr, 'utf8') > 65536) {
+    return 'UNCLASSIFIED';
+  }
+  const text = stderr.toLowerCase();
+  const matches = new Set();
+  if (text.includes('network ban') || text.includes('network-banned')
+    || text.includes('network restriction')) matches.add('NETWORK_RESTRICTION');
+  if (text.includes('connection refused')) matches.add('CONNECTION_REFUSED');
+  if (text.includes('password authentication failed')
+    || text.includes('authentication failed')) matches.add('AUTHENTICATION_REJECTED');
+  if (text.includes('tenant or user not found') || text.includes('user not found')
+    || (text.includes('role ') && text.includes(' does not exist'))) {
+    matches.add('TENANT_OR_USER_NOT_FOUND');
+  }
+  if (text.includes('no such host') || text.includes('getaddrinfo')
+    || text.includes('name or service not known')
+    || text.includes('temporary failure in name resolution')) matches.add('DNS_FAILURE');
+  if (text.includes('x509') || text.includes('certificate') || text.includes('tls')
+    || text.includes('ssl')) matches.add('TLS_FAILURE');
+  if (text.includes('i/o timeout') || text.includes('context deadline exceeded')
+    || text.includes('connection timed out') || text.includes('timeout')) matches.add('NETWORK_TIMEOUT');
+  return matches.size === 1 ? [...matches][0] : 'UNCLASSIFIED';
+}
+
+function mayReconcileNetworkBan(failureClass) {
+  return failureClass === 'CONNECTION_REFUSED' || failureClass === 'NETWORK_RESTRICTION';
 }
 
 function snapshotNetworkReconciliation(value) {
@@ -89,15 +207,40 @@ function snapshotNetworkReconciliation(value) {
       && (result.failed === 0 || result.lastHttpStatus === null || result.lastHttpStatus === 200))
     || (['TRANSPORT','OUTPUT_INVALID'].includes(result.lastOutcome)
       && (result.failed === 0 || result.lastHttpStatus !== null))
+    || (result.lastOutcome === 'NO_MATCH'
+      && (result.failed === 0 || result.lastHttpStatus !== null))
+    || (result.lastOutcome === 'READBACK_MISMATCH'
+      && (result.failed === 0 || result.lastHttpStatus !== 200))
     || (result.lastOutcome === 'SKIPPED_BUDGET'
       && (result.skippedBudget === 0 || result.attempted !== 0
         || result.lastHttpStatus !== null || result.lastElapsedMs !== 0))) fail();
   return Object.freeze(result);
 }
 
+function networkReconciliationEvidence({ phase, state, attempt, reconciliation }) {
+  if (!['dry-run','apply'].includes(phase) || !['DELETE_INTENT','COMPLETE'].includes(state)
+    || !Number.isSafeInteger(attempt) || attempt < 1 || attempt > READINESS_ATTEMPTS) fail();
+  return Object.freeze({
+    schema_version:1,
+    phase,
+    state,
+    readiness_attempt:attempt,
+    ...(state === 'COMPLETE'
+      ? {reconciliation:snapshotNetworkReconciliation(reconciliation)}
+      : {}),
+  });
+}
+
+async function persistNetworkReconciliationEvidence(record, evidence, attempt) {
+  try { await record(evidence); }
+  catch {
+    throw connectionDiagnosticError({boundary:'READINESS',kind:'CONTEXT_INVALID',attempt});
+  }
+}
+
 function connectionDiagnosticError({ boundary, kind, attempt = 0, elapsedMs = 0,
   exitCode = null, stdoutBytes = 0, stderrBytes = 0, httpStatus = null,
-  reconciliation, terminalBudgetExhausted }) {
+  readinessFailureClass, reconciliation, terminalBudgetExhausted }) {
   if (!CONNECTION_DIAGNOSTIC_BOUNDARIES.has(boundary) || !CONNECTION_DIAGNOSTIC_KINDS.has(kind)
     || !Number.isSafeInteger(attempt) || attempt < 0 || attempt > READINESS_ATTEMPTS
     || !Number.isSafeInteger(elapsedMs) || elapsedMs < 0 || elapsedMs > MAX_DIAGNOSTIC_ELAPSED_MS
@@ -106,6 +249,9 @@ function connectionDiagnosticError({ boundary, kind, attempt = 0, elapsedMs = 0,
     || (kind === 'HTTP_REJECTED' ? httpStatus === null || httpStatus === 200 : httpStatus !== null)
     || ![stdoutBytes, stderrBytes].every(value => Number.isSafeInteger(value)
       && value >= 0 && value <= MAX_DIAGNOSTIC_BYTES)) fail();
+  if (readinessFailureClass !== undefined
+    && (boundary !== 'READINESS' || kind !== 'EXIT_NONZERO'
+      || !READINESS_FAILURE_CLASSES.has(readinessFailureClass))) fail();
   const reconciliationSnapshot = reconciliation === undefined
     ? undefined : snapshotNetworkReconciliation(reconciliation);
   if ((reconciliationSnapshot && boundary !== 'READINESS')
@@ -119,6 +265,7 @@ function connectionDiagnosticError({ boundary, kind, attempt = 0, elapsedMs = 0,
     phase: 'B2_EXPLICIT_CONNECTION', boundary, kind, attempt, elapsedMs,
     exitCode, stdoutBytes, stderrBytes,
     ...(httpStatus === null ? {} : { httpStatus }),
+    ...(readinessFailureClass === undefined ? {} : { readinessFailureClass }),
     ...(reconciliationSnapshot ? { reconciliation: reconciliationSnapshot } : {}),
     ...(terminalBudgetExhausted === undefined ? {} : { terminalBudgetExhausted }),
   }));
@@ -169,33 +316,39 @@ function classifyChildProcessError(error) {
 }
 
 function executionFailure({ boundary, attempt, elapsedMs, result, inherited,
-  reconciliation, terminalBudgetExhausted }) {
+  sensitiveValues = [], reconciliation, terminalBudgetExhausted }) {
   if (inherited) {
     return connectionDiagnosticError({ ...inherited,
       boundary: inherited.kind === 'WORKSPACE_DRIFT' ? 'HERMETIC_POSTCHECK' : boundary,
       attempt, elapsedMs, reconciliation, terminalBudgetExhausted });
   }
+  const secretReflected = boundary === 'READINESS' && typeof result?.stderr === 'string'
+    && sensitiveValues.some(value => typeof value === 'string' && value.length > 0
+      && result.stderr.includes(value));
+  const kind = secretReflected ? 'OUTPUT_INVALID' : result ? 'EXIT_NONZERO' : 'SPAWN';
   return connectionDiagnosticError({
     boundary,
-    kind: result ? 'EXIT_NONZERO' : 'SPAWN',
+    kind,
     attempt,
     elapsedMs,
     exitCode: Number.isSafeInteger(result?.exitCode) && result.exitCode >= 0 ? result.exitCode : null,
     stdoutBytes: boundedBytes(result?.stdout),
     stderrBytes: boundedBytes(result?.stderr),
+    ...(kind === 'EXIT_NONZERO' && boundary === 'READINESS'
+      ? { readinessFailureClass: classifyReadinessStderr(result?.stderr) } : {}),
     reconciliation, terminalBudgetExhausted,
   });
 }
 
-function isRequesterUnbanSuccess(value) {
+function isNetworkBanRemovalSuccess(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   try {
     const prototype = Object.getPrototypeOf(value);
     const descriptors = Object.getOwnPropertyDescriptors(value);
     return (prototype === Object.prototype || prototype === null)
-      && Object.keys(descriptors).join(',') === 'requesterUnbanned'
-      && Object.hasOwn(descriptors.requesterUnbanned, 'value')
-      && descriptors.requesterUnbanned.value === true;
+      && Object.keys(descriptors).join(',') === 'networkBanRemoved'
+      && Object.hasOwn(descriptors.networkBanRemoved, 'value')
+      && descriptors.networkBanRemoved.value === true;
   } catch {
     return false;
   }
@@ -239,12 +392,17 @@ function primarySessionPooler(configs) {
 }
 
 export async function runB2ExplicitConnection({ phase, projectRef, host, token, cwd, manifest, verifyContext, request, execute,
-  wait = sleep, clock = Date.now, monotonicClock = performance.now.bind(performance) }) {
+  wait = sleep, clock = Date.now, monotonicClock = performance.now.bind(performance),
+  networkReconciliationPermit, recordNetworkReconciliation = async () => {} }) {
   try {
+    const effectiveNetworkReconciliationPermit = networkReconciliationPermit
+      ?? createNetworkReconciliationPermit(phase === 'apply');
     if (projectRef !== PROJECT || host !== DIRECT_HOST
       || !['dry-run','apply'].includes(phase) || typeof cwd !== 'string' || !cwd
       || typeof token !== 'string' || !token || /[\r\n\0]/.test(token)
-      || ![verifyContext,request,execute,wait,clock,monotonicClock].every(fn=>typeof fn === 'function')) fail();
+      || ![verifyContext,request,execute,wait,clock,monotonicClock,recordNetworkReconciliation]
+        .every(fn=>typeof fn === 'function')
+      || !networkReconciliationPermits.has(effectiveNetworkReconciliationPermit)) fail();
     let lastClock = -1;
     const readClock = () => {
       const observed = clock();
@@ -323,6 +481,7 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       attempted:0, succeeded:0, failed:0, skippedBudget:0,
       lastOutcome:'NOT_ATTEMPTED', lastHttpStatus:null, lastElapsedMs:0,
     };
+    let reconciliationDisabled = false;
     for (let attempt = 1; attempt <= READINESS_ATTEMPTS; attempt += 1) {
       let refreshed;
       try { refreshed = await verifyContext({ phase, projectRef, cwd, manifest }); }
@@ -402,13 +561,23 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       }
       if (attempt === READINESS_ATTEMPTS) {
         throw decorateTerminalReadinessFailure(executionFailure({ boundary: 'READINESS', attempt,
-          elapsedMs: attemptElapsedMs, result: probe, inherited }), reconciliation, false);
+          elapsedMs: attemptElapsedMs, result: probe, inherited,
+          sensitiveValues:[role.password,token] }), reconciliation, false);
       }
       lastReadinessFailure = executionFailure({ boundary:'READINESS', attempt,
-        elapsedMs:attemptElapsedMs, result:probe, inherited });
+        elapsedMs:attemptElapsedMs, result:probe, inherited,
+        sensitiveValues:[role.password,token] });
       const delay = Math.min(3000 * (1.5 ** (attempt - 1)), 60000);
       const readinessDiagnostic = readB2ExplicitConnectionDiagnostic(lastReadinessFailure);
-      if (attempt >= 3 && readinessDiagnostic?.kind === 'EXIT_NONZERO') {
+      if (readinessDiagnostic?.kind === 'OUTPUT_INVALID') {
+        throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, false);
+      }
+      if (attempt >= 3 && !reconciliationDisabled && readinessDiagnostic?.kind === 'EXIT_NONZERO'
+        && mayReconcileNetworkBan(readinessDiagnostic.readinessFailureClass)) {
+        // A minted role may perform at most one exact inventory/delete/readback cycle.
+        // This prevents a changing or concurrent inventory from broadening one run
+        // into repeated provider security mutations.
+        reconciliationDisabled = true;
         let reconciliationContext;
         try { reconciliationContext = await verifyContext({ phase, projectRef, cwd, manifest }); }
         catch {
@@ -423,40 +592,87 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
         const reconciliationObservedAt = readClock();
         const requiredAfterReconciliation = NETWORK_RECONCILIATION_TIMEOUT_MS + delay
           + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS;
-        if (roleExpiresAt - reconciliationObservedAt >= requiredAfterReconciliation) {
-          reconciliation.attempted += 1;
-          const reconciliationStartedAt = monotonicClock();
-          try {
-            const reconciliationResult = await request({
-              url:NETWORK_BANS_URL,
-              method:'DELETE', redirect:'error', timeoutMs:NETWORK_RECONCILIATION_TIMEOUT_MS,
-              headers:{Authorization:`Bearer ${token}`},
-              body:{ipv4_addresses:[],requester_ip:true},
-            });
-            if (isRequesterUnbanSuccess(reconciliationResult)) {
-              reconciliation.succeeded += 1;
-              reconciliation.lastOutcome = 'SUCCESS';
-              reconciliation.lastHttpStatus = 200;
-            } else {
+        const hasReconciliationBudget =
+          roleExpiresAt - reconciliationObservedAt >= requiredAfterReconciliation;
+        if (hasReconciliationBudget) {
+          if (consumeNetworkReconciliationPermit(effectiveNetworkReconciliationPermit)) {
+            reconciliation.attempted += 1;
+            const reconciliationStartedAt = monotonicClock();
+            let deleteIntentRecorded = false;
+            try {
+              let before;
+              try {
+                before = snapshotNetworkBanInventory(await request({
+                  url:NETWORK_BANS_RETRIEVE_URL,
+                  method:'POST', redirect:'error', timeoutMs:NETWORK_REQUEST_TIMEOUT_MS,
+                  headers:{Authorization:`Bearer ${token}`},
+                }));
+              } catch (error) {
+                if (readB2ExplicitConnectionDiagnostic(error)) throw error;
+                throw connectionDiagnosticError({boundary:'READINESS',kind:'OUTPUT_INVALID',attempt:0});
+              }
+              if (before.length !== 1) {
+                reconciliation.failed += 1;
+                reconciliation.lastOutcome = 'NO_MATCH';
+                reconciliation.lastHttpStatus = null;
+              } else {
+                await persistNetworkReconciliationEvidence(recordNetworkReconciliation,
+                  networkReconciliationEvidence({phase,state:'DELETE_INTENT',attempt}),attempt);
+                deleteIntentRecorded = true;
+                const reconciliationResult = await request({
+                  url:NETWORK_BANS_URL,
+                  method:'DELETE', redirect:'error', timeoutMs:NETWORK_REQUEST_TIMEOUT_MS,
+                  headers:{Authorization:`Bearer ${token}`},
+                  body:{ipv4_addresses:[],requester_ip:true},
+                });
+                if (!isNetworkBanRemovalSuccess(reconciliationResult)) {
+                  reconciliation.failed += 1;
+                  reconciliation.lastOutcome = 'OUTPUT_INVALID';
+                  reconciliation.lastHttpStatus = null;
+                } else {
+                  let after;
+                  try {
+                    after = snapshotNetworkBanInventory(await request({
+                      url:NETWORK_BANS_RETRIEVE_URL,
+                      method:'POST', redirect:'error', timeoutMs:NETWORK_REQUEST_TIMEOUT_MS,
+                      headers:{Authorization:`Bearer ${token}`},
+                    }));
+                  } catch (error) {
+                    if (readB2ExplicitConnectionDiagnostic(error)) throw error;
+                    throw connectionDiagnosticError({boundary:'READINESS',kind:'OUTPUT_INVALID',attempt:0});
+                  }
+                  if (after.length === 0) {
+                    reconciliation.succeeded += 1;
+                    reconciliation.lastOutcome = 'SUCCESS';
+                    reconciliation.lastHttpStatus = 200;
+                  } else {
+                    reconciliation.failed += 1;
+                    reconciliation.lastOutcome = 'READBACK_MISMATCH';
+                    reconciliation.lastHttpStatus = 200;
+                  }
+                }
+              }
+            } catch (error) {
+              const diagnostic = readB2ExplicitConnectionDiagnostic(error);
+              if (diagnostic?.kind === 'CONTEXT_INVALID') throw error;
               reconciliation.failed += 1;
-              reconciliation.lastOutcome = 'OUTPUT_INVALID';
-              reconciliation.lastHttpStatus = null;
+              if (diagnostic?.kind === 'HTTP_REJECTED') {
+                reconciliation.lastOutcome = 'HTTP_REJECTED';
+                reconciliation.lastHttpStatus = diagnostic.httpStatus;
+              } else if (diagnostic?.kind === 'OUTPUT_INVALID') {
+                reconciliation.lastOutcome = 'OUTPUT_INVALID';
+                reconciliation.lastHttpStatus = null;
+              } else {
+                reconciliation.lastOutcome = 'TRANSPORT';
+                reconciliation.lastHttpStatus = null;
+              }
             }
-          } catch (error) {
-            reconciliation.failed += 1;
-            const diagnostic = readB2ExplicitConnectionDiagnostic(error);
-            if (diagnostic?.kind === 'HTTP_REJECTED') {
-              reconciliation.lastOutcome = 'HTTP_REJECTED';
-              reconciliation.lastHttpStatus = diagnostic.httpStatus;
-            } else if (diagnostic?.kind === 'OUTPUT_INVALID') {
-              reconciliation.lastOutcome = 'OUTPUT_INVALID';
-              reconciliation.lastHttpStatus = null;
-            } else {
-              reconciliation.lastOutcome = 'TRANSPORT';
-              reconciliation.lastHttpStatus = null;
+            reconciliation.lastElapsedMs = boundedElapsed(reconciliationStartedAt, monotonicClock());
+            if (deleteIntentRecorded) {
+              await persistNetworkReconciliationEvidence(recordNetworkReconciliation,
+                networkReconciliationEvidence({phase,state:'COMPLETE',attempt,reconciliation}),attempt);
             }
           }
-          reconciliation.lastElapsedMs = boundedElapsed(reconciliationStartedAt, monotonicClock());
         } else {
           reconciliation.skippedBudget += 1;
           if (reconciliation.attempted === 0) {
@@ -509,14 +725,22 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     if (inherited || result?.exitCode !== 0) {
       throw executionFailure({ boundary:pushBoundary, attempt:0, elapsedMs:pushElapsedMs, result, inherited });
     }
-    if (phase === 'apply') return {complete:true};
+    if (phase === 'apply') {
+      const completed = {complete:true};
+      successfulNetworkReconciliations.set(completed, snapshotNetworkReconciliation(reconciliation));
+      return completed;
+    }
     if (typeof result.stdout !== 'string' || !result.stdout.trimStart().startsWith('{') || result.stdout.includes(role.password)
       || result.stdout.includes(token)) {
       throw connectionDiagnosticError({ boundary:'DRY_RUN', kind:'OUTPUT_INVALID', attempt:0,
         elapsedMs:pushElapsedMs, exitCode:0, stdoutBytes:boundedBytes(result.stdout),
         stderrBytes:boundedBytes(result.stderr) });
     }
-    try { return verifyMigrationDryRun({text:result.stdout,manifest}); }
+    try {
+      const verified = verifyMigrationDryRun({text:result.stdout,manifest});
+      successfulNetworkReconciliations.set(verified, snapshotNetworkReconciliation(reconciliation));
+      return verified;
+    }
     catch {
       throw connectionDiagnosticError({ boundary:'DRY_RUN', kind:'OUTPUT_INVALID', attempt:0,
         elapsedMs:pushElapsedMs, exitCode:0, stdoutBytes:boundedBytes(result.stdout),
@@ -553,30 +777,35 @@ export async function runB2HermeticConnection({workspace,verifyContext,execute,.
 export function createB2HttpAdapter({fetchImpl=globalThis.fetch}={}) {
   if(typeof fetchImpl!=='function')fail();
   return async specification=>{
-    let reader;let poolerRequest;let roleRequest;let requesterUnbanRequest;let response;
+    let reader;let poolerRequest;let roleRequest;let networkBanListRequest;
+    let networkBanDeleteRequest;let response;
     try{
       const s=specification;
       poolerRequest=s?.url===POOLER_CONFIG_URL&&s.method==='GET'
         &&s.body===undefined;
       roleRequest=s?.url===LOGIN_ROLE_URL&&s.method==='POST'
         &&JSON.stringify(s.body)==='{"read_only":false}';
-      requesterUnbanRequest=s?.url===NETWORK_BANS_URL&&s.method==='DELETE'
-        &&JSON.stringify(s.body)==='{"ipv4_addresses":[],"requester_ip":true}';
-      if((!poolerRequest&&!roleRequest&&!requesterUnbanRequest)||s.redirect!=='error'||s.timeoutMs!==15000
+      networkBanListRequest=s?.url===NETWORK_BANS_RETRIEVE_URL&&s.method==='POST'
+        &&s.body===undefined;
+      networkBanDeleteRequest=s?.url===NETWORK_BANS_URL&&s.method==='DELETE'
+        &&isRequesterNetworkBanDelete(s.body);
+      if((!poolerRequest&&!roleRequest&&!networkBanListRequest&&!networkBanDeleteRequest)
+        ||s.redirect!=='error'||s.timeoutMs!==NETWORK_REQUEST_TIMEOUT_MS
         ||Object.keys(s.headers??{}).join(',')!=='Authorization'
         ||typeof s.headers.Authorization!=='string'||!/^Bearer [^\r\n\0]+$/.test(s.headers.Authorization))fail();
     }catch{fail();}
     try{
       const s=specification;
       response=await fetchImpl(s.url,{method:s.method,redirect:'error',signal:AbortSignal.timeout(15000),
-        headers:(roleRequest||requesterUnbanRequest)
+        headers:(roleRequest||networkBanDeleteRequest)
           ?{Authorization:s.headers.Authorization,'Content-Type':'application/json'}
           :{Authorization:s.headers.Authorization},
         ...(roleRequest?{body:'{"read_only":false}'}:{}),
-        ...(requesterUnbanRequest?{body:'{"ipv4_addresses":[],"requester_ip":true}'}:{}),
+        ...(networkBanDeleteRequest?{body:'{"ipv4_addresses":[],"requester_ip":true}'}:{}),
       });
     }catch{
-      if(requesterUnbanRequest)throw connectionDiagnosticError({boundary:'READINESS',kind:'TRANSPORT',attempt:0});
+      if(networkBanListRequest||networkBanDeleteRequest)throw connectionDiagnosticError({
+        boundary:'READINESS',kind:'TRANSPORT',attempt:0});
       fail();
     }
     const invalid=()=>{throw connectionDiagnosticError({boundary:poolerRequest?'POOLER_CONFIG':roleRequest?'LOGIN_ROLE':'READINESS',
@@ -584,16 +813,21 @@ export function createB2HttpAdapter({fetchImpl=globalThis.fetch}={}) {
     let responseStatus;let redirected;
     try{responseStatus=response.status;redirected=response.redirected;}catch{invalid();}
     if(!Number.isSafeInteger(responseStatus)||responseStatus<100||responseStatus>599||redirected===true)invalid();
-    if(requesterUnbanRequest){
+    if(networkBanListRequest&&responseStatus!==201){
+      try{await response.body?.cancel();}catch{}
+      throw connectionDiagnosticError({boundary:'READINESS',kind:'HTTP_REJECTED',attempt:0,
+        httpStatus:responseStatus});
+    }
+    if(networkBanDeleteRequest){
       if(responseStatus!==200){
         try{await response.body?.cancel();}catch{}
         throw connectionDiagnosticError({boundary:'READINESS',kind:'HTTP_REJECTED',attempt:0,
           httpStatus:responseStatus});
       }
       try{await response.body?.cancel();}catch{invalid();}
-      return {requesterUnbanned:true};
+      return {networkBanRemoved:true};
     }
-    if(responseStatus!==(roleRequest?201:200))invalid();
+    if(responseStatus!==(roleRequest||networkBanListRequest?201:200))invalid();
     const length=response.headers.get('content-length');
     if(length!==null && (!/^\d+$/.test(length)||Number(length)>65536))invalid();
     reader=response.body?.getReader();if(!reader)invalid();
@@ -602,8 +836,15 @@ export function createB2HttpAdapter({fetchImpl=globalThis.fetch}={}) {
       for(;;){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>65536)invalid();chunks.push(Buffer.from(value));}
     }catch(error){if(readB2ExplicitConnectionDiagnostic(error))throw error;fail();}
     finally{try{await reader.cancel();}catch{}reader.releaseLock();}
-    let value;try{value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));}catch{invalid();}
+    let value;try{
+      const source=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks));
+      value=JSON.parse(source);
+      if(networkBanListRequest)assertUniqueJsonKeys(source);
+    }catch{invalid();}
     if(poolerRequest){try{primarySessionPooler(value);}catch{invalid();}return value;}
+    if(networkBanListRequest){
+      try{return normalizeProviderNetworkBanInventory(value);}catch{invalid();}
+    }
     if(value?.role!=='cli_login_postgres'
       ||typeof value.password!=='string'||!value.password||value.password.includes('\0')
       ||!Number.isSafeInteger(value.ttl_seconds)||value.ttl_seconds<=0)invalid();
@@ -663,9 +904,14 @@ export function createB2Executor({workspace,execFileImpl=execFile,clock=Date.now
           callbackObserved=true;
           let elapsedMs=0;try{elapsedMs=boundedElapsed(startedAt,monotonicClock());}catch{}
           if(error){
-            const {kind,exitCode}=classifyChildProcessError(error);
+            let {kind,exitCode}=classifyChildProcessError(error);
+            const secretReflected=boundary==='READINESS'&&typeof stderr==='string'
+              &&stderr.includes(s.env.PGPASSWORD);
+            if(secretReflected)kind='OUTPUT_INVALID';
             reject(connectionDiagnosticError({boundary,kind,attempt:0,elapsedMs,exitCode,
-              stdoutBytes:boundedBytes(stdout),stderrBytes:boundedBytes(stderr)}));return;
+              stdoutBytes:boundedBytes(stdout),stderrBytes:boundedBytes(stderr),
+              ...(boundary==='READINESS'&&kind==='EXIT_NONZERO'
+                ?{readinessFailureClass:classifyReadinessStderr(stderr)}:{})}));return;
           }
           if(typeof stdout!=='string'||Buffer.byteLength(stdout)>s.maxBuffer){
             reject(connectionDiagnosticError({boundary,kind:'OUTPUT_INVALID',attempt:0,elapsedMs,
@@ -698,12 +944,20 @@ export async function runB2ProtectedMigration({operation,connection,now=()=>new 
     return verifyB2ProtectedReleaseMutation({...operation,requestedAt:now()});
   };
   revalidate();
+  // The workflow's earlier protected dry-run is the sole stage allowed to
+  // reconcile a requester-scoped network ban. The apply process performs its
+  // own exact dry-run again, but both of its phases are intentionally given an
+  // already-consumed permit so one HIGH run cannot mutate provider security
+  // state twice across separate Node processes.
+  const networkReconciliationPermit = createNetworkReconciliationPermit(true);
   let result;
   await executeB2ProtectedMutation({...operation,requestedAt:now(),stage:'migrations',mutate:async()=>{
     const verifyContext=async()=>{revalidate();return {cliVersion:'2.120.0',effectiveConfigVerified:true};};
-    await runB2HermeticConnection({...connection,phase:'dry-run',manifest:operation.manifest,verifyContext});
+    await runB2HermeticConnection({...connection,phase:'dry-run',manifest:operation.manifest,verifyContext,
+      networkReconciliationPermit});
     revalidate();
-    result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext});
+    result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext,
+      networkReconciliationPermit});
   }});
   return result;
 }
@@ -722,8 +976,14 @@ export async function runB2ProtectedDryRun({operation,connection,now=()=>new Dat
  };
  revalidate();
  const verifyContext=async()=>{revalidate();return {cliVersion:'2.120.0',effectiveConfigVerified:true};};
- const result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext});
- revalidate();return result;
+  const recordNetworkReconciliation = typeof connection.recordNetworkReconciliation === 'function'
+    ? connection.recordNetworkReconciliation
+    : async () => fail();
+  const result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext,
+    networkReconciliationPermit:createNetworkReconciliationPermit(),recordNetworkReconciliation});
+  const networkReconciliation = successfulNetworkReconciliations.get(result);
+  if (!networkReconciliation) fail();
+  revalidate();return Object.freeze({...result,network_reconciliation:networkReconciliation});
 }
 
 function functionDeploymentFail() {

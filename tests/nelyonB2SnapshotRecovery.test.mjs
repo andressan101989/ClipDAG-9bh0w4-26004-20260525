@@ -809,6 +809,53 @@ test('explicit migration connection runs inside existing protected mutation gate
   assert.deepEqual(await connection.runB2ProtectedMigration({operation,now:()=>AT,connection:parameters}),{complete:true});assert.equal(calls,8);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
+test('workflow dry-run is the sole reconciliation stage and preserves sanitized evidence',async()=>{
+ const connection=await import('../scripts/nelyon-b2-explicit-connection.mjs');
+ const {createHermeticMigrationWorkspace}=await import('../scripts/nelyon-b2-hermetic-workspace.mjs');
+ const f=fixture(),op=operationFixture(f);f.request.mode='release';f.manifest.resources.migrations=[];
+ op.currentGate={...op.currentGate,run_id:f.request.runId,release_id:f.request.releaseId,manifest_sha256:hash(release.canonicalJson(f.manifest))};
+ const root=mkdtempSync(join(process.cwd(),'.b2-workflow-reconciliation-'));try{
+  const binary=Buffer.from('fake');writeFileSync(join(root,'fake'),binary);const config=Buffer.from('');
+  const workspace=createHermeticMigrationWorkspace({parent:root,binaryPath:join(root,'fake'),binarySha256:hash(binary),files:[{path:'supabase/config.toml',bytes:config,sha256:hash(config)}]});
+  const repositoryRoot=bindExplicitConnectionSource(root,workspace,f,op);let stage='dry-run';let dryProbes=0;let protectedProbes=0;
+  let dryPushes=0,applyPushes=0,inventoryReads=0,deletes=0;
+  const request=async spec=>{
+   if(spec.method==='GET')return migrationPoolerConfig();
+   if(spec.url.endsWith('/cli/login-role'))return {role:'cli_login_postgres',password:'fixture-password',ttl_seconds:300};
+   if(spec.url.endsWith('/network-bans/retrieve')){
+    inventoryReads++;return {bannedIpv4Addresses:inventoryReads%2===1?['198.51.100.17']:[]};
+   }
+   if(spec.method==='DELETE'){
+    deletes++;assert.deepEqual(spec.body,{ipv4_addresses:[],requester_ip:true});return {networkBanRemoved:true};
+   }
+   assert.fail('unexpected request');
+  };
+  const execute=async spec=>{
+   if(spec.args[1]==='query'){
+    if(stage==='dry-run')return ++dryProbes<=3?{exitCode:1,stdout:'',stderr:'connection refused'}:{exitCode:0,stdout:'[{"ok":true}]',stderr:''};
+    protectedProbes++;return {exitCode:1,stdout:'',stderr:'connection refused'};
+   }
+   if(spec.args.includes('--dry-run')){
+    dryPushes++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:[],roles:[],seeds:[],upToDate:true}),stderr:''};
+   }
+   applyPushes++;return {exitCode:0,stdout:'',stderr:''};
+  };
+  const operation={repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root};
+  const records=[];
+  const common={workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture-token',request,execute,wait:async()=>{},clock:()=>Date.parse(AT),monotonicClock:()=>0,
+   recordNetworkReconciliation:async evidence=>records.push(evidence)};
+  assert.deepEqual(await connection.runB2ProtectedDryRun({operation,now:()=>AT,connection:{...common,phase:'dry-run'}}),{
+   complete:true,pending_versions:[],network_reconciliation:{attempted:1,succeeded:1,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0},
+  });
+  stage='protected';let captured;
+  await assert.rejects(()=>connection.runB2ProtectedMigration({operation,now:()=>AT,connection:{...common,phase:'apply'}}),error=>{captured=error;return true;});
+  assert.equal(captured.code,'B2_RECOVERY_AUTHORITY_INVALID');
+  assert.equal(connection.readB2ExplicitConnectionDiagnostic(captured),undefined);
+  assert.equal(dryProbes,4);assert.equal(protectedProbes,9);assert.equal(dryPushes,1);assert.equal(applyPushes,0);
+  assert.equal(inventoryReads,2);assert.equal(deletes,1);
+  assert.deepEqual(records.map(value=>value.state),['DELETE_INTENT','COMPLETE']);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
 test('post-mint protected authorization uses fresh clock rather than caller boolean',async()=>{
  const connection=await import('../scripts/nelyon-b2-explicit-connection.mjs');
  const {createHermeticMigrationWorkspace}=await import('../scripts/nelyon-b2-hermetic-workspace.mjs');
@@ -878,7 +925,9 @@ test('protected standalone dry-run requires full gate and cannot advance migrati
   await assert.rejects(()=>connection.runB2ProtectedDryRun({operation:{...operation,manifest,request,currentGate},connection:parameters,now:()=>AT}));
   assert.equal(requests,0);assert.equal(executes,0);
  }
- assert.deepEqual(await connection.runB2ProtectedDryRun({operation,connection:parameters,now:()=>AT}),{complete:true,pending_versions:[]});
+ assert.deepEqual(await connection.runB2ProtectedDryRun({operation,connection:parameters,now:()=>AT}),{
+  complete:true,pending_versions:[],network_reconciliation:{attempted:0,succeeded:0,failed:0,skippedBudget:0,lastOutcome:'NOT_ATTEMPTED',lastHttpStatus:null,lastElapsedMs:0},
+ });
  assert.equal(requests,2);assert.equal(executes,2);assert.equal(fs.existsSync(operation.proofPath),false);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

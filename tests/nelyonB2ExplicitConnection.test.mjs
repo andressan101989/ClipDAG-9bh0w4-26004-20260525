@@ -86,10 +86,10 @@ for(const [name,change] of [
 test('authentication failure stops once and hides remote message',async()=>{
  const {input,calls}=fixture(); input.execute=async spec=>{calls.push(spec);return {exitCode:1,stderr:secret+token};};
  await assert.rejects(()=>runB2ExplicitConnection(input),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
- assert.equal(calls.filter(value=>value?.args?.[1]==='query').length,9);
+ assert.equal(calls.filter(value=>value?.args?.[1]==='query').length,1);
  assert.equal(calls.filter(value=>value?.args?.[1]==='push').length,0);
 });
-test('readiness exhaustion exposes only a closed sanitized diagnostic for the final attempt',async()=>{
+test('readiness credential reflection is rejected immediately with a closed sanitized diagnostic',async()=>{
  const {input,calls}=fixture();let monotonic=0;
  input.monotonicClock=()=>{const value=monotonic;monotonic+=25;return value;};
  input.execute=async spec=>{calls.push(spec);return spec.args[1]==='query'
@@ -100,13 +100,11 @@ test('readiness exhaustion exposes only a closed sanitized diagnostic for the fi
  assert.equal(captured.stack,'Error: B2_EXPLICIT_CONNECTION_FAILED');
  assert.equal(Object.hasOwn(captured,'diagnostic'),false);
  const diagnostic=explicitConnection.readB2ExplicitConnectionDiagnostic(captured);
- assert.deepEqual(diagnostic,{phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',
-  attempt:9,elapsedMs:25,exitCode:28,stdoutBytes:1,stderrBytes:Buffer.byteLength(secret+token),
-  reconciliation:{attempted:6,succeeded:6,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:25},
-  terminalBudgetExhausted:false});
+ assert.deepEqual(diagnostic,{phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'OUTPUT_INVALID',
+  attempt:1,elapsedMs:25,exitCode:28,stdoutBytes:1,stderrBytes:Buffer.byteLength(secret+token)});
  assert.ok(Object.isFrozen(diagnostic));
  assert.doesNotMatch(JSON.stringify(diagnostic)+captured.stack,new RegExp(`${secret}|${token}`));
- assert.equal(calls.filter(value=>value?.args?.[1]==='query').length,9);
+ assert.equal(calls.filter(value=>value?.args?.[1]==='query').length,1);
 });
 test('transport failure does not fall back or expose token',async()=>{
  const {input,calls}=fixture();let monotonic=0;input.monotonicClock=()=>{const value=monotonic;monotonic+=25;return value;};
@@ -243,19 +241,23 @@ test('retries only the read-only readiness probe with the same role before migra
  assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
  assert.equal(mints,1);assert.equal(probes,2);assert.equal(pushes,1);assert.deepEqual(waits,[3000]);
 });
-test('reconciles only the requester network ban after the third nonzero readiness failure',async()=>{
- const {input,calls}=fixture();let probes=0;let pushes=0;const waits=[];const unbans=[];
+test('does not inspect or remove network bans until the third classified connection refusal',async()=>{
+ const {input,calls}=fixture();let probes=0;let pushes=0;let inventoryReads=0;
+ const waits=[];const unbans=[];
  input.request=async spec=>{
   calls.push(spec);
   if(spec.method==='GET')return primaryPoolerConfig();
-  if(spec.method==='POST')return {role:'cli_login_postgres',password:secret,ttl_seconds:300};
-  if(spec.method==='DELETE'){unbans.push(spec);return {requesterUnbanned:true};}
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return {bannedIpv4Addresses:inventoryReads===1?['198.51.100.17']:[]};
+  }
+  if(spec.url.endsWith('/cli/login-role'))return {role:'cli_login_postgres',password:secret,ttl_seconds:300};
+  if(spec.method==='DELETE'){unbans.push(spec);return {networkBanRemoved:true};}
   throw new Error('unexpected request');
  };
  input.wait=async delay=>waits.push(delay);
  input.execute=async spec=>{
   if(spec.args[1]==='query'){
-   probes++;return probes<=3?{exitCode:1,stdout:'',stderr:secret}:{exitCode:0,stdout:'[{"ok":true}]'};
+   probes++;return probes<=3?{exitCode:1,stdout:'',stderr:'connection refused'}:{exitCode:0,stdout:'[{"ok":true}]'};
   }
   pushes++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
  };
@@ -266,6 +268,7 @@ test('reconciles only the requester network ban after the third nonzero readines
  assert.equal(unbans[0].method,'DELETE');assert.equal(unbans[0].redirect,'error');assert.equal(unbans[0].timeoutMs,15000);
  assert.deepEqual(unbans[0].headers,{Authorization:`Bearer ${token}`});
  assert.deepEqual(unbans[0].body,{ipv4_addresses:[],requester_ip:true});
+ assert.equal(inventoryReads,2);
  assert.doesNotMatch(JSON.stringify(unbans),new RegExp(secret));
 });
 test('never unbans before the third nonzero readiness failure',async()=>{
@@ -273,66 +276,200 @@ test('never unbans before the third nonzero readiness failure',async()=>{
  const baseRequest=input.request;
  input.request=async spec=>{if(spec.method==='DELETE'){unbans++;return {requesterUnbanned:true};}return baseRequest(spec);};
  input.execute=async spec=>spec.args[1]==='query'
-  ?(++probes<=2?{exitCode:1,stdout:'',stderr:''}:{exitCode:0,stdout:'[{"ok":true}]'})
+  ?(++probes<=2?{exitCode:1,stdout:'',stderr:'connection refused'}:{exitCode:0,stdout:'[{"ok":true}]'})
   :{exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
  await runB2ExplicitConnection(input);assert.equal(probes,3);assert.equal(unbans,0);
 });
-test('requester unban is best-effort and cannot replace a successful readiness proof',async()=>{
+test('removes only one newly observed network ban and proves the exact readback before retrying readiness',async()=>{
+ const {input}=fixture();let probes=0;let inventoryReads=0;const requests=[];
+ input.request=async spec=>{
+  requests.push(spec);
+  if(spec.method==='GET')return primaryPoolerConfig();
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;
+   if(inventoryReads===1)return {bannedIpv4Addresses:['198.51.100.17']};
+   if(inventoryReads===2)return {bannedIpv4Addresses:[]};
+   assert.fail('unexpected inventory read');
+  }
+  if(spec.url.endsWith('/cli/login-role'))return {
+   role:'cli_login_postgres',password:secret,ttl_seconds:300,
+  };
+  if(spec.method==='DELETE')return {networkBanRemoved:true};
+  assert.fail('unexpected request');
+ };
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){
+   probes++;
+   if(probes<=3)return {exitCode:1,stdout:'',stderr:'connection refused'};
+   return {exitCode:0,stdout:'[{"ok":true}]'};
+  }
+  return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',
+   migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ };
+ assert.deepEqual(await runB2ExplicitConnection(input),{
+  complete:true,pending_versions:['20260102000000'],
+ });
+ const removals=requests.filter(spec=>spec.method==='DELETE');
+ assert.equal(inventoryReads,2);assert.equal(removals.length,1);
+ assert.deepEqual(removals[0].body,{ipv4_addresses:[],requester_ip:true});
+});
+test('a classified network restriction uses the same bounded requester-only reconciliation',async()=>{
+ const {input}=fixture();let probes=0;let inventoryReads=0;let deletes=0;
+ const baseRequest=input.request;
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return {bannedIpv4Addresses:inventoryReads===1?['198.51.100.17']:[]};
+  }
+  if(spec.method==='DELETE'){
+   deletes++;assert.deepEqual(spec.body,{ipv4_addresses:[],requester_ip:true});
+   return {networkBanRemoved:true};
+  }
+  return baseRequest(spec);
+ };
+ input.execute=async spec=>spec.args[1]==='query'
+  ?(++probes<=3?{exitCode:1,stdout:'',stderr:'network restriction'}:{exitCode:0,stdout:'[{"ok":true}]'})
+  :{exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
+ assert.equal(probes,4);assert.equal(inventoryReads,2);assert.equal(deletes,1);
+});
+test('authentication rejection never triggers a network-ban mutation',async()=>{
+ const {input}=fixture();let probes=0;let deletes=0;let inventoryReads=0;
+ input.request=async spec=>{
+  if(spec.method==='GET')return primaryPoolerConfig();
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return {bannedIpv4Addresses:[]};
+  }
+  if(spec.url.endsWith('/cli/login-role'))return {
+   role:'cli_login_postgres',password:secret,ttl_seconds:300,
+  };
+  if(spec.method==='DELETE'){deletes++;return {networkBanRemoved:true};}
+  assert.fail('unexpected request');
+ };
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){
+   probes++;return {exitCode:1,stdout:'',stderr:'password authentication failed'};
+  }
+  assert.fail('push must not run');
+ };
+ let captured;
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,9);assert.equal(inventoryReads,0);assert.equal(deletes,0);
+ assert.equal(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).readinessFailureClass,
+  'AUTHENTICATION_REJECTED');
+});
+for(const [stderr,expectedClass] of [
+ ['tenant or user not found','TENANT_OR_USER_NOT_FOUND'],
+ ['dial tcp: no such host','DNS_FAILURE'],
+ ['x509: certificate signed by unknown authority','TLS_FAILURE'],
+ ['i/o timeout','NETWORK_TIMEOUT'],
+ ['unrecognized provider failure','UNCLASSIFIED'],
+ ['connection refused; password authentication failed','UNCLASSIFIED'],
+ ['network restriction; tls certificate failure','UNCLASSIFIED'],
+])test(`readiness class ${expectedClass} for sanitized stderr never mutates network bans`,async()=>{
+ const {input}=fixture();let probes=0;let inventoryReads=0;let deletes=0;let captured;
+ const baseRequest=input.request;
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve')){inventoryReads++;return {bannedIpv4Addresses:['198.51.100.17']};}
+  if(spec.method==='DELETE'){deletes++;return {networkBanRemoved:true};}
+  return baseRequest(spec);
+ };
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr};}
+  assert.fail('push must not run');
+ };
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,9);assert.equal(inventoryReads,0);assert.equal(deletes,0);
+ const diagnostic=explicitConnection.readB2ExplicitConnectionDiagnostic(captured);
+ assert.equal(diagnostic.readinessFailureClass,expectedClass);
+ assert.equal(diagnostic.reconciliation,undefined);
+ assert.doesNotMatch(JSON.stringify(diagnostic),/198\.51\.100\.17|test-management-token|temporary-test-password/);
+});
+test('empty network-ban inventory is fail-closed and inspected only once',async()=>{
+ const {input}=fixture();let probes=0;let inventoryReads=0;let deletes=0;let captured;
+ input.monotonicClock=()=>0;
+ const baseRequest=input.request;
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve')){inventoryReads++;return {bannedIpv4Addresses:[]};}
+  if(spec.method==='DELETE'){deletes++;return {networkBanRemoved:true};}
+  return baseRequest(spec);
+ };
+ input.execute=async spec=>spec.args[1]==='query'
+  ?(probes++,{exitCode:1,stdout:'',stderr:'connection refused'}):assert.fail('push must not run');
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,9);assert.equal(inventoryReads,1);assert.equal(deletes,0);
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).reconciliation,{
+  attempted:1,succeeded:0,failed:1,skippedBudget:0,lastOutcome:'NO_MATCH',lastHttpStatus:null,lastElapsedMs:0,
+ });
+});
+test('explicit network-ban deletion failure is best-effort and cannot replace a successful readiness proof',async()=>{
  const {input}=fixture();let probes=0;let unbans=0;let pushes=0;
  const baseRequest=input.request;
- input.request=async spec=>{if(spec.method==='DELETE'){unbans++;throw new Error(secret+token);}return baseRequest(spec);};
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve'))return {bannedIpv4Addresses:['198.51.100.17']};
+  if(spec.method==='DELETE'){unbans++;throw new Error(secret+token);}return baseRequest(spec);
+ };
  input.execute=async spec=>{
-  if(spec.args[1]==='query')return ++probes<=3?{exitCode:1,stdout:'',stderr:''}:{exitCode:0,stdout:'[{"ok":true}]'};
+  if(spec.args[1]==='query')return ++probes<=3?{exitCode:1,stdout:'',stderr:'connection refused'}:{exitCode:0,stdout:'[{"ok":true}]'};
   pushes++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
  };
  assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
  assert.equal(unbans,1);assert.equal(probes,4);assert.equal(pushes,1);
 });
-test('requester unban never broadens to listed addresses during readiness exhaustion',async()=>{
- const {input}=fixture();let probes=0;const unbans=[];
+test('ambiguous network-ban inventory never broadens to multiple address deletion',async()=>{
+ const {input}=fixture();let probes=0;let inventoryReads=0;const unbans=[];
  const baseRequest=input.request;
- input.request=async spec=>{if(spec.method==='DELETE'){unbans.push(spec);return {requesterUnbanned:true};}return baseRequest(spec);};
- input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:''};}assert.fail('push must not run');};
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return {bannedIpv4Addresses:['198.51.100.17','203.0.113.10']};
+  }
+  if(spec.method==='DELETE'){unbans.push(spec);return {networkBanRemoved:true};}return baseRequest(spec);
+ };
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'connection refused'};}assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
- assert.equal(probes,9);assert.equal(unbans.length,6);
- for(const spec of unbans)assert.deepEqual(spec.body,{ipv4_addresses:[],requester_ip:true});
+ assert.equal(probes,9);assert.equal(inventoryReads,1);assert.equal(unbans.length,0);
 });
-test('terminal readiness diagnostic reports successful requester-only reconciliation without sensitive data',async()=>{
- const {input}=fixture();let captured;let probes=0;let unbans=0;
+test('terminal readiness diagnostic reports exact single-ban reconciliation without sensitive data',async()=>{
+ const {input}=fixture();let captured;let probes=0;let unbans=0;let inventoryReads=0;
  input.monotonicClock=()=>0;
  input.request=explicitConnection.createB2HttpAdapter({fetchImpl:async(url,options)=>{
   if(options.method==='GET')return new Response(JSON.stringify(primaryPoolerConfig()),{status:200});
-  if(options.method==='POST')return new Response(JSON.stringify({
+  if(url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return new Response(JSON.stringify({
+    banned_ipv4_addresses:inventoryReads%2===1?['198.51.100.17']:[]}),{status:201});
+  }
+  if(url.endsWith('/cli/login-role'))return new Response(JSON.stringify({
    role:'cli_login_postgres',password:secret,ttl_seconds:300}),{status:201});
   unbans++;return new Response(null,{status:200});
  }});
- input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:secret};}assert.fail('push must not run');};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'connection refused'};}assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
- assert.equal(probes,9);assert.equal(unbans,6);
+ assert.equal(probes,9);assert.equal(unbans,1);assert.equal(inventoryReads,2);
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
   phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:9,elapsedMs:0,
-  exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength(secret),
-  reconciliation:{attempted:6,succeeded:6,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0},
+  exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength('connection refused'),
+  readinessFailureClass:'CONNECTION_REFUSED',
+  reconciliation:{attempted:1,succeeded:1,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0},
   terminalBudgetExhausted:false,
  });
  assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),new RegExp(secret));
 });
-test('terminal readiness diagnostic reports rejected requester-only reconciliation without provider body',async()=>{
+test('terminal readiness diagnostic reports rejected inventory retrieval without provider body',async()=>{
  const {input}=fixture();let captured;let probes=0;
  input.monotonicClock=()=>0;
  const adapter=explicitConnection.createB2HttpAdapter({fetchImpl:async(url,options)=>{
   if(options.method==='GET')return new Response(JSON.stringify(primaryPoolerConfig()),{status:200});
-  if(options.method==='POST')return new Response(JSON.stringify({role:'cli_login_postgres',password:secret,ttl_seconds:300}),{status:201});
+  if(url.endsWith('/cli/login-role'))return new Response(JSON.stringify({role:'cli_login_postgres',password:secret,ttl_seconds:300}),{status:201});
   return new Response('SYNTHETIC_SECRET_MARKER',{status:403});
  }});
  input.request=adapter;
- input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'yy'};}assert.fail('push must not run');};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'connection refused'};}assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
  assert.equal(probes,9);
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
   phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:9,elapsedMs:0,
-  exitCode:1,stdoutBytes:0,stderrBytes:2,
-  reconciliation:{attempted:6,succeeded:0,failed:6,skippedBudget:0,lastOutcome:'HTTP_REJECTED',lastHttpStatus:403,lastElapsedMs:0},
+  exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength('connection refused'),
+  readinessFailureClass:'CONNECTION_REFUSED',
+  reconciliation:{attempted:1,succeeded:0,failed:1,skippedBudget:0,lastOutcome:'HTTP_REJECTED',lastHttpStatus:403,lastElapsedMs:0},
   terminalBudgetExhausted:false,
  });
  assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),/SYNTHETIC_SECRET_MARKER/);
@@ -341,15 +478,20 @@ test('terminal readiness diagnostic reports transport reconciliation failures wi
  const {input}=fixture();let captured;
  input.monotonicClock=()=>0;
  const baseRequest=input.request;
- input.request=async spec=>{if(spec.method==='DELETE')throw new Error(`SYNTHETIC_SECRET_MARKER${secret}${token}`);return baseRequest(spec);};
- input.execute=async spec=>{if(spec.args[1]==='query')return {exitCode:1,stdout:'',stderr:''};assert.fail('push must not run');};
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve'))return {bannedIpv4Addresses:['198.51.100.17']};
+  if(spec.method==='DELETE')throw new Error(`SYNTHETIC_SECRET_MARKER${secret}${token}`);
+  return baseRequest(spec);
+ };
+ input.execute=async spec=>{if(spec.args[1]==='query')return {exitCode:1,stdout:'',stderr:'connection refused'};assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
  assert.equal(captured.message,'B2_EXPLICIT_CONNECTION_FAILED');
  assert.equal(captured.stack,'Error: B2_EXPLICIT_CONNECTION_FAILED');
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
   phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:9,elapsedMs:0,
-  exitCode:1,stdoutBytes:0,stderrBytes:0,
-  reconciliation:{attempted:6,succeeded:0,failed:6,skippedBudget:0,lastOutcome:'TRANSPORT',lastHttpStatus:null,lastElapsedMs:0},
+  exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength('connection refused'),
+  readinessFailureClass:'CONNECTION_REFUSED',
+  reconciliation:{attempted:1,succeeded:0,failed:1,skippedBudget:0,lastOutcome:'TRANSPORT',lastHttpStatus:null,lastElapsedMs:0},
   terminalBudgetExhausted:false,
  });
  assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),new RegExp(`SYNTHETIC_SECRET_MARKER|${secret}|${token}`));
@@ -358,39 +500,77 @@ test('terminal readiness diagnostic rejects malformed reconciliation success as 
  const {input}=fixture();let captured;
  input.monotonicClock=()=>0;
  const baseRequest=input.request;
- input.request=async spec=>spec.method==='DELETE'?{requesterUnbanned:false}:baseRequest(spec);
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve'))return {bannedIpv4Addresses:['198.51.100.17']};
+  if(spec.method==='DELETE')return {networkBanRemoved:false};
+  return baseRequest(spec);
+ };
  input.execute=async spec=>spec.args[1]==='query'
-  ?{exitCode:1,stdout:'',stderr:''}:assert.fail('push must not run');
+  ?{exitCode:1,stdout:'',stderr:'connection refused'}:assert.fail('push must not run');
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).reconciliation,{
-  attempted:6,succeeded:0,failed:6,skippedBudget:0,lastOutcome:'OUTPUT_INVALID',lastHttpStatus:null,lastElapsedMs:0,
+  attempted:1,succeeded:0,failed:1,skippedBudget:0,lastOutcome:'OUTPUT_INVALID',lastHttpStatus:null,lastElapsedMs:0,
  });
 });
-test('terminal readiness diagnostic preserves mixed reconciliation outcomes and last success',async()=>{
- const {input}=fixture();let captured;let unbans=0;
+test('a readback mismatch permits at most one delete across all readiness failures',async()=>{
+ const {input}=fixture();let captured;let unbans=0;let inventoryReads=0;
  input.monotonicClock=()=>0;
  const baseRequest=input.request;
  input.request=async spec=>{
-  if(spec.method!=='DELETE')return baseRequest(spec);
-  unbans++;if(unbans===1)throw new Error('SYNTHETIC_SECRET_MARKER');
-  return {requesterUnbanned:true};
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return {bannedIpv4Addresses:['198.51.100.17']};
+  }
+  if(spec.method==='DELETE'){unbans++;return {networkBanRemoved:true};}
+  return baseRequest(spec);
  };
  input.execute=async spec=>spec.args[1]==='query'
-  ?{exitCode:1,stdout:'',stderr:''}:assert.fail('push must not run');
+  ?{exitCode:1,stdout:'',stderr:'connection refused'}:assert.fail('push must not run');
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
- assert.equal(unbans,6);
+ assert.equal(unbans,1);assert.equal(inventoryReads,2);
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).reconciliation,{
-  attempted:6,succeeded:5,failed:1,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0,
+  attempted:1,succeeded:0,failed:1,skippedBudget:0,lastOutcome:'READBACK_MISMATCH',lastHttpStatus:200,lastElapsedMs:0,
  });
 });
+for(const [name,responses,expectedDeletes] of [
+ ['ambiguous inventory',[
+  '{"banned_ipv4_addresses":["198.51.100.17","203.0.113.10"],"banned_ipv4_addresses":["198.51.100.17"]}',
+ ],0],
+ ['ambiguous readback',[
+  '{"banned_ipv4_addresses":["198.51.100.17"]}',
+  '{"banned_ipv4_addresses":["198.51.100.17"],"banned_ipv4_address\\u0065s":[]}',
+ ],1],
+])test(`${name} with duplicate JSON keys never becomes a successful reconciliation`,async()=>{
+ const {input}=fixture();let captured;let probes=0;let reads=0;let deletes=0;let pushes=0;
+ input.monotonicClock=()=>0;
+ input.request=explicitConnection.createB2HttpAdapter({fetchImpl:async(url,options)=>{
+  if(options.method==='GET')return new Response(JSON.stringify(primaryPoolerConfig()),{status:200});
+  if(url.endsWith('/cli/login-role'))return new Response(JSON.stringify({
+   role:'cli_login_postgres',password:secret,ttl_seconds:300}),{status:201});
+  if(url.endsWith('/network-bans/retrieve'))return new Response(responses[Math.min(reads++,responses.length-1)],{status:201});
+  deletes++;return new Response(null,{status:200});
+ }});
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'connection refused'};}
+  pushes++;return {exitCode:0,stdout:'{}'};
+ };
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,9);assert.equal(deletes,expectedDeletes);assert.equal(pushes,0);
+ assert.equal(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).reconciliation.lastOutcome,'OUTPUT_INVALID');
+});
 test('a later terminal readiness output failure retains prior reconciliation telemetry',async()=>{
- const {input}=fixture();let captured;let probes=0;
+ const {input}=fixture();let captured;let probes=0;let inventoryReads=0;
  input.monotonicClock=()=>0;
  const baseRequest=input.request;
- input.request=async spec=>spec.method==='DELETE'?{requesterUnbanned:true}:baseRequest(spec);
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return {bannedIpv4Addresses:inventoryReads===1?['198.51.100.17']:[]};
+  }
+  if(spec.method==='DELETE')return {networkBanRemoved:true};
+  return baseRequest(spec);
+ };
  input.execute=async spec=>{
   if(spec.args[1]!=='query')assert.fail('push must not run');
-  probes++;return probes<4?{exitCode:1,stdout:'',stderr:''}
+  probes++;return probes<4?{exitCode:1,stdout:'',stderr:'connection refused'}
    :{exitCode:0,stdout:`invalid-${secret}`,stderr:''};
  };
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
@@ -403,50 +583,98 @@ test('a later terminal readiness output failure retains prior reconciliation tel
  });
  assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),new RegExp(secret));
 });
+test('a completed reconciliation records intent and result before a later dry-run failure',async()=>{
+ const {input}=fixture();let captured;let probes=0;let inventoryReads=0;const records=[];
+ input.monotonicClock=()=>0;
+ input.recordNetworkReconciliation=async evidence=>records.push(evidence);
+ const baseRequest=input.request;
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve')){
+   inventoryReads++;return {bannedIpv4Addresses:inventoryReads===1?['198.51.100.17']:[]};
+  }
+  if(spec.method==='DELETE')return {networkBanRemoved:true};
+  return baseRequest(spec);
+ };
+ input.execute=async spec=>{
+  if(spec.args[1]==='query')return ++probes<=3?{exitCode:1,stdout:'',stderr:'connection refused'}:{exitCode:0,stdout:'[{"ok":true}]'};
+  return {exitCode:1,stdout:'',stderr:'synthetic dry-run failure'};
+ };
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).boundary,'DRY_RUN');
+ assert.deepEqual(records,[
+  {schema_version:1,phase:'dry-run',state:'DELETE_INTENT',readiness_attempt:3},
+  {schema_version:1,phase:'dry-run',state:'COMPLETE',readiness_attempt:3,reconciliation:{attempted:1,succeeded:1,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0}},
+ ]);
+ assert.doesNotMatch(JSON.stringify(records),new RegExp(`${secret}|${token}|198\\.51\\.100\\.17`));
+});
+test('failure to persist reconciliation intent prevents the provider mutation',async()=>{
+ const {input}=fixture();let probes=0;let deletes=0;let inventoryReads=0;let captured;
+ input.monotonicClock=()=>0;
+ input.recordNetworkReconciliation=async()=>{throw new Error('synthetic evidence failure');};
+ const baseRequest=input.request;
+ input.request=async spec=>{
+  if(spec.url.endsWith('/network-bans/retrieve')){inventoryReads++;return {bannedIpv4Addresses:['198.51.100.17']};}
+  if(spec.method==='DELETE'){deletes++;return {networkBanRemoved:true};}
+  return baseRequest(spec);
+ };
+ input.execute=async spec=>spec.args[1]==='query'
+  ?(probes++,{exitCode:1,stdout:'',stderr:'connection refused'}):assert.fail('push must not run');
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,3);assert.equal(inventoryReads,1);assert.equal(deletes,0);
+ const diagnostic=explicitConnection.readB2ExplicitConnectionDiagnostic(captured);
+ assert.equal(diagnostic.boundary,'READINESS');assert.equal(diagnostic.kind,'CONTEXT_INVALID');
+ assert.doesNotMatch(JSON.stringify(diagnostic),/synthetic evidence failure/);
+});
 test('terminal readiness diagnostic distinguishes budget-skipped reconciliation',async()=>{
  const {input}=fixture();let now=0;let captured;let probes=0;let unbans=0;
  input.clock=()=>now;input.monotonicClock=()=>0;
  input.request=async spec=>{
   if(spec.method==='GET')return primaryPoolerConfig();
   if(spec.method==='POST')return {role:'cli_login_postgres',password:secret,ttl_seconds:160};
-  if(spec.method==='DELETE'){unbans++;return {requesterUnbanned:true};}
+   if(spec.method==='DELETE'){unbans++;return {networkBanRemoved:true};}
   throw new Error('unexpected request');
  };
- input.wait=async delay=>{now+=delay;};
- input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'yy'};}assert.fail('push must not run');};
+ input.wait=async delay=>{now+=Math.ceil(delay);};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'connection refused'};}assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
  assert.equal(probes,5);assert.equal(unbans,0);
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
   phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:5,elapsedMs:0,
-  exitCode:1,stdoutBytes:0,stderrBytes:2,
-  reconciliation:{attempted:0,succeeded:0,failed:0,skippedBudget:3,lastOutcome:'SKIPPED_BUDGET',lastHttpStatus:null,lastElapsedMs:0},
+  exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength('connection refused'),
+  readinessFailureClass:'CONNECTION_REFUSED',
+  reconciliation:{attempted:0,succeeded:0,failed:0,skippedBudget:1,lastOutcome:'SKIPPED_BUDGET',lastHttpStatus:null,lastElapsedMs:0},
   terminalBudgetExhausted:true,
  });
 });
-test('a later budget skip preserves the last executed provider rejection',async()=>{
- const {input}=fixture();let now=0;let captured;let probes=0;let unbans=0;
+test('later readiness failures preserve the single provider rejection without retrying mutation',async()=>{
+ const {input}=fixture();let now=0;let captured;let probes=0;let inventoryRequests=0;
  input.clock=()=>now;input.monotonicClock=()=>0;
  input.request=explicitConnection.createB2HttpAdapter({fetchImpl:async(url,options)=>{
   if(options.method==='GET')return new Response(JSON.stringify(primaryPoolerConfig()),{status:200});
-  if(options.method==='POST')return new Response(JSON.stringify({
-   role:'cli_login_postgres',password:secret,ttl_seconds:174}),{status:201});
-  unbans++;return new Response(null,{status:403});
+  if(url.endsWith('/cli/login-role'))return new Response(JSON.stringify({
+   role:'cli_login_postgres',password:secret,ttl_seconds:199}),{status:201});
+  if(url.endsWith('/network-bans/retrieve')){
+   inventoryRequests++;return new Response('SYNTHETIC_SECRET_MARKER',{status:403});
+  }
+  assert.fail('unexpected provider request');
  }});
- input.wait=async delay=>{now+=delay;};
- input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'yy'};}assert.fail('push must not run');};
+ input.wait=async delay=>{now+=Math.ceil(delay);};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'connection refused'};}assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
- assert.equal(probes,5);assert.equal(unbans,1);
+ assert.equal(probes,7);assert.equal(inventoryRequests,1);
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
-  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:5,elapsedMs:0,
-  exitCode:1,stdoutBytes:0,stderrBytes:2,
-  reconciliation:{attempted:1,succeeded:0,failed:1,skippedBudget:2,lastOutcome:'HTTP_REJECTED',lastHttpStatus:403,lastElapsedMs:0},
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:7,elapsedMs:0,
+  exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength('connection refused'),
+  readinessFailureClass:'CONNECTION_REFUSED',
+  reconciliation:{attempted:1,succeeded:0,failed:1,skippedBudget:0,lastOutcome:'HTTP_REJECTED',lastHttpStatus:403,lastElapsedMs:0},
   terminalBudgetExhausted:true,
  });
+ assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),/SYNTHETIC_SECRET_MARKER/);
 });
 test('local spawn failures never trigger a provider security mutation',async()=>{
  const {input}=fixture();let unbans=0;let probes=0;
  const baseRequest=input.request;
- input.request=async spec=>{if(spec.method==='DELETE'){unbans++;return {requesterUnbanned:true};}return baseRequest(spec);};
+ input.request=async spec=>{if(spec.method==='DELETE'){unbans++;return {networkBanRemoved:true};}return baseRequest(spec);};
  input.execute=async spec=>{if(spec.args[1]==='query'){probes++;throw new Error(secret+token);}assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
  assert.equal(probes,9);assert.equal(unbans,0);
@@ -538,7 +766,7 @@ test('preserves the last sanitized readiness failure when no safe retry budget r
  let captured;await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
   phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:1,elapsedMs:0,
-  exitCode:28,stdoutBytes:1,stderrBytes:2});
+  exitCode:28,stdoutBytes:1,stderrBytes:2,readinessFailureClass:'UNCLASSIFIED'});
  assert.equal(probes,1);assert.equal(pushes,0);
 });
 for(const values of [[NaN],[0,-1],[0,0.5]]) {

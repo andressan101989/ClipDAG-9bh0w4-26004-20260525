@@ -3127,6 +3127,22 @@ jobs:
             --stage-output "$RUNNER_TEMP/nelyon-private-authority-public/migration-dry-run.json" \
             --verification-output "$RUNNER_TEMP/nelyon-private-authority-public/migration-dry-run-receipt.json"
 
+      - name: Retain sanitized migration connection evidence before cleanup
+        id: b2_migration_connection_evidence
+        if: always() && needs.plan.outputs.mode == 'release'
+        run: |
+          set -euo pipefail
+          for name in migration-dry-run.json migration-network-reconciliation-intent.json migration-network-reconciliation-result.json; do
+            source="$RUNNER_TEMP/nelyon-private-authority-public/$name"
+            destination="gate-evidence/$name"
+            if [ -e "$source" ]; then
+              test -f "$source"
+              test ! -L "$source"
+              test ! -e "$destination"
+              cp -- "$source" "$destination"
+            fi
+          done
+
       - name: Clean private authority scratch after migration dry-run
         id: b2_migration_dry_run_cleanup
         if: always() && needs.plan.outputs.mode == 'release'
@@ -3137,11 +3153,12 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.b2_migration_dry_run.outcome == 'success' &&
+          steps.b2_migration_connection_evidence.outcome == 'success' &&
           steps.b2_migration_dry_run_cleanup.outcome == 'success'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/migration-dry-run-receipt.json"
-          cp "$RUNNER_TEMP/nelyon-private-authority-public/migration-dry-run.json" gate-evidence/migration-dry-run.json
+          test -f gate-evidence/migration-dry-run.json
 
       - name: Verify independent private runtime closure before migrations
         if: needs.plan.outputs.mode == 'release'
@@ -4584,6 +4601,8 @@ jobs:
             gate-evidence/gate-proof.json
             gate-evidence/pre-snapshot-verification.json
             gate-evidence/migration-dry-run.json
+            gate-evidence/migration-network-reconciliation-intent.json
+            gate-evidence/migration-network-reconciliation-result.json
             gate-evidence/protected-stage-proofs.json
             gate-evidence/function-deployment-proof.json
             gate-evidence/pre-migration-revalidation.json

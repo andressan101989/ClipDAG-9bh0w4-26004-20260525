@@ -5908,6 +5908,8 @@ const RECOVERY_GATE_FILES = [
   'function-deployment-proof.json',
   'gate-proof.json',
   'migration-dry-run.json',
+  'migration-network-reconciliation-intent.json',
+  'migration-network-reconciliation-result.json',
   'postcheck-result.json',
   'pre-function-revalidation.json',
   'pre-migration-revalidation.json',
