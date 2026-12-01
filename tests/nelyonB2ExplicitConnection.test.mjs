@@ -289,12 +289,46 @@ test('does not sleep into the reserved push window after a failed probe',async()
  input.clock=()=>now;
  input.request=async spec=>spec.method==='GET'?primaryPoolerConfig():{role:'cli_login_postgres',password:secret,ttl_seconds:150};
  input.execute=async spec=>{
-  if(spec.args[1]==='query'){probes++;now=10000;return {exitCode:1,stdout:''};}
+  if(spec.args[1]==='query'){probes++;now=13000;return {exitCode:1,stdout:''};}
   pushes++;return {exitCode:0,stdout:'{}'};
  };
  input.wait=async()=>{waits++;};
  await assert.rejects(()=>runB2ExplicitConnection(input),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
  assert.equal(probes,1);assert.equal(waits,0);assert.equal(pushes,0);
+});
+test('uses the remaining safe readiness budget instead of discarding a viable final probe',async()=>{
+ const {input}=fixture();let now=0;let probes=0;let pushes=0;const timeouts=[];const deadlines=[];const notBefore=[];
+ input.clock=()=>now;
+ input.request=async spec=>spec.method==='GET'?primaryPoolerConfig():{role:'cli_login_postgres',password:secret,ttl_seconds:150};
+ input.wait=async delay=>{assert.equal(delay,3000);now+=delay;};
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){
+   probes++;timeouts.push(spec.timeoutMs);deadlines.push(spec.deadlineMs);notBefore.push(spec.notBeforeMs);
+   if(probes===1){now=10000;return {exitCode:28,stdout:'x',stderr:'yy'};}
+   now=14000;return {exitCode:0,stdout:'[{"ok":true}]'};
+  }
+  pushes++;deadlines.push(spec.deadlineMs);notBefore.push(spec.notBeforeMs);return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ };
+ assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
+ assert.equal(probes,2);assert.equal(pushes,1);assert.deepEqual(timeouts,[15000,12000]);
+ assert.deepEqual(deadlines,[25000,25000,145000]);
+ assert.deepEqual(notBefore,[0,13000,14000]);
+});
+test('preserves the last sanitized readiness failure when no safe retry budget remains',async()=>{
+ const {input}=fixture();let now=0;let probes=0;let pushes=0;
+ input.clock=()=>now;
+ input.monotonicClock=()=>0;
+ input.request=async spec=>spec.method==='GET'?primaryPoolerConfig():{role:'cli_login_postgres',password:secret,ttl_seconds:150};
+ input.wait=async delay=>{now+=delay;};
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){probes++;now=13000;return {exitCode:28,stdout:'x',stderr:'yy'};}
+  pushes++;return {exitCode:0,stdout:'{}'};
+ };
+ let captured;await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:1,elapsedMs:0,
+  exitCode:28,stdoutBytes:1,stderrBytes:2});
+ assert.equal(probes,1);assert.equal(pushes,0);
 });
 for(const values of [[NaN],[0,-1],[0,0.5]]) {
  test('rejects an invalid or regressing role-lifetime clock before mutation',async()=>{

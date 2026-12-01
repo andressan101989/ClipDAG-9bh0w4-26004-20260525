@@ -59,8 +59,8 @@ function workspaceFixture(){
  const bytes=Buffer.from('[functions.example]\nverify_jwt = true\n');
  return {root,workspace:createHermeticMigrationWorkspace({parent:root,binaryPath,binarySha256:hash(binary),files:[{path:'supabase/config.toml',bytes,sha256:hash(bytes)}]})};
 }
-const execution=w=>({executable:w.binaryPath,cwd:w.cwd,args:['db','push','--db-url',`postgresql://cli_login_postgres.${ref}@${poolerHost}:5432/postgres?sslmode=verify-full`,'--skip-vault','--yes','--dry-run','--output-format','json'],env:{PGPASSWORD:'test-pass'},shell:false,timeoutMs:120000,maxBuffer:1048576});
-const readiness=w=>({executable:w.binaryPath,cwd:w.cwd,args:['db','query','--db-url',`postgresql://cli_login_postgres.${ref}@${poolerHost}:5432/postgres?sslmode=verify-full`,'--agent=no','--output=json',"select session_user = 'cli_login_postgres' and current_user = 'postgres' and current_database() = 'postgres' as ok"],env:{PGPASSWORD:'test-pass'},shell:false,timeoutMs:15000,maxBuffer:65536});
+const execution=w=>({executable:w.binaryPath,cwd:w.cwd,args:['db','push','--db-url',`postgresql://cli_login_postgres.${ref}@${poolerHost}:5432/postgres?sslmode=verify-full`,'--skip-vault','--yes','--dry-run','--output-format','json'],env:{PGPASSWORD:'test-pass'},shell:false,timeoutMs:120000,notBeforeMs:0,deadlineMs:Number.MAX_SAFE_INTEGER,maxBuffer:1048576});
+const readiness=w=>({executable:w.binaryPath,cwd:w.cwd,args:['db','query','--db-url',`postgresql://cli_login_postgres.${ref}@${poolerHost}:5432/postgres?sslmode=verify-full`,'--agent=no','--output=json',"select session_user = 'cli_login_postgres' and current_user = 'postgres' and current_database() = 'postgres' as ok"],env:{PGPASSWORD:'test-pass'},shell:false,timeoutMs:15000,notBeforeMs:0,deadlineMs:Number.MAX_SAFE_INTEGER,maxBuffer:65536});
 test('executor uses pinned absolute binary, no shell and isolated environment',async()=>{
  assert.equal(typeof implementation.createB2Executor,'function');const {root,workspace}=workspaceFixture();try{let seen;
  const execute=implementation.createB2Executor({workspace,execFileImpl:(file,args,options,callback)=>{seen={file,args,options};callback(null,'{}','ignored');}});
@@ -74,6 +74,59 @@ test('executor permits only the exact bounded read-only readiness query',async()
  assert.deepEqual(await execute(readiness(workspace)),{exitCode:0,stdout:'[{"ok":true}]\n'});
  assert.equal(seen.options.timeout,15000);assert.equal(seen.options.maxBuffer,65536);
  assert.equal(seen.args.at(-1),"select session_user = 'cli_login_postgres' and current_user = 'postgres' and current_database() = 'postgres' as ok");
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('executor permits a reduced readiness timeout that preserves the migration push reserve',async()=>{
+ const {root,workspace}=workspaceFixture();try{let seen;
+ const execute=implementation.createB2Executor({workspace,execFileImpl:(file,args,options,callback)=>{seen={file,args,options};callback(null,'[{"ok":true}]\n','');}});
+ const specification=readiness(workspace);specification.timeoutMs=12000;
+ assert.deepEqual(await execute(specification),{exitCode:0,stdout:'[{"ok":true}]\n'});
+ assert.equal(seen.options.timeout,12000);assert.equal(seen.options.maxBuffer,65536);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('executor recalculates readiness timeout after the final workspace preflight',async()=>{
+ const {root,workspace}=workspaceFixture();try{let seen;
+ const execute=implementation.createB2Executor({workspace,clock:()=>1000,execFileImpl:(file,args,options,callback)=>{seen=options;callback(null,'[{"ok":true}]\n','');}});
+ const specification=readiness(workspace);specification.deadlineMs=13000;
+ assert.deepEqual(await execute(specification),{exitCode:0,stdout:'[{"ok":true}]\n'});
+ assert.equal(seen.timeout,12000);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('executor permits the exact ten-second readiness floor after preflight',async()=>{
+ const {root,workspace}=workspaceFixture();try{let calls=0;
+ const execute=implementation.createB2Executor({workspace,clock:()=>3000,execFileImpl:(file,args,options,callback)=>{calls++;assert.equal(options.timeout,10000);callback(null,'[{"ok":true}]\n','');}});
+ const specification=readiness(workspace);specification.deadlineMs=13000;
+ await execute(specification);assert.equal(calls,1);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('executor rejects a readiness spawn with only 9999 milliseconds after preflight',async()=>{
+ const {root,workspace}=workspaceFixture();try{let calls=0;let captured;
+ const execute=implementation.createB2Executor({workspace,clock:()=>3001,execFileImpl:(file,args,options,callback)=>{calls++;callback(null,'[{"ok":true}]\n','');}});
+ const specification=readiness(workspace);specification.deadlineMs=13000;
+ await assert.rejects(()=>execute(specification),error=>{captured=error;return true;});
+ assert.equal(calls,0);assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXPIRY_BUDGET',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0});
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('executor rejects a push whose final preflight consumed the protected mutation budget',async()=>{
+ const {root,workspace}=workspaceFixture();try{let calls=0;let captured;
+ const execute=implementation.createB2Executor({workspace,clock:()=>3001,execFileImpl:(file,args,options,callback)=>{calls++;callback(null,'{}','');}});
+ const specification=execution(workspace);specification.deadlineMs=123000;
+ await assert.rejects(()=>execute(specification),error=>{captured=error;return true;});
+ assert.equal(calls,0);assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'DRY_RUN',kind:'EXPIRY_BUDGET',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0});
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('executor rejects a final clock sample that regresses behind the orchestrator preflight',async()=>{
+ const {root,workspace}=workspaceFixture();try{let calls=0;let captured;
+ const execute=implementation.createB2Executor({workspace,clock:()=>3000,execFileImpl:(file,args,options,callback)=>{calls++;callback(null,'[{"ok":true}]\n','');}});
+ const specification=readiness(workspace);specification.notBeforeMs=3001;specification.deadlineMs=13000;
+ await assert.rejects(()=>execute(specification),error=>{captured=error;return true;});
+ assert.equal(calls,0);assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'CONTEXT_INVALID',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0});
  }finally{rmSync(root,{recursive:true,force:true});}
 });
 for(const [name,change] of [
@@ -197,7 +250,8 @@ test('connection orchestration aborts on the first persistent hermetic postcheck
  const {root,workspace}=workspaceFixture();try{
   const unexpected=join(workspace.homePath,'unexpected');
   let spawns=0;
-  const adapter=implementation.createB2Executor({workspace,monotonicClock:(()=>{let value=0;return()=>{const result=value;value+=25;return result;};})(),
+   const adapter=implementation.createB2Executor({workspace,clock:()=>0,
+    monotonicClock:(()=>{let value=0;return()=>{const result=value;value+=25;return result;};})(),
    execFileImpl:(f,a,o,cb)=>{spawns++;writeFileSync(unexpected,'bad');cb(null,'[{"ok":true}]','');}});
   const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;let monotonic=0;let captured;
   await assert.rejects(()=>implementation.runB2HermeticConnection({workspace,phase:'dry-run',projectRef:ref,host:`db.${ref}.supabase.co`,
@@ -211,6 +265,60 @@ test('connection orchestration aborts on the first persistent hermetic postcheck
   assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
    boundary:'HERMETIC_POSTCHECK',kind:'WORKSPACE_DRIFT',attempt:1,elapsedMs:25,exitCode:null,
    stdoutBytes:13,stderrBytes:0});
+  assert.equal(spawns,1);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('connection orchestration preserves the prior probe failure when concrete preflight exhausts the next budget',async()=>{
+ const {root,workspace}=workspaceFixture();try{let spawns=0;let waits=0;let adapterClockIndex=0;
+  const adapterClockValues=[0,15001];
+  const adapter=implementation.createB2Executor({workspace,clock:()=>adapterClockValues[Math.min(adapterClockIndex++,1)],
+   monotonicClock:()=>0,execFileImpl:(file,args,options,callback)=>{
+    spawns++;callback(Object.assign(new Error('SYNTHETIC_SECRET_MARKER'),{killed:false,code:28}),'x','yy');
+   }});
+  const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;let captured;
+  await assert.rejects(()=>implementation.runB2HermeticConnection({workspace,phase:'dry-run',projectRef:ref,
+   host:`db.${ref}.supabase.co`,token:'test-token',manifest:{resources:{migrations:[]}},clock:()=>0,
+   monotonicClock:()=>0,wait:async()=>{waits++;},verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),
+   request:async spec=>spec.method==='GET'?[{database_type:'PRIMARY',db_user:`postgres.${ref}`,db_host:poolerHost,
+    db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}]
+    :{role:'cli_login_postgres',password:'test-pass',ttl_seconds:150},execute:adapter}),error=>{captured=error;return true;});
+  assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
+   boundary:'READINESS',kind:'EXIT_NONZERO',attempt:1,elapsedMs:0,exitCode:28,stdoutBytes:1,stderrBytes:2});
+  assert.equal(spawns,1);assert.equal(waits,1);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('connection orchestration treats a regressing concrete clock as terminal context failure',async()=>{
+ const {root,workspace}=workspaceFixture();try{let spawns=0;let waits=0;let captured;
+  const adapter=implementation.createB2Executor({workspace,clock:()=>999,monotonicClock:()=>0,
+   execFileImpl:(file,args,options,callback)=>{spawns++;callback(null,'[{"ok":true}]','');}});
+  const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;
+  await assert.rejects(()=>implementation.runB2HermeticConnection({workspace,phase:'dry-run',projectRef:ref,
+   host:`db.${ref}.supabase.co`,token:'test-token',manifest:{resources:{migrations:[]}},clock:()=>1000,
+   monotonicClock:()=>0,wait:async()=>{waits++;},verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),
+   request:async spec=>spec.method==='GET'?[{database_type:'PRIMARY',db_user:`postgres.${ref}`,db_host:poolerHost,
+    db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}]
+    :{role:'cli_login_postgres',password:'test-pass',ttl_seconds:150},execute:adapter}),error=>{captured=error;return true;});
+  assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
+   boundary:'READINESS',kind:'CONTEXT_INVALID',attempt:1,elapsedMs:0,exitCode:null,stdoutBytes:0,stderrBytes:0});
+  assert.equal(spawns,0);assert.equal(waits,0);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('connection orchestration rejects an outer clock rollback even when the concrete clock recovers to its high-water',async()=>{
+ const {root,workspace}=workspaceFixture();try{let spawns=0;let captured;let outerIndex=0;let innerIndex=0;
+  const outerValues=[0,0,1000];const innerValues=[14000,14000];
+  const adapter=implementation.createB2Executor({workspace,
+   clock:()=>innerValues[Math.min(innerIndex++,innerValues.length-1)],monotonicClock:()=>0,
+   execFileImpl:(file,args,options,callback)=>{spawns++;callback(null,args[1]==='query'?'[{"ok":true}]':'{}','');}});
+  const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;
+  await assert.rejects(()=>implementation.runB2HermeticConnection({workspace,phase:'dry-run',projectRef:ref,
+   host:`db.${ref}.supabase.co`,token:'test-token',manifest:{resources:{migrations:[]}},
+   clock:()=>outerValues[Math.min(outerIndex++,outerValues.length-1)],monotonicClock:()=>0,wait:async()=>{},
+   verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),
+   request:async spec=>spec.method==='GET'?[{database_type:'PRIMARY',db_user:`postgres.${ref}`,db_host:poolerHost,
+    db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}]
+    :{role:'cli_login_postgres',password:'test-pass',ttl_seconds:150},execute:adapter}),error=>{captured=error;return true;});
+  assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
+   boundary:'DRY_RUN',kind:'CONTEXT_INVALID',attempt:0,elapsedMs:0,exitCode:null,stdoutBytes:0,stderrBytes:0});
   assert.equal(spawns,1);
  }finally{rmSync(root,{recursive:true,force:true});}
 });
