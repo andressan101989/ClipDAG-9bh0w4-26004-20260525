@@ -11,6 +11,7 @@ const ref='aewwdlvbwpczqyvkwvvj';
 const poolerHost='aws-0-us-east-1.pooler.supabase.com';
 const request=()=>({url:'https://api.supabase.com/v1/projects/aewwdlvbwpczqyvkwvvj/cli/login-role',method:'POST',redirect:'error',timeoutMs:15000,headers:{Authorization:'Bearer test-token'},body:{read_only:false}});
 const poolerRequest=()=>({url:`https://api.supabase.com/v1/projects/${ref}/config/database/pooler`,method:'GET',redirect:'error',timeoutMs:15000,headers:{Authorization:'Bearer test-token'}});
+const banListRequest=()=>({url:`https://api.supabase.com/v1/projects/${ref}/network-bans/retrieve`,method:'POST',redirect:'error',timeoutMs:15000,headers:{Authorization:'Bearer test-token'}});
 const unbanRequest=()=>({url:`https://api.supabase.com/v1/projects/${ref}/network-bans`,method:'DELETE',redirect:'error',timeoutMs:15000,headers:{Authorization:'Bearer test-token'},body:{ipv4_addresses:[],requester_ip:true}});
 const poolerConfig=()=>{const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;return [{identifier:'primary-fixture',database_type:'PRIMARY',is_using_scram_auth:true,db_user:`postgres.${ref}`,db_host:poolerHost,db_port:6543,db_name:'postgres',connection_string:connection,connectionString:connection,default_pool_size:15,max_client_conn:200,pool_mode:'transaction'}];};
 test('HTTP adapter uses fixed role endpoint with bounded timeout and redirect rejection',async()=>{
@@ -27,25 +28,63 @@ test('HTTP adapter reads only the fixed primary pooler endpoint with no body',as
  assert.equal(seen.options.method,'GET');assert.equal(seen.options.redirect,'error');
  assert.equal(seen.options.body,undefined);assert.deepEqual(seen.options.headers,{Authorization:'Bearer test-token'});
 });
-test('HTTP adapter can remove only the current requester network ban',async()=>{
+test('HTTP adapter reads the exact network-ban inventory without exposing provider objects',async()=>{
+ let seen;const adapter=implementation.createB2HttpAdapter({fetchImpl:async(url,options)=>{seen={url,options};return new Response(JSON.stringify({banned_ipv4_addresses:['198.51.100.17']}),{status:201});}});
+ assert.deepEqual(await adapter(banListRequest()),{bannedIpv4Addresses:['198.51.100.17']});
+ assert.equal(seen.url,`https://api.supabase.com/v1/projects/${ref}/network-bans/retrieve`);
+ assert.equal(seen.options.method,'POST');assert.equal(seen.options.body,undefined);
+ assert.deepEqual(seen.options.headers,{Authorization:'Bearer test-token'});
+});
+for(const [name,body] of [
+ ['literal duplicate key',
+  '{"banned_ipv4_addresses":["198.51.100.17","203.0.113.10"],"banned_ipv4_addresses":["198.51.100.17"]}'],
+ ['escaped-equivalent duplicate key',
+  '{"banned_ipv4_addresses":["198.51.100.17"],"banned_ipv4_address\\u0065s":[]}'],
+])test(`HTTP network-ban inventory rejects ${name} before object normalization`,async()=>{
+ const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response(body,{status:201})});
+ await assert.rejects(()=>adapter(banListRequest()),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
+});
+for(const status of [401,403,429,500])test(`HTTP network-ban inventory preserves only safe status ${status}`,async()=>{
+ const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('SYNTHETIC_SECRET_MARKER',{status})});
+ let captured;await assert.rejects(()=>adapter(banListRequest()),error=>{captured=error;return true;});
+ assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'HTTP_REJECTED',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0,httpStatus:status,
+ });
+ assert.doesNotMatch(JSON.stringify(implementation.readB2ExplicitConnectionDiagnostic(captured)),/SYNTHETIC_SECRET_MARKER/);
+});
+test('HTTP network-ban inventory classifies transport without exposing provider text',async()=>{
+ const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>{throw new Error('SYNTHETIC_SECRET_MARKER');}});
+ let captured;await assert.rejects(()=>adapter(banListRequest()),error=>{captured=error;return true;});
+ assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'TRANSPORT',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0,
+ });
+ assert.doesNotMatch(String(captured.stack),/SYNTHETIC_SECRET_MARKER/);
+});
+test('HTTP adapter can remove only the requester network ban',async()=>{
  let seen;const adapter=implementation.createB2HttpAdapter({fetchImpl:async(url,options)=>{seen={url,options};return new Response(null,{status:200});}});
- assert.deepEqual(await adapter(unbanRequest()),{requesterUnbanned:true});
+ assert.deepEqual(await adapter(unbanRequest()),{networkBanRemoved:true});
  assert.equal(seen.url,`https://api.supabase.com/v1/projects/${ref}/network-bans`);
  assert.equal(seen.options.method,'DELETE');assert.equal(seen.options.redirect,'error');
  assert.deepEqual(seen.options.headers,{Authorization:'Bearer test-token','Content-Type':'application/json'});
  assert.equal(seen.options.body,'{"ipv4_addresses":[],"requester_ip":true}');
 });
 for(const [name,change] of [
- ['listed address',s=>s.body.ipv4_addresses=['203.0.113.10']],
+ ['nonempty address list',s=>s.body.ipv4_addresses=['198.51.100.17']],
+ ['multiple addresses',s=>s.body.ipv4_addresses.push('198.51.100.17','203.0.113.10')],
+ ['invalid address',s=>s.body.ipv4_addresses=['not-an-ip']],
+ ['CIDR address',s=>s.body.ipv4_addresses=['198.51.100.0/24']],
+ ['IPv6 address',s=>s.body.ipv4_addresses=['2001:db8::1']],
  ['requester disabled',s=>s.body.requester_ip=false],
  ['extra property',s=>s.body.identifier='broad'],
  ['wrong method',s=>s.method='POST'],
  ['wrong endpoint',s=>s.url+='?all=true'],
-]) test(`HTTP requester-unban rejects ${name} before fetch`,async()=>{
+]) test(`HTTP explicit unban rejects ${name} before fetch`,async()=>{
  let calls=0;const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>{calls++;return new Response(null,{status:200});}});
  const spec=unbanRequest();change(spec);await assert.rejects(()=>adapter(spec),{message:'B2_EXPLICIT_CONNECTION_FAILED'});assert.equal(calls,0);
 });
-test('HTTP requester-unban rejects provider failure without exposing its body',async()=>{
+test('HTTP explicit unban rejects provider failure without exposing its body',async()=>{
  const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('SYNTHETIC_SECRET_MARKER',{status:403})});
  let captured;await assert.rejects(()=>adapter(unbanRequest()),error=>{captured=error;return true;});
  assert.equal(captured.message,'B2_EXPLICIT_CONNECTION_FAILED');
@@ -56,7 +95,7 @@ test('HTTP requester-unban rejects provider failure without exposing its body',a
  });
  assert.doesNotMatch(JSON.stringify(implementation.readB2ExplicitConnectionDiagnostic(captured)),/SYNTHETIC_SECRET_MARKER/);
 });
-for(const status of [401,403,429,500])test(`HTTP requester-unban preserves only safe status ${status}`,async()=>{
+for(const status of [401,403,429,500])test(`HTTP explicit unban preserves only safe status ${status}`,async()=>{
  const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('SYNTHETIC_SECRET_MARKER',{status})});
  let captured;await assert.rejects(()=>adapter(unbanRequest()),error=>{captured=error;return true;});
  assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
@@ -64,7 +103,7 @@ for(const status of [401,403,429,500])test(`HTTP requester-unban preserves only 
   exitCode:null,stdoutBytes:0,stderrBytes:0,httpStatus:status,
  });
 });
-test('HTTP requester-unban classifies transport without exposing provider text',async()=>{
+test('HTTP explicit unban classifies transport without exposing provider text',async()=>{
  const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>{throw new Error('SYNTHETIC_SECRET_MARKER');}});
  let captured;await assert.rejects(()=>adapter(unbanRequest()),error=>{captured=error;return true;});
  assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
@@ -72,6 +111,18 @@ test('HTTP requester-unban classifies transport without exposing provider text',
   exitCode:null,stdoutBytes:0,stderrBytes:0,
  });
  assert.doesNotMatch(String(captured.stack),/SYNTHETIC_SECRET_MARKER/);
+});
+for(const [name,body] of [
+ ['duplicate addresses',{banned_ipv4_addresses:['198.51.100.17','198.51.100.17']}],
+ ['invalid address',{banned_ipv4_addresses:['not-an-ip']}],
+ ['CIDR address',{banned_ipv4_addresses:['198.51.100.0/24']}],
+ ['IPv6 address',{banned_ipv4_addresses:['2001:db8::1']}],
+ ['unexpected wrapper',{backups:[]}],
+ ['extra property',{banned_ipv4_addresses:[],extra:true}],
+ ['excessive inventory',{banned_ipv4_addresses:Array.from({length:65},(_,index)=>`198.51.100.${index+1}`)}],
+])test(`HTTP network-ban inventory rejects ${name}`,async()=>{
+ const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response(JSON.stringify(body),{status:201})});
+ await assert.rejects(()=>adapter(banListRequest()),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
 });
 test('orchestration classifies a structurally invalid provider response as output, not transport',async()=>{
  const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('not-json',{status:200})});
@@ -317,11 +368,11 @@ test('connection orchestration aborts on the first persistent hermetic postcheck
 });
 test('a hermetic postcheck drift after reconciliation preserves its trusted diagnostic',async()=>{
  const {root,workspace}=workspaceFixture();try{
-  const unexpected=join(workspace.homePath,'unexpected');let spawns=0;let unbans=0;
+  const unexpected=join(workspace.homePath,'unexpected');let spawns=0;let unbans=0;let inventoryReads=0;
   const adapter=implementation.createB2Executor({workspace,clock:()=>0,monotonicClock:()=>0,
    execFileImpl:(file,args,options,callback)=>{
     spawns++;
-    if(spawns<4){callback(Object.assign(new Error('SYNTHETIC_SECRET_MARKER'),{killed:false,code:28}),'','');return;}
+    if(spawns<4){callback(Object.assign(new Error('SYNTHETIC_SECRET_MARKER'),{killed:false,code:28}),'','connection refused');return;}
     writeFileSync(unexpected,'bad');callback(null,'[{"ok":true}]','');
    }});
   const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;let captured;
@@ -331,13 +382,17 @@ test('a hermetic postcheck drift after reconciliation preserves its trusted diag
    request:async spec=>{
     if(spec.method==='GET')return [{database_type:'PRIMARY',db_user:`postgres.${ref}`,db_host:poolerHost,
      db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}];
-    if(spec.method==='POST')return {role:'cli_login_postgres',password:'test-pass',ttl_seconds:300};
-    unbans++;return {requesterUnbanned:true};
+    if(spec.url.endsWith('/cli/login-role'))return {role:'cli_login_postgres',password:'test-pass',ttl_seconds:300};
+    if(spec.url.endsWith('/network-bans/retrieve')){
+     inventoryReads++;return {bannedIpv4Addresses:inventoryReads===1?['198.51.100.17']:[]};
+    }
+    if(spec.method==='DELETE'){unbans++;return {networkBanRemoved:true};}
+    assert.fail('unexpected request');
    },execute:adapter}),error=>{captured=error;return true;});
   assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
    boundary:'HERMETIC_POSTCHECK',kind:'WORKSPACE_DRIFT',attempt:4,elapsedMs:0,exitCode:null,
    stdoutBytes:13,stderrBytes:0});
-  assert.equal(spawns,4);assert.equal(unbans,1);
+   assert.equal(spawns,4);assert.equal(unbans,1);assert.equal(inventoryReads,2);
   assert.equal(captured.stack,'Error: B2_EXPLICIT_CONNECTION_FAILED');
  }finally{rmSync(root,{recursive:true,force:true});}
 });
@@ -356,7 +411,8 @@ test('connection orchestration preserves the prior probe failure when concrete p
     db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}]
     :{role:'cli_login_postgres',password:'test-pass',ttl_seconds:150},execute:adapter}),error=>{captured=error;return true;});
   assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
-   boundary:'READINESS',kind:'EXIT_NONZERO',attempt:1,elapsedMs:0,exitCode:28,stdoutBytes:1,stderrBytes:2});
+    boundary:'READINESS',kind:'EXIT_NONZERO',attempt:1,elapsedMs:0,exitCode:28,stdoutBytes:1,stderrBytes:2,
+    readinessFailureClass:'UNCLASSIFIED'});
   assert.equal(spawns,1);assert.equal(waits,1);
  }finally{rmSync(root,{recursive:true,force:true});}
 });

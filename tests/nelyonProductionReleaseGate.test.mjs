@@ -5499,6 +5499,12 @@ test('source artifact recovery provenance binds the exact failed release and imm
   assert.equal(verified.source_manifest.identity.release_id, fixture.source.release_id);
   assert.equal(verified.source_observation.steps.postcheck, 'failure');
 
+  writeFileSync(join(fixture.gateEvidence.directory, 'migration-network-reconciliation-intent.json'),
+    '{"phase":"dry-run","state":"DELETE_INTENT"}\n');
+  writeFileSync(join(fixture.gateEvidence.directory, 'migration-network-reconciliation-result.json'),
+    '{"phase":"dry-run","state":"COMPLETE"}\n');
+  assert.equal(gate.verifyRecoveryArtifactProvenance(fixture).source_run_id, fixture.source.run_id);
+
   for (const mutate of [
     candidate => { candidate.run.head_sha = '1'.repeat(40); },
     candidate => { candidate.run.run_attempt = 2; },

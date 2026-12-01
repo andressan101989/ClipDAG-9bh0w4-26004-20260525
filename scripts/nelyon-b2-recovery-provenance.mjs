@@ -559,6 +559,7 @@ const ADMIN_ARCHIVE_FILES = Object.freeze([
 const RELEASE_ARCHIVE_FILES = Object.freeze(['auto-deploy-evidence.json', 'remote-evidence.json', 'request.json',
   'bundle/manifest.json', 'bundle/manifest.sha256', 'bundle/summary.md']);
 const GATE_ARCHIVE_FILES = Object.freeze(['protected-stage-proofs.json', 'gate-proof.json', 'migration-dry-run.json',
+  'migration-network-reconciliation-intent.json', 'migration-network-reconciliation-result.json',
   'function-deployment-proof.json',
   'postcheck-result.json', 'pre-function-revalidation.json', 'pre-migration-revalidation.json',
   'pre-snapshot-verification.json', 'revalidation.json', 'release-observation.json']);

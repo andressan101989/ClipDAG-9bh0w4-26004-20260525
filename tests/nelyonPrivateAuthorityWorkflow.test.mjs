@@ -898,6 +898,23 @@ test('both migration phases use protected controller with independent binary pin
   assert.match(deploy,/steps\.apply_migrations_cleanup\.outcome == 'success'/);
 });
 
+test('migration reconciliation evidence is retained before cleanup and uploaded even after failure',()=>{
+ const deploy=workflowJob(workflowText(),'deploy');
+ const retain=step(deploy,'Retain sanitized migration connection evidence before cleanup');
+ assert.match(retain,/if: always\(\) && needs\.plan\.outputs\.mode == 'release'/);
+ assert.match(retain,/migration-dry-run\.json/);
+ assert.match(retain,/migration-network-reconciliation-intent\.json/);
+ assert.match(retain,/migration-network-reconciliation-result\.json/);
+ assert.doesNotMatch(retain,/SUPABASE_ACCESS_TOKEN|PRIVATE_AUTHORITY_R2|env:/);
+ assert.ok(deploy.indexOf('name: Retain sanitized migration connection evidence before cleanup')
+  <deploy.indexOf('name: Clean private authority scratch after migration dry-run'));
+ const verify=step(deploy,'Verify exact remote migration dry-run before mutation');
+ assert.match(verify,/steps\.b2_migration_connection_evidence\.outcome == 'success'/);
+ const upload=deploy.slice(deploy.indexOf('name: Upload sanitized gate evidence'));
+ assert.match(upload,/gate-evidence\/migration-network-reconciliation-intent\.json/);
+ assert.match(upload,/gate-evidence\/migration-network-reconciliation-result\.json/);
+});
+
 
 test('B2 mutation proof retention runs after Edge cleanup without credentials or a success requirement',()=>{
  const deploy=workflowJob(workflowText(),'deploy'),retain=step(deploy,'Retain public B2 mutation attempt proofs even after failure');

@@ -874,6 +874,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
     const binaryPath=join(root,process.platform==='win32'?'fixture-supabase.exe':'fixture-supabase');
     writeFileSync(binaryPath,'synthetic binary bytes never executed');
     const pin=sha256(readFileSync(binaryPath));let mints=0,executions=0,time=SOURCE_AT,expireAfterMint=false,failApply=false;
+    let readinessFailures=0,networkInventoryReads=0,networkDeletes=0;
     const migrationRoot=join(root,'nelyon-private-authority-public');mkdirSync(migrationRoot,{recursive:true});
     const migrationEnvironment={...environment,NELYON_SUPABASE_CLI_SHA256:pin};
     const gatePath=join(root,'migration-current-gate.json');
@@ -891,6 +892,13 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
         if(expireAfterMint)time='2030-01-01T00:00:00.000Z';
         return new Response(JSON.stringify({role:'cli_login_postgres',password:'SYNTHETIC_DB_PASSWORD',ttl_seconds:300}),{status:201});
       }
+      if(String(input)==='https://api.supabase.com/v1/projects/aewwdlvbwpczqyvkwvvj/network-bans/retrieve') {
+        networkInventoryReads++;
+        return new Response(JSON.stringify({banned_ipv4_addresses:networkInventoryReads===1?['198.51.100.17']:[]}),{status:201});
+      }
+      if(String(input)==='https://api.supabase.com/v1/projects/aewwdlvbwpczqyvkwvvj/network-bans') {
+        assert.equal(options.method,'DELETE');networkDeletes++;return new Response(null,{status:200});
+      }
       return currentFetch(input,options);
     };
     const execMock=(file,args,options,callback)=>{
@@ -899,7 +907,10 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
       assert.equal(args.some(value=>value.includes('SYNTHETIC_DB_PASSWORD')),false);
       assert.equal(args.some(value=>value.includes('db.aewwdlvbwpczqyvkwvvj.supabase.co')),false);
       assert.equal(args.some(value=>value.includes('cli_login_postgres.aewwdlvbwpczqyvkwvvj@aws-0-us-east-1.pooler.supabase.com:5432')),true);
-      if(args[1]==='query'){callback(null,'[{"ok":true}]');return;}
+      if(args[1]==='query'){
+        if(readinessFailures>0){readinessFailures--;const error=new Error('synthetic');error.code=1;callback(error,'','connection refused');return;}
+        callback(null,'[{"ok":true}]');return;
+      }
       if(failApply&&!args.includes('--dry-run')){callback(new Error('synthetic timeout'));return;}
       callback(null,args.includes('--dry-run')?JSON.stringify({dryRun:true,message:'pending',migrations:manifest.resources.migrations.map(x=>x.path.split('/').at(-1)),roles:[],seeds:[],upToDate:false}):'applied');
     };
@@ -928,12 +939,23 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
     time=SOURCE_AT;
     expireAfterMint=true;assert.notEqual((await invoke('dryrun-migrations','expired-during-mint')).code,0);
     assert.equal(mints,1);assert.equal(executions,0);time=SOURCE_AT;expireAfterMint=false;mints=0;
+    readinessFailures=3;
     const dry=await invoke('dryrun-migrations','protected-dryrun');assert.equal(dry.code,0);
-    assert.equal(JSON.parse(readFileSync(dry.output)).complete,true);assert.equal(existsSync(join(migrationRoot,'protected-stage-proofs.json')),false);
+    const dryEvidence=JSON.parse(readFileSync(dry.output));
+    assert.equal(dryEvidence.complete,true);
+    const {lastElapsedMs,...reconciliation}=dryEvidence.network_reconciliation;
+    assert.equal(Number.isSafeInteger(lastElapsedMs)&&lastElapsedMs>=0&&lastElapsedMs<=300000,true);
+    assert.deepEqual(reconciliation,{attempted:1,succeeded:1,failed:0,skippedBudget:0,
+      lastOutcome:'SUCCESS',lastHttpStatus:200});
+    assert.deepEqual(JSON.parse(readFileSync(join(migrationRoot,'migration-network-reconciliation-intent.json'))),
+      {schema_version:1,phase:'dry-run',state:'DELETE_INTENT',readiness_attempt:3});
+    assert.equal(JSON.parse(readFileSync(join(migrationRoot,'migration-network-reconciliation-result.json'))).state,'COMPLETE');
+    assert.equal(networkInventoryReads,2);assert.equal(networkDeletes,1);
+    assert.equal(existsSync(join(migrationRoot,'protected-stage-proofs.json')),false);
     const applied=await invoke('apply-migrations','protected-apply');assert.equal(applied.code,0);
     assert.equal(JSON.parse(readFileSync(applied.output)).result,'MIGRATIONS_EXECUTED');
     assert.equal(JSON.parse(readFileSync(join(migrationRoot,'protected-stage-proofs.json')))[0].stage,'migrations');
-    assert.equal(mints,3);assert.equal(executions,6);
+    assert.equal(mints,3);assert.equal(executions,9);
     const blockedCheckpointPath=join(migrationRoot,'function-deployment-proof.json');
     mkdirSync(blockedCheckpointPath);
     const blockedCheckpoint=await invoke('deploy-functions','checkpoint-unavailable');
@@ -941,8 +963,8 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
     assert.deepEqual(JSON.parse(readFileSync(join(migrationRoot,'protected-stage-proofs.json'))).map(item=>item.stage),
       ['migrations'], 'functions stage must not publish before its durable checkpoint exists');
     rmSync(blockedCheckpointPath,{recursive:true,force:false});
-    assert.equal(mints,3);assert.equal(executions,6);
-    assert.notEqual((await invoke('apply-migrations','duplicate-apply')).code,0);assert.equal(mints,3);assert.equal(executions,6);
+    assert.equal(mints,3);assert.equal(executions,9);
+    assert.notEqual((await invoke('apply-migrations','duplicate-apply')).code,0);assert.equal(mints,3);assert.equal(executions,9);
     const failureRoot=join(root,'failed-attempt'),failurePublic=join(failureRoot,'nelyon-private-authority-public'),failureGate=join(failureRoot,'gate-evidence');
     mkdirSync(failurePublic,{recursive:true});mkdirSync(failureGate);
     const failurePre=join(failurePublic,'pre.json'),failureGatePath=join(failurePublic,'gate.json');
@@ -953,7 +975,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
     assert.equal(retainB2MigrationAttemptProof({trustedProofRoot:failurePublic,destinationDirectory:failureGate,manifest,request:releaseRequest,expectedReceipt}),true);
     const retained=JSON.parse(readFileSync(join(failureGate,'protected-stage-proofs.json')));
     assert.equal(retained[0].stage,'migrations');assert.equal(Object.hasOwn(retained[0],'complete'),false);
-    assert.equal(mints,5);assert.equal(executions,10);
+    assert.equal(mints,5);assert.equal(executions,13);
 
   });
 

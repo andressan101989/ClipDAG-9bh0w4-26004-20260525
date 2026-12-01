@@ -122,6 +122,63 @@ export function writeFunctionProofCheckpoint(target, proof) {
   }
 }
 
+function migrationNetworkReconciliationRecord(value, expectedKeys) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || types.isProxy(value)
+    || ![Object.prototype,null].includes(Object.getPrototypeOf(value))) throw new Error('blocked');
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  if (JSON.stringify(Object.keys(descriptors)) !== JSON.stringify(expectedKeys)
+    || Object.values(descriptors).some(descriptor => !Object.hasOwn(descriptor,'value')
+      || !descriptor.enumerable)) throw new Error('blocked');
+  return Object.fromEntries(expectedKeys.map(key=>[key,descriptors[key].value]));
+}
+
+function normalizedMigrationNetworkReconciliationEvidence(value) {
+  const common = migrationNetworkReconciliationRecord(value,
+    value?.state === 'COMPLETE'
+      ? ['schema_version','phase','state','readiness_attempt','reconciliation']
+      : ['schema_version','phase','state','readiness_attempt']);
+  if (common.schema_version !== 1 || common.phase !== 'dry-run'
+    || !['DELETE_INTENT','COMPLETE'].includes(common.state)
+    || !Number.isSafeInteger(common.readiness_attempt)
+    || common.readiness_attempt < 1 || common.readiness_attempt > 9) throw new Error('blocked');
+  if (common.state === 'DELETE_INTENT') return Object.freeze(common);
+  const reconciliation = migrationNetworkReconciliationRecord(common.reconciliation,
+    ['attempted','succeeded','failed','skippedBudget','lastOutcome','lastHttpStatus','lastElapsedMs']);
+  if (reconciliation.attempted !== 1
+    || reconciliation.succeeded + reconciliation.failed !== 1
+    || reconciliation.skippedBudget !== 0
+    || !['SUCCESS','READBACK_MISMATCH','HTTP_REJECTED','TRANSPORT','OUTPUT_INVALID']
+      .includes(reconciliation.lastOutcome)
+    || !(reconciliation.lastHttpStatus === null
+      || (Number.isSafeInteger(reconciliation.lastHttpStatus)
+        && reconciliation.lastHttpStatus >= 100 && reconciliation.lastHttpStatus <= 599))
+    || !Number.isSafeInteger(reconciliation.lastElapsedMs)
+    || reconciliation.lastElapsedMs < 0 || reconciliation.lastElapsedMs > 300000) throw new Error('blocked');
+  return Object.freeze({...common,reconciliation:Object.freeze(reconciliation)});
+}
+
+function writeMigrationNetworkReconciliationEvidence(trustedProofRoot, evidence) {
+  const normalized = normalizedMigrationNetworkReconciliationEvidence(evidence);
+  const basename = normalized.state === 'DELETE_INTENT'
+    ? 'migration-network-reconciliation-intent.json'
+    : 'migration-network-reconciliation-result.json';
+  const target = path.join(trustedProofRoot,basename);
+  const rootStat = lstatSync(trustedProofRoot);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()
+    || realpathSync(trustedProofRoot) !== trustedProofRoot
+    || path.dirname(target) !== trustedProofRoot
+    || lstatSync(target,{throwIfNoEntry:false})) throw new Error('blocked');
+  let descriptor;
+  try {
+    descriptor = openSync(target,'wx',0o600);
+    writeFileSync(descriptor,canonicalJson(normalized),{encoding:'utf8'});
+    fsyncSync(descriptor);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+  return true;
+}
+
 const AUTHORITY_ISSUANCE_FILE_OPERATIONS = Object.freeze({
   openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync,
 });
@@ -1061,7 +1118,11 @@ export function createPrivateAuthorityProductionHost({ publicInputs, environment
           const connection = {phase:action === 'apply-migrations' ? 'apply' : 'dry-run',workspace,
             projectRef:policy.supabase.project_ref,host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',
             token:environmentText(environment,'SUPABASE_ACCESS_TOKEN',/^[\x21-\x7e]{1,2048}$/u),
-            request:createB2HttpAdapter({fetchImpl}),execute:createB2Executor({workspace,execFileImpl:migrationExecFileImpl})};
+            request:createB2HttpAdapter({fetchImpl}),execute:createB2Executor({workspace,execFileImpl:migrationExecFileImpl}),
+            recordNetworkReconciliation:evidence=>{
+              if(action!=='dryrun-migrations')throw new Error('blocked');
+              return writeMigrationNetworkReconciliationEvidence(trustedProofRoot,evidence);
+            }};
           const result = await (action === 'apply-migrations' ? runB2ProtectedMigration : runB2ProtectedDryRun)({operation,connection,now:guardedClock});
           const evidence = action === 'apply-migrations'
             ? {schema_version:1,result:'MIGRATIONS_EXECUTED',manifest_sha256:sha256Hex(canonicalJson(manifest)),complete:result.complete}
