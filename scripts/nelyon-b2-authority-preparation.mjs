@@ -210,6 +210,29 @@ function exactReviewedJsonBytes(value, expectedDigest, expectedBytes) {
   return JSON.parse(value);
 }
 
+/** Bind one archived OCI layer to both its descriptor and the exact config DiffID. */
+export function verifyB2ReviewedOciLayerIdentity(input) {
+  try {
+    own(input, ['descriptor', 'compressedBytes', 'compressedSha256', 'expectedDiffId', 'uncompressedSha256']);
+    const descriptor = copy(input.descriptor);
+    const digest = /^sha256:[0-9a-f]{64}$/u;
+    if (!['application/vnd.oci.image.layer.v1.tar', 'application/vnd.oci.image.layer.v1.tar+gzip']
+      .includes(descriptor?.mediaType)
+      || typeof descriptor.digest !== 'string' || !digest.test(descriptor.digest)
+      || !Number.isSafeInteger(descriptor.size) || descriptor.size < 1
+      || !Number.isSafeInteger(input.compressedBytes) || input.compressedBytes < 1
+      || input.compressedBytes !== descriptor.size
+      || typeof input.compressedSha256 !== 'string' || !digest.test(input.compressedSha256)
+      || input.compressedSha256 !== descriptor.digest
+      || typeof input.expectedDiffId !== 'string' || !digest.test(input.expectedDiffId)
+      || typeof input.uncompressedSha256 !== 'string' || !digest.test(input.uncompressedSha256)
+      || input.uncompressedSha256 !== input.expectedDiffId
+      || descriptor.mediaType === 'application/vnd.oci.image.layer.v1.tar'
+        && descriptor.digest !== input.expectedDiffId) fail();
+    return true;
+  } catch { fail(); }
+}
+
 /** Verify the reviewed index and config across OCI/containerd and Docker legacy archives. */
 export function verifyB2ReviewedPostgresImageIdentity(input) {
   try {
@@ -243,14 +266,17 @@ export function verifyB2ReviewedPostgresImageIdentity(input) {
         || layoutIndex.mediaType !== 'application/vnd.oci.image.index.v1+json'
         || !Array.isArray(layoutIndex.manifests) || layoutIndex.manifests.length !== 1) fail();
       const layoutDescriptor = layoutIndex.manifests[0];
-      const expectedLayoutDescriptor = input.archiveFormat === 'oci'
-        ? { mediaType: 'application/vnd.oci.image.index.v1+json',
-          digest: REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST, size: 1609 }
-        : { mediaType: 'application/vnd.oci.image.manifest.v1+json',
-          digest: REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST, size: 5775 };
-      if (layoutDescriptor?.mediaType !== expectedLayoutDescriptor.mediaType
-        || layoutDescriptor.digest !== expectedLayoutDescriptor.digest
-        || layoutDescriptor.size !== expectedLayoutDescriptor.size) fail();
+      if (input.archiveFormat === 'oci') {
+        if (layoutDescriptor?.mediaType !== 'application/vnd.oci.image.index.v1+json'
+          || layoutDescriptor.digest !== REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST
+          || layoutDescriptor.size !== 1609) fail();
+      } else if (layoutDescriptor?.mediaType !== 'application/vnd.oci.image.manifest.v1+json'
+        || typeof layoutDescriptor.digest !== 'string'
+        || !/^sha256:[0-9a-f]{64}$/u.test(layoutDescriptor.digest)
+        || layoutDescriptor.digest === REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST
+        || layoutDescriptor.digest === REVIEWED_POSTGRES_IMAGE_ID
+        || !Number.isSafeInteger(layoutDescriptor.size)
+        || layoutDescriptor.size < 1 || layoutDescriptor.size > 16 * 1024 * 1024) fail();
       if (input.archiveFormat === 'oci') {
         const imageIndex = exactReviewedJsonBytes(
           input.imageIndexJson, REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST, 1609,
@@ -263,19 +289,31 @@ export function verifyB2ReviewedPostgresImageIdentity(input) {
         if (amd64.length !== 1 || amd64[0].mediaType !== 'application/vnd.oci.image.manifest.v1+json'
           || amd64[0].digest !== REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST || amd64[0].size !== 5775) fail();
       } else if (input.imageIndexJson !== null) fail();
-      const platformManifest = exactReviewedJsonBytes(
-        input.platformManifestJson, REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST, 5775,
-      );
+      let platformManifest;
+      if (input.archiveFormat === 'oci') {
+        platformManifest = exactReviewedJsonBytes(
+          input.platformManifestJson, REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST, 5775,
+        );
+      } else if (input.archiveFormat === 'oci-platform') {
+        platformManifest = exactReviewedJsonBytes(
+          input.platformManifestJson, layoutDescriptor.digest, layoutDescriptor.size,
+        );
+      } else fail();
       if (platformManifest.schemaVersion !== 2
         || platformManifest.mediaType !== 'application/vnd.oci.image.manifest.v1+json'
         || platformManifest.config?.mediaType !== 'application/vnd.oci.image.config.v1+json'
         || platformManifest.config.digest !== REVIEWED_POSTGRES_IMAGE_ID
         || platformManifest.config.size !== 13540
         || !Array.isArray(platformManifest.layers) || platformManifest.layers.length !== diffIds.length) fail();
-      const expectedLayers = platformManifest.layers.map(layer => {
-        if (layer?.mediaType !== 'application/vnd.oci.image.layer.v1.tar+gzip'
+      const expectedLayers = platformManifest.layers.map((layer, index) => {
+        const acceptedMediaTypes = input.archiveFormat === 'oci-platform'
+          ? ['application/vnd.oci.image.layer.v1.tar', 'application/vnd.oci.image.layer.v1.tar+gzip']
+          : ['application/vnd.oci.image.layer.v1.tar+gzip'];
+        if (!acceptedMediaTypes.includes(layer?.mediaType)
           || typeof layer.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/u.test(layer.digest)
-          || !Number.isSafeInteger(layer.size) || layer.size < 1) fail();
+          || !Number.isSafeInteger(layer.size) || layer.size < 1
+          || layer.mediaType === 'application/vnd.oci.image.layer.v1.tar'
+            && layer.digest !== diffIds[index]) fail();
         return 'blobs/sha256/' + layer.digest.slice(7);
       });
       if (record.Config !== 'blobs/sha256/' + REVIEWED_POSTGRES_IMAGE_ID.slice(7)

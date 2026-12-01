@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix, resolve, win32 } from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { verifyB2ReviewedPostgresImageIdentity } from './nelyon-b2-authority-preparation.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { createGunzip } from 'node:zlib';
+import {
+  verifyB2ReviewedOciLayerIdentity,
+  verifyB2ReviewedPostgresImageIdentity,
+} from './nelyon-b2-authority-preparation.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const expectedImageIndexDigest = 'sha256:80d7b27c3e8d77cfa7226eee9508671796da214781ff15a35b3670d7ad5ee453';
@@ -53,7 +58,7 @@ let imageArchive = null;
 const run = (command, args, options = {}) => {
   const result = spawnSync(command, args, {
     cwd: repository,
-    encoding: 'utf8',
+    encoding: options.encoding ?? 'utf8',
     windowsHide: true,
     timeout: options.timeout ?? 45_000,
     input: options.input,
@@ -66,7 +71,7 @@ const run = (command, args, options = {}) => {
 };
 
 const docker = (args, options) => run(dockerBin, args, options);
-const reviewedImageArchiveInput = imageMetadata => {
+const reviewedImageArchiveInput = async imageMetadata => {
   assert.equal(typeof imageArchive, 'string', 'reviewed image archive must be initialized');
   const listed = run(tarBin, ['-tf', imageArchive], { timeout: 30_000 }).stdout
     .split(/\r?\n/u).filter(Boolean);
@@ -80,9 +85,98 @@ const reviewedImageArchiveInput = imageMetadata => {
       && !entries.has(path), `unsafe or duplicate reviewed image archive entry: ${JSON.stringify(name)}`);
     entries.add(path);
   }
-  const readEntry = path => {
+  const readEntryBytes = path => {
     assert.equal(entries.has(path), true, `reviewed image archive entry missing: ${path}`);
-    return run(tarBin, ['-xOf', imageArchive, path], { timeout: 30_000 }).stdout;
+    const bytes = run(tarBin, ['-xOf', imageArchive, path], { timeout: 30_000, encoding: null }).stdout;
+    assert.equal(Buffer.isBuffer(bytes), true, `reviewed image archive entry must be exact bytes: ${path}`);
+    return bytes;
+  };
+  const readEntry = path => {
+    const bytes = readEntryBytes(path);
+    const value = bytes.toString('utf8');
+    assert.deepEqual(Buffer.from(value, 'utf8'), bytes, `reviewed image archive entry must be UTF-8: ${path}`);
+    return value;
+  };
+  const archiveBlobPath = descriptor => {
+    assert.equal(typeof descriptor?.digest, 'string', 'reviewed OCI descriptor digest must be a string');
+    assert.match(descriptor.digest, /^sha256:[0-9a-f]{64}$/u, 'reviewed OCI descriptor digest must be sha256');
+    assert.equal(Number.isSafeInteger(descriptor.size) && descriptor.size > 0, true,
+      'reviewed OCI descriptor size must be a positive safe integer');
+    return `blobs/sha256/${descriptor.digest.slice(7)}`;
+  };
+  const verifyArchiveBlob = descriptor => {
+    const path = archiveBlobPath(descriptor);
+    const bytes = readEntryBytes(path);
+    assert.equal(bytes.length, descriptor.size, `reviewed OCI archive blob size mismatch: ${path}`);
+    assert.equal(`sha256:${sha256(bytes)}`, descriptor.digest,
+      `reviewed OCI archive blob digest mismatch: ${path}`);
+    return { path, bytes };
+  };
+  const verifyArchiveBlobStream = (descriptor, expectedDiffId) => {
+    const path = archiveBlobPath(descriptor);
+    assert.equal(entries.has(path), true, `reviewed image archive entry missing: ${path}`);
+    return new Promise((accept, reject) => {
+      const compressedDigest = createHash('sha256');
+      const uncompressedDigest = createHash('sha256');
+      const gzip = descriptor.mediaType === 'application/vnd.oci.image.layer.v1.tar+gzip';
+      assert.equal(gzip || descriptor.mediaType === 'application/vnd.oci.image.layer.v1.tar', true,
+        `reviewed OCI archive layer media type is unsupported: ${path}`);
+      const gunzip = gzip ? createGunzip() : null;
+      let length = 0;
+      let streamEnded = false;
+      let closeCode = null;
+      let settled = false;
+      let timer;
+      const child = spawn(tarBin, ['-xOf', imageArchive, path], {
+        cwd: repository, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const finish = error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error); else accept();
+      };
+      const verify = () => {
+        if (settled || closeCode === null || !streamEnded) return;
+        try {
+          assert.equal(closeCode, 0, `reviewed OCI archive blob extraction failed: ${path}`);
+          verifyB2ReviewedOciLayerIdentity({
+            descriptor,
+            compressedBytes: length,
+            compressedSha256: `sha256:${compressedDigest.digest('hex')}`,
+            expectedDiffId,
+            uncompressedSha256: `sha256:${uncompressedDigest.digest('hex')}`,
+          });
+          finish();
+        } catch (error) { finish(error); }
+      };
+      timer = setTimeout(() => {
+        child.kill();
+        finish(new Error('reviewed OCI archive blob verification timed out'));
+      }, 120_000);
+      child.stdout.on('data', bytes => {
+        length += bytes.length;
+        compressedDigest.update(bytes);
+        if (gzip) {
+          if (!gunzip.write(bytes)) child.stdout.pause();
+        } else uncompressedDigest.update(bytes);
+        if (length > descriptor.size) child.kill();
+      });
+      if (gzip) {
+        gunzip.on('data', bytes => uncompressedDigest.update(bytes));
+        gunzip.on('drain', () => child.stdout.resume());
+        gunzip.once('error', error => { child.kill(); finish(error); });
+        gunzip.once('end', () => { streamEnded = true; verify(); });
+        child.stdout.once('end', () => gunzip.end());
+      } else child.stdout.once('end', () => { streamEnded = true; verify(); });
+      child.stderr.resume();
+      child.once('error', finish);
+      child.once('close', code => {
+        closeCode = code;
+        if (code !== 0) finish(new Error(`reviewed OCI archive blob extraction failed: ${path}`));
+        else verify();
+      });
+    });
   };
   const hasIndex = entries.has('index.json');
   const hasOciLayout = entries.has('oci-layout');
@@ -90,25 +184,70 @@ const reviewedImageArchiveInput = imageMetadata => {
   assert.equal(hasIndex, hasOciLayout, 'mixed OCI and Docker legacy archive markers are forbidden');
   assert.equal(hasOciLayout, hasOciBlobs, 'mixed OCI and Docker legacy archive markers are forbidden');
   const configHex = expectedImageId.slice(7);
-  const reviewedIndexPath = `blobs/sha256/${expectedImageIndexDigest.slice(7)}`;
-  const reviewedManifestPath = `blobs/sha256/${expectedAmd64ManifestDigest.slice(7)}`;
-  const reviewedConfigPath = `blobs/sha256/${configHex}`;
-  const hasReviewedIndexBlob = entries.has(reviewedIndexPath);
-  if (hasOciLayout) {
-    for (const path of [reviewedManifestPath, reviewedConfigPath]) {
-      assert.equal(entries.has(path), true, `reviewed OCI archive entry missing: ${path}`);
-    }
-  } else {
+  if (!hasOciLayout) {
     assert.equal(entries.has(`${configHex}.json`), true, 'reviewed Docker legacy config entry missing');
+    const dockerManifestJson = readEntry('manifest.json');
+    const dockerManifest = JSON.parse(dockerManifestJson);
+    assert.equal(Array.isArray(dockerManifest) && dockerManifest.length === 1, true,
+      'reviewed Docker legacy manifest must contain exactly one image');
+    for (const path of dockerManifest[0]?.Layers ?? []) {
+      assert.equal(entries.has(path), true, `reviewed Docker legacy layer missing: ${path}`);
+    }
+    return {
+      archiveFormat: 'docker-legacy', imageMetadata,
+      layoutIndexJson: null, imageIndexJson: null, dockerManifestJson,
+      platformManifestJson: null, configJson: readEntry(`${configHex}.json`),
+    };
+  }
+
+  const ociLayout = JSON.parse(readEntry('oci-layout'));
+  assert.equal(ociLayout?.imageLayoutVersion !== '1.0.0', false, 'reviewed OCI layout version must be 1.0.0');
+  assert.deepEqual(Object.keys(ociLayout), ['imageLayoutVersion'], 'reviewed OCI layout schema must be exact');
+  const layoutIndexJson = readEntry('index.json');
+  const layoutIndex = JSON.parse(layoutIndexJson);
+  assert.equal(layoutIndex?.schemaVersion, 2, 'reviewed OCI layout index schema must be 2');
+  assert.equal(Array.isArray(layoutIndex.manifests) && layoutIndex.manifests.length === 1, true,
+    'reviewed OCI layout must contain exactly one root descriptor');
+  const layoutDescriptor = layoutIndex.manifests[0];
+  const layoutManifest = verifyArchiveBlob(layoutDescriptor);
+  const layoutManifestPath = `blobs/sha256/${layoutDescriptor.digest.slice(7)}`;
+  assert.equal(layoutManifest.path, layoutManifestPath, 'reviewed OCI root descriptor path must be exact');
+  const archiveFormat = layoutDescriptor.digest === expectedImageIndexDigest ? 'oci' : 'oci-platform';
+  const imageIndexJson = archiveFormat === 'oci' ? layoutManifest.bytes.toString('utf8') : null;
+  let platformManifestBlob = layoutManifest;
+  if (archiveFormat === 'oci') {
+    const imageIndex = JSON.parse(imageIndexJson);
+    const amd64 = imageIndex.manifests?.filter(item => item?.platform?.os === 'linux'
+      && item.platform.architecture === 'amd64') ?? [];
+    assert.equal(amd64.length, 1, 'reviewed OCI index must contain one linux/amd64 manifest');
+    assert.equal(amd64[0].digest, expectedAmd64ManifestDigest,
+      'reviewed OCI index amd64 manifest digest must remain exact');
+    platformManifestBlob = verifyArchiveBlob(amd64[0]);
+  }
+  const platformManifestJson = platformManifestBlob.bytes.toString('utf8');
+  assert.deepEqual(Buffer.from(platformManifestJson, 'utf8'), platformManifestBlob.bytes,
+    'reviewed OCI platform manifest must be UTF-8');
+  const platformManifest = JSON.parse(platformManifestJson);
+  const configBlob = verifyArchiveBlob(platformManifest.config);
+  assert.equal(configBlob.path, `blobs/sha256/${configHex}`,
+    'reviewed OCI config descriptor must bind the exact reviewed config');
+  const configJson = configBlob.bytes.toString('utf8');
+  assert.deepEqual(Buffer.from(configJson, 'utf8'), configBlob.bytes,
+    'reviewed OCI config must be UTF-8');
+  const diffIds = JSON.parse(configJson).rootfs?.diff_ids;
+  assert.equal(Array.isArray(diffIds) && diffIds.length === platformManifest.layers?.length, true,
+    'reviewed OCI layers and config DiffIDs must be one-to-one');
+  for (const [index, layer] of platformManifest.layers.entries()) {
+    await verifyArchiveBlobStream(layer, diffIds[index]);
   }
   return {
-    archiveFormat: hasOciLayout ? (hasReviewedIndexBlob ? 'oci' : 'oci-platform') : 'docker-legacy',
+    archiveFormat,
     imageMetadata,
-    layoutIndexJson: hasOciLayout ? readEntry('index.json') : null,
-    imageIndexJson: hasReviewedIndexBlob ? readEntry(reviewedIndexPath) : null,
+    layoutIndexJson,
+    imageIndexJson,
     dockerManifestJson: readEntry('manifest.json'),
-    platformManifestJson: hasOciLayout ? readEntry(reviewedManifestPath) : null,
-    configJson: readEntry(hasOciLayout ? reviewedConfigPath : `${configHex}.json`),
+    platformManifestJson,
+    configJson,
   };
 };
 const psql = (source, options = {}) => docker([
@@ -160,7 +299,7 @@ try {
   equal(docker(['inspect', '--format', '{{.State.Health.Status}}', container]).stdout.trim(), 'healthy', 'disposable Supabase Postgres must become healthy');
   docker(['image', 'save', '-o', imageArchive, image], { timeout: 5 * 60_000 });
   const imageMetadata = JSON.parse(docker(['image', 'inspect', '--format', '{{json .}}', image]).stdout);
-  const identityInput = reviewedImageArchiveInput(imageMetadata);
+  const identityInput = await reviewedImageArchiveInput(imageMetadata);
   const identity = verifyB2ReviewedPostgresImageIdentity(identityInput);
   const config = JSON.parse(identityInput.configJson);
   const legacyIdentity = verifyB2ReviewedPostgresImageIdentity({
@@ -184,8 +323,7 @@ try {
   }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID',
   'interchanging the OCI index and config identities must fail closed');
   if (identityInput.archiveFormat !== 'docker-legacy') {
-    const layoutDigest = identityInput.archiveFormat === 'oci'
-      ? expectedImageIndexDigest : expectedAmd64ManifestDigest;
+    const layoutDigest = JSON.parse(identityInput.layoutIndexJson).manifests[0].digest;
     assert.throws(() => verifyB2ReviewedPostgresImageIdentity({
       ...identityInput,
       layoutIndexJson: identityInput.layoutIndexJson.replace(layoutDigest, expectedImageId),
