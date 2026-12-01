@@ -12,7 +12,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createGunzip } from 'node:zlib';
 import { proveB2PostgresSourceParity } from '../tests/fixtures/nelyonB2PostgresSourceParityProof.mjs';
 import {
-  verifyB2ReviewedOciLayerIdentity,
+  resolveB2ReviewedOciArchiveLayer,
+  verifyB2ReviewedOciArchiveLayerBytes,
   verifyB2ReviewedPostgresImageIdentity,
 } from './nelyon-b2-authority-preparation.mjs';
 
@@ -199,15 +200,14 @@ async function reviewedImageArchiveInput(imageMetadata) {
       `reviewed OCI archive blob digest mismatch: ${path}`);
     return { path, bytes };
   };
-  const verifyArchiveBlobStream = (descriptor, expectedDiffId) => {
-    const path = archiveBlobPath(descriptor);
-    assert.equal(entries.has(path), true, `reviewed image archive entry missing: ${path}`);
+  const verifyArchiveBlobStream = layerInput => {
+    const selection = resolveB2ReviewedOciArchiveLayer(layerInput);
+    const { descriptor, path, storage } = selection;
     return new Promise((accept, reject) => {
-      const compressedDigest = createHash('sha256');
+      const archiveDigest = createHash('sha256');
       const uncompressedDigest = createHash('sha256');
-      const gzip = descriptor.mediaType === 'application/vnd.oci.image.layer.v1.tar+gzip';
-      assert.equal(gzip || descriptor.mediaType === 'application/vnd.oci.image.layer.v1.tar', true,
-        `reviewed OCI archive layer media type is unsupported: ${path}`);
+      const gzip = storage === 'descriptor-blob'
+        && descriptor.mediaType === 'application/vnd.oci.image.layer.v1.tar+gzip';
       const gunzip = gzip ? createGunzip() : null;
       let length = 0;
       let streamEnded = false;
@@ -227,11 +227,10 @@ async function reviewedImageArchiveInput(imageMetadata) {
         if (settled || closeCode === null || !streamEnded) return;
         try {
           assert.equal(closeCode, 0, `reviewed OCI archive blob extraction failed: ${path}`);
-          verifyB2ReviewedOciLayerIdentity({
-            descriptor,
-            compressedBytes: length,
-            compressedSha256: `sha256:${compressedDigest.digest('hex')}`,
-            expectedDiffId,
+          verifyB2ReviewedOciArchiveLayerBytes({
+            ...layerInput,
+            archiveBytes: length,
+            archiveSha256: `sha256:${archiveDigest.digest('hex')}`,
             uncompressedSha256: `sha256:${uncompressedDigest.digest('hex')}`,
           });
           finish();
@@ -243,11 +242,11 @@ async function reviewedImageArchiveInput(imageMetadata) {
       }, 120_000);
       child.stdout.on('data', bytes => {
         length += bytes.length;
-        compressedDigest.update(bytes);
+        archiveDigest.update(bytes);
         if (gzip) {
           if (!gunzip.write(bytes)) child.stdout.pause();
         } else uncompressedDigest.update(bytes);
-        if (length > descriptor.size) child.kill();
+        if (storage === 'descriptor-blob' && length > descriptor.size) child.kill();
       });
       if (gzip) {
         gunzip.on('data', bytes => uncompressedDigest.update(bytes));
@@ -324,15 +323,22 @@ async function reviewedImageArchiveInput(imageMetadata) {
   const diffIds = JSON.parse(configJson).rootfs?.diff_ids;
   assert.equal(Array.isArray(diffIds) && diffIds.length === platformManifest.layers?.length, true,
     'reviewed OCI layers and config DiffIDs must be one-to-one');
-  for (const [index, layer] of platformManifest.layers.entries()) {
-    await verifyArchiveBlobStream(layer, diffIds[index]);
+  const dockerManifestJson = readEntry('manifest.json');
+  const dockerManifest = JSON.parse(dockerManifestJson);
+  assert.equal(Array.isArray(dockerManifest) && dockerManifest.length === 1, true,
+    'reviewed Docker compatibility manifest must contain exactly one image');
+  const archiveEntries = [...entries];
+  for (const index of platformManifest.layers.keys()) {
+    await verifyArchiveBlobStream({
+      record: dockerManifest[0], diffIds, platformLayers: platformManifest.layers, index, archiveEntries,
+    });
   }
   return {
     archiveFormat,
     imageMetadata,
     layoutIndexJson,
     imageIndexJson,
-    dockerManifestJson: readEntry('manifest.json'),
+    dockerManifestJson,
     platformManifestJson,
     configJson,
   };

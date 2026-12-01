@@ -279,6 +279,68 @@ export function verifyB2ReviewedOciDockerManifestRecord(input) {
   } catch { fail(); }
 }
 
+/** Resolve the exact local Docker archive layer without confusing it with the remote OCI descriptor. */
+export function resolveB2ReviewedOciArchiveLayer(input) {
+  try {
+    own(input, ['record', 'diffIds', 'platformLayers', 'index', 'archiveEntries']);
+    const record = copy(input.record);
+    const diffIds = copy(input.diffIds);
+    const platformLayers = copy(input.platformLayers);
+    const archiveEntries = copy(input.archiveEntries);
+    if (!Number.isSafeInteger(input.index) || input.index < 0 || input.index >= diffIds.length
+      || !Array.isArray(archiveEntries) || archiveEntries.length < 1 || archiveEntries.length > 100_000
+      || archiveEntries.some(path => typeof path !== 'string' || path.length < 1 || path.length > 4096)
+      || new Set(archiveEntries).size !== archiveEntries.length) fail();
+    verifyB2ReviewedOciDockerManifestRecord({ record, diffIds, platformLayers });
+    const descriptor = copy(platformLayers[input.index]);
+    const expectedDiffId = diffIds[input.index];
+    const hasLayerSources = Object.hasOwn(record, 'LayerSources');
+    const path = record.Layers[input.index];
+    const expectedPath = hasLayerSources
+      ? 'blobs/sha256/' + expectedDiffId.slice(7)
+      : 'blobs/sha256/' + descriptor.digest.slice(7);
+    if (path !== expectedPath || !archiveEntries.includes(path)) fail();
+    return Object.freeze({
+      path,
+      storage: hasLayerSources ? 'diff-id-tar' : 'descriptor-blob',
+      descriptor: Object.freeze(descriptor),
+      expectedDiffId,
+    });
+  } catch { fail(); }
+}
+
+/** Verify streamed local layer bytes according to the archive storage selected above. */
+export function verifyB2ReviewedOciArchiveLayerBytes(input) {
+  try {
+    own(input, ['record', 'diffIds', 'platformLayers', 'index', 'archiveEntries',
+      'archiveBytes', 'archiveSha256', 'uncompressedSha256']);
+    const selection = resolveB2ReviewedOciArchiveLayer({
+      record: input.record,
+      diffIds: input.diffIds,
+      platformLayers: input.platformLayers,
+      index: input.index,
+      archiveEntries: input.archiveEntries,
+    });
+    const digest = /^sha256:[0-9a-f]{64}$/u;
+    if (!Number.isSafeInteger(input.archiveBytes) || input.archiveBytes < 1
+      || typeof input.archiveSha256 !== 'string' || !digest.test(input.archiveSha256)
+      || typeof input.uncompressedSha256 !== 'string' || !digest.test(input.uncompressedSha256)) fail();
+    if (selection.storage === 'diff-id-tar') {
+      if (input.archiveSha256 !== selection.expectedDiffId
+        || input.uncompressedSha256 !== selection.expectedDiffId) fail();
+    } else {
+      verifyB2ReviewedOciLayerIdentity({
+        descriptor: selection.descriptor,
+        compressedBytes: input.archiveBytes,
+        compressedSha256: input.archiveSha256,
+        expectedDiffId: selection.expectedDiffId,
+        uncompressedSha256: input.uncompressedSha256,
+      });
+    }
+    return true;
+  } catch { fail(); }
+}
+
 /** Verify the reviewed index and config across OCI/containerd and Docker legacy archives. */
 export function verifyB2ReviewedPostgresImageIdentity(input) {
   try {
