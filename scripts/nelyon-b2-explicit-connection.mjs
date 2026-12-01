@@ -26,6 +26,7 @@ const NETWORK_BANS_URL = `https://api.supabase.com/v1/projects/${PROJECT}/networ
 const SESSION_POOLER_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.pooler\.supabase\.com$/;
 const READINESS_SQL = "select session_user = 'cli_login_postgres' and current_user = 'postgres' and current_database() = 'postgres' as ok";
 const READINESS_ATTEMPTS = 9;
+const MAX_NETWORK_RECONCILIATIONS = READINESS_ATTEMPTS - 3;
 const READINESS_TIMEOUT_MS = 15000;
 const MIN_READINESS_TIMEOUT_MS = 10000;
 const NETWORK_RECONCILIATION_TIMEOUT_MS = 15000;
@@ -38,7 +39,10 @@ const CONNECTION_DIAGNOSTIC_BOUNDARIES = new Set([
 ]);
 const CONNECTION_DIAGNOSTIC_KINDS = new Set([
   'TRANSPORT', 'SPAWN', 'TIMEOUT', 'EXIT_NONZERO', 'OUTPUT_INVALID',
-  'WORKSPACE_DRIFT', 'CONTEXT_INVALID', 'EXPIRY_BUDGET',
+  'WORKSPACE_DRIFT', 'CONTEXT_INVALID', 'EXPIRY_BUDGET', 'HTTP_REJECTED',
+]);
+const NETWORK_RECONCILIATION_OUTCOMES = new Set([
+  'NOT_ATTEMPTED', 'SUCCESS', 'HTTP_REJECTED', 'TRANSPORT', 'OUTPUT_INVALID', 'SKIPPED_BUDGET',
 ]);
 const MAX_DIAGNOSTIC_ELAPSED_MS = 300000;
 const MAX_DIAGNOSTIC_BYTES = 1048577;
@@ -58,19 +62,65 @@ function boundedElapsed(startedAt, completedAt) {
   return Math.min(Math.max(Math.ceil(completedAt - startedAt), 0), MAX_DIAGNOSTIC_ELAPSED_MS);
 }
 
+function snapshotNetworkReconciliation(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail();
+  let descriptors;
+  try { descriptors = Object.getOwnPropertyDescriptors(value); } catch { fail(); }
+  const keys = Object.keys(descriptors);
+  const expected = ['attempted','succeeded','failed','skippedBudget','lastOutcome','lastHttpStatus','lastElapsedMs'];
+  if (keys.length !== expected.length || expected.some(key => !Object.hasOwn(descriptors, key)
+    || !Object.hasOwn(descriptors[key], 'value'))) fail();
+  const result = Object.fromEntries(expected.map(key => [key, descriptors[key].value]));
+  if (![result.attempted,result.succeeded,result.failed,result.skippedBudget].every(item =>
+    Number.isSafeInteger(item) && item >= 0 && item <= MAX_NETWORK_RECONCILIATIONS)
+    || result.attempted !== result.succeeded + result.failed
+    || result.attempted + result.skippedBudget > MAX_NETWORK_RECONCILIATIONS
+    || !NETWORK_RECONCILIATION_OUTCOMES.has(result.lastOutcome)
+    || !(result.lastHttpStatus === null || (Number.isSafeInteger(result.lastHttpStatus)
+      && result.lastHttpStatus >= 100 && result.lastHttpStatus <= 599))
+    || !Number.isSafeInteger(result.lastElapsedMs) || result.lastElapsedMs < 0
+    || result.lastElapsedMs > MAX_DIAGNOSTIC_ELAPSED_MS
+    || (result.lastOutcome === 'NOT_ATTEMPTED'
+      && (result.attempted !== 0 || result.skippedBudget !== 0 || result.lastHttpStatus !== null
+        || result.lastElapsedMs !== 0))
+    || (result.lastOutcome === 'SUCCESS'
+      && (result.succeeded === 0 || result.lastHttpStatus !== 200))
+    || (result.lastOutcome === 'HTTP_REJECTED'
+      && (result.failed === 0 || result.lastHttpStatus === null || result.lastHttpStatus === 200))
+    || (['TRANSPORT','OUTPUT_INVALID'].includes(result.lastOutcome)
+      && (result.failed === 0 || result.lastHttpStatus !== null))
+    || (result.lastOutcome === 'SKIPPED_BUDGET'
+      && (result.skippedBudget === 0 || result.attempted !== 0
+        || result.lastHttpStatus !== null || result.lastElapsedMs !== 0))) fail();
+  return Object.freeze(result);
+}
+
 function connectionDiagnosticError({ boundary, kind, attempt = 0, elapsedMs = 0,
-  exitCode = null, stdoutBytes = 0, stderrBytes = 0 }) {
+  exitCode = null, stdoutBytes = 0, stderrBytes = 0, httpStatus = null,
+  reconciliation, terminalBudgetExhausted }) {
   if (!CONNECTION_DIAGNOSTIC_BOUNDARIES.has(boundary) || !CONNECTION_DIAGNOSTIC_KINDS.has(kind)
     || !Number.isSafeInteger(attempt) || attempt < 0 || attempt > READINESS_ATTEMPTS
     || !Number.isSafeInteger(elapsedMs) || elapsedMs < 0 || elapsedMs > MAX_DIAGNOSTIC_ELAPSED_MS
     || !(exitCode === null || (Number.isSafeInteger(exitCode) && exitCode >= 0 && exitCode <= MAX_PROCESS_EXIT_CODE))
+    || !(httpStatus === null || (Number.isSafeInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599))
+    || (kind === 'HTTP_REJECTED' ? httpStatus === null || httpStatus === 200 : httpStatus !== null)
     || ![stdoutBytes, stderrBytes].every(value => Number.isSafeInteger(value)
       && value >= 0 && value <= MAX_DIAGNOSTIC_BYTES)) fail();
+  const reconciliationSnapshot = reconciliation === undefined
+    ? undefined : snapshotNetworkReconciliation(reconciliation);
+  if ((reconciliationSnapshot && boundary !== 'READINESS')
+    || (kind === 'HTTP_REJECTED' && boundary !== 'READINESS')
+    || (terminalBudgetExhausted !== undefined
+      && (typeof terminalBudgetExhausted !== 'boolean' || !reconciliationSnapshot
+        || boundary !== 'READINESS'))) fail();
   const error = new Error('B2_EXPLICIT_CONNECTION_FAILED');
   Object.defineProperty(error, 'stack', { value: 'Error: B2_EXPLICIT_CONNECTION_FAILED' });
   connectionDiagnostics.set(error, Object.freeze({
     phase: 'B2_EXPLICIT_CONNECTION', boundary, kind, attempt, elapsedMs,
     exitCode, stdoutBytes, stderrBytes,
+    ...(httpStatus === null ? {} : { httpStatus }),
+    ...(reconciliationSnapshot ? { reconciliation: reconciliationSnapshot } : {}),
+    ...(terminalBudgetExhausted === undefined ? {} : { terminalBudgetExhausted }),
   }));
   return Object.freeze(error);
 }
@@ -118,11 +168,12 @@ function classifyChildProcessError(error) {
   return Object.freeze({kind:'SPAWN',exitCode:null});
 }
 
-function executionFailure({ boundary, attempt, elapsedMs, result, inherited }) {
+function executionFailure({ boundary, attempt, elapsedMs, result, inherited,
+  reconciliation, terminalBudgetExhausted }) {
   if (inherited) {
     return connectionDiagnosticError({ ...inherited,
       boundary: inherited.kind === 'WORKSPACE_DRIFT' ? 'HERMETIC_POSTCHECK' : boundary,
-      attempt, elapsedMs });
+      attempt, elapsedMs, reconciliation, terminalBudgetExhausted });
   }
   return connectionDiagnosticError({
     boundary,
@@ -132,7 +183,29 @@ function executionFailure({ boundary, attempt, elapsedMs, result, inherited }) {
     exitCode: Number.isSafeInteger(result?.exitCode) && result.exitCode >= 0 ? result.exitCode : null,
     stdoutBytes: boundedBytes(result?.stdout),
     stderrBytes: boundedBytes(result?.stderr),
+    reconciliation, terminalBudgetExhausted,
   });
+}
+
+function isRequesterUnbanSuccess(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    const prototype = Object.getPrototypeOf(value);
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    return (prototype === Object.prototype || prototype === null)
+      && Object.keys(descriptors).join(',') === 'requesterUnbanned'
+      && Object.hasOwn(descriptors.requesterUnbanned, 'value')
+      && descriptors.requesterUnbanned.value === true;
+  } catch {
+    return false;
+  }
+}
+
+function decorateTerminalReadinessFailure(error, reconciliation, terminalBudgetExhausted) {
+  const diagnostic = readB2ExplicitConnectionDiagnostic(error);
+  if (!diagnostic) fail();
+  if (reconciliation.attempted === 0 && reconciliation.skippedBudget === 0) return error;
+  return connectionDiagnosticError({ ...diagnostic, reconciliation, terminalBudgetExhausted });
 }
 
 function primarySessionPooler(configs) {
@@ -245,20 +318,30 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     const readinessArgs=['db','query','--db-url',dsn,'--agent=no','--output=json',READINESS_SQL];
     let ready = false;
     let lastReadinessFailure;
+    const reconciliation = {
+      attempted:0, succeeded:0, failed:0, skippedBudget:0,
+      lastOutcome:'NOT_ATTEMPTED', lastHttpStatus:null, lastElapsedMs:0,
+    };
     for (let attempt = 1; attempt <= READINESS_ATTEMPTS; attempt += 1) {
       let refreshed;
       try { refreshed = await verifyContext({ phase, projectRef, cwd, manifest }); }
       catch {
-        throw connectionDiagnosticError({ boundary:'READINESS', kind:'CONTEXT_INVALID', attempt });
+        throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+          boundary:'READINESS', kind:'CONTEXT_INVALID', attempt }), reconciliation, false);
       }
       if (refreshed?.cliVersion !== '2.120.0' || refreshed?.effectiveConfigVerified !== true) {
-        throw connectionDiagnosticError({ boundary:'READINESS', kind:'CONTEXT_INVALID', attempt });
+        throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+          boundary:'READINESS', kind:'CONTEXT_INVALID', attempt }), reconciliation, false);
       }
       const readinessObservedAt = readClock();
       const readinessTimeoutMs = Math.min(READINESS_TIMEOUT_MS,
         roleExpiresAt - readinessObservedAt - PUSH_TIMEOUT_MS - ROLE_EXPIRY_SAFETY_MS);
       if (!Number.isSafeInteger(readinessTimeoutMs) || readinessTimeoutMs < MIN_READINESS_TIMEOUT_MS) {
-        throw lastReadinessFailure ?? connectionDiagnosticError({ boundary:'READINESS', kind:'EXPIRY_BUDGET', attempt });
+        if (lastReadinessFailure) {
+          throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, true);
+        }
+        throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+          boundary:'READINESS', kind:'EXPIRY_BUDGET', attempt }), reconciliation, true);
       }
       let probe;
       let inherited;
@@ -271,48 +354,54 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       } catch (error) { executionThrew = true; inherited = readB2ExplicitConnectionDiagnostic(error); }
       const attemptElapsedMs = boundedElapsed(attemptStartedAt, monotonicClock());
       if (inherited?.kind === 'EXPIRY_BUDGET') {
-        throw lastReadinessFailure ?? executionFailure({ boundary:'READINESS', attempt,
+        if (lastReadinessFailure) {
+          throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, true);
+        }
+        throw executionFailure({ boundary:'READINESS', attempt,
           elapsedMs:attemptElapsedMs, result:undefined, inherited });
       }
       if (inherited?.kind === 'WORKSPACE_DRIFT' || inherited?.kind === 'OUTPUT_INVALID'
         || inherited?.kind === 'CONTEXT_INVALID') {
-        throw executionFailure({ boundary:'READINESS', attempt, elapsedMs:attemptElapsedMs,
-          result:undefined, inherited });
+        throw decorateTerminalReadinessFailure(executionFailure({ boundary:'READINESS', attempt,
+          elapsedMs:attemptElapsedMs, result:undefined, inherited }), reconciliation, false);
       }
       if (!executionThrew) {
         probe = snapshotExecutionResult(probe);
         if (!probe) {
-          throw connectionDiagnosticError({ boundary:'READINESS', kind:'OUTPUT_INVALID', attempt,
-            elapsedMs:attemptElapsedMs });
+          throw decorateTerminalReadinessFailure(connectionDiagnosticError({ boundary:'READINESS',
+            kind:'OUTPUT_INVALID', attempt, elapsedMs:attemptElapsedMs }), reconciliation, false);
         }
       }
       if (probe?.exitCode === 0) {
         if (typeof probe.stdout !== 'string' || Buffer.byteLength(probe.stdout, 'utf8') > 65536
           || probe.stdout.includes(role.password) || probe.stdout.includes(token)) {
-          throw connectionDiagnosticError({ boundary:'READINESS', kind:'OUTPUT_INVALID', attempt,
+          throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+            boundary:'READINESS', kind:'OUTPUT_INVALID', attempt,
             elapsedMs:attemptElapsedMs, exitCode:0, stdoutBytes:boundedBytes(probe.stdout),
-            stderrBytes:boundedBytes(probe.stderr) });
+            stderrBytes:boundedBytes(probe.stderr) }), reconciliation, false);
         }
         let rows;
         try { rows = JSON.parse(probe.stdout); }
         catch {
-          throw connectionDiagnosticError({ boundary:'READINESS', kind:'OUTPUT_INVALID', attempt,
+          throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+            boundary:'READINESS', kind:'OUTPUT_INVALID', attempt,
             elapsedMs:attemptElapsedMs, exitCode:0, stdoutBytes:boundedBytes(probe.stdout),
-            stderrBytes:boundedBytes(probe.stderr) });
+            stderrBytes:boundedBytes(probe.stderr) }), reconciliation, false);
         }
         if (!Array.isArray(rows) || rows.length !== 1 || rows[0] === null
           || typeof rows[0] !== 'object' || Array.isArray(rows[0])
           || Object.keys(rows[0]).join(',') !== 'ok' || rows[0].ok !== true) {
-          throw connectionDiagnosticError({ boundary:'READINESS', kind:'OUTPUT_INVALID', attempt,
+          throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+            boundary:'READINESS', kind:'OUTPUT_INVALID', attempt,
             elapsedMs:attemptElapsedMs, exitCode:0, stdoutBytes:boundedBytes(probe.stdout),
-            stderrBytes:boundedBytes(probe.stderr) });
+            stderrBytes:boundedBytes(probe.stderr) }), reconciliation, false);
         }
         ready = true;
         break;
       }
       if (attempt === READINESS_ATTEMPTS) {
-        throw executionFailure({ boundary: 'READINESS', attempt, elapsedMs: attemptElapsedMs,
-          result: probe, inherited });
+        throw decorateTerminalReadinessFailure(executionFailure({ boundary: 'READINESS', attempt,
+          elapsedMs: attemptElapsedMs, result: probe, inherited }), reconciliation, false);
       }
       lastReadinessFailure = executionFailure({ boundary:'READINESS', attempt,
         elapsedMs:attemptElapsedMs, result:probe, inherited });
@@ -322,31 +411,62 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
         let reconciliationContext;
         try { reconciliationContext = await verifyContext({ phase, projectRef, cwd, manifest }); }
         catch {
-          throw connectionDiagnosticError({ boundary:'READINESS', kind:'CONTEXT_INVALID', attempt });
+          throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+            boundary:'READINESS', kind:'CONTEXT_INVALID', attempt }), reconciliation, false);
         }
         if (reconciliationContext?.cliVersion !== '2.120.0'
           || reconciliationContext?.effectiveConfigVerified !== true) {
-          throw connectionDiagnosticError({ boundary:'READINESS', kind:'CONTEXT_INVALID', attempt });
+          throw decorateTerminalReadinessFailure(connectionDiagnosticError({
+            boundary:'READINESS', kind:'CONTEXT_INVALID', attempt }), reconciliation, false);
         }
         const reconciliationObservedAt = readClock();
         const requiredAfterReconciliation = NETWORK_RECONCILIATION_TIMEOUT_MS + delay
           + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS;
         if (roleExpiresAt - reconciliationObservedAt >= requiredAfterReconciliation) {
+          reconciliation.attempted += 1;
+          const reconciliationStartedAt = monotonicClock();
           try {
-            await request({
+            const reconciliationResult = await request({
               url:NETWORK_BANS_URL,
               method:'DELETE', redirect:'error', timeoutMs:NETWORK_RECONCILIATION_TIMEOUT_MS,
               headers:{Authorization:`Bearer ${token}`},
               body:{ipv4_addresses:[],requester_ip:true},
             });
-          } catch {
-            // The pinned CLI also treats reconciliation as best-effort. This narrower form
-            // can remove only this runner's requester IP; readiness must still prove access.
+            if (isRequesterUnbanSuccess(reconciliationResult)) {
+              reconciliation.succeeded += 1;
+              reconciliation.lastOutcome = 'SUCCESS';
+              reconciliation.lastHttpStatus = 200;
+            } else {
+              reconciliation.failed += 1;
+              reconciliation.lastOutcome = 'OUTPUT_INVALID';
+              reconciliation.lastHttpStatus = null;
+            }
+          } catch (error) {
+            reconciliation.failed += 1;
+            const diagnostic = readB2ExplicitConnectionDiagnostic(error);
+            if (diagnostic?.kind === 'HTTP_REJECTED') {
+              reconciliation.lastOutcome = 'HTTP_REJECTED';
+              reconciliation.lastHttpStatus = diagnostic.httpStatus;
+            } else if (diagnostic?.kind === 'OUTPUT_INVALID') {
+              reconciliation.lastOutcome = 'OUTPUT_INVALID';
+              reconciliation.lastHttpStatus = null;
+            } else {
+              reconciliation.lastOutcome = 'TRANSPORT';
+              reconciliation.lastHttpStatus = null;
+            }
+          }
+          reconciliation.lastElapsedMs = boundedElapsed(reconciliationStartedAt, monotonicClock());
+        } else {
+          reconciliation.skippedBudget += 1;
+          if (reconciliation.attempted === 0) {
+            reconciliation.lastOutcome = 'SKIPPED_BUDGET';
+            reconciliation.lastHttpStatus = null;
+            reconciliation.lastElapsedMs = 0;
           }
         }
       }
       if (roleExpiresAt - readClock() < delay + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
-        throw lastReadinessFailure;
+        throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, true);
       }
       await wait(delay);
     }
@@ -444,6 +564,9 @@ export function createB2HttpAdapter({fetchImpl=globalThis.fetch}={}) {
       if((!poolerRequest&&!roleRequest&&!requesterUnbanRequest)||s.redirect!=='error'||s.timeoutMs!==15000
         ||Object.keys(s.headers??{}).join(',')!=='Authorization'
         ||typeof s.headers.Authorization!=='string'||!/^Bearer [^\r\n\0]+$/.test(s.headers.Authorization))fail();
+    }catch{fail();}
+    try{
+      const s=specification;
       response=await fetchImpl(s.url,{method:s.method,redirect:'error',signal:AbortSignal.timeout(15000),
         headers:(roleRequest||requesterUnbanRequest)
           ?{Authorization:s.headers.Authorization,'Content-Type':'application/json'}
@@ -451,14 +574,25 @@ export function createB2HttpAdapter({fetchImpl=globalThis.fetch}={}) {
         ...(roleRequest?{body:'{"read_only":false}'}:{}),
         ...(requesterUnbanRequest?{body:'{"ipv4_addresses":[],"requester_ip":true}'}:{}),
       });
-    }catch{fail();}
+    }catch{
+      if(requesterUnbanRequest)throw connectionDiagnosticError({boundary:'READINESS',kind:'TRANSPORT',attempt:0});
+      fail();
+    }
     const invalid=()=>{throw connectionDiagnosticError({boundary:poolerRequest?'POOLER_CONFIG':roleRequest?'LOGIN_ROLE':'READINESS',
       kind:'OUTPUT_INVALID',attempt:0});};
-    if(response.status!==(roleRequest?201:200)||response.redirected===true)invalid();
+    let responseStatus;let redirected;
+    try{responseStatus=response.status;redirected=response.redirected;}catch{invalid();}
+    if(!Number.isSafeInteger(responseStatus)||responseStatus<100||responseStatus>599||redirected===true)invalid();
     if(requesterUnbanRequest){
+      if(responseStatus!==200){
+        try{await response.body?.cancel();}catch{}
+        throw connectionDiagnosticError({boundary:'READINESS',kind:'HTTP_REJECTED',attempt:0,
+          httpStatus:responseStatus});
+      }
       try{await response.body?.cancel();}catch{invalid();}
       return {requesterUnbanned:true};
     }
+    if(responseStatus!==(roleRequest?201:200))invalid();
     const length=response.headers.get('content-length');
     if(length!==null && (!/^\d+$/.test(length)||Number(length)>65536))invalid();
     reader=response.body?.getReader();if(!reader)invalid();
