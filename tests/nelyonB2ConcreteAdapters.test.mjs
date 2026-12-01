@@ -47,7 +47,31 @@ for(const [name,change] of [
 });
 test('HTTP requester-unban rejects provider failure without exposing its body',async()=>{
  const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('SYNTHETIC_SECRET_MARKER',{status:403})});
- await assert.rejects(()=>adapter(unbanRequest()),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
+ let captured;await assert.rejects(()=>adapter(unbanRequest()),error=>{captured=error;return true;});
+ assert.equal(captured.message,'B2_EXPLICIT_CONNECTION_FAILED');
+ assert.equal(captured.stack,'Error: B2_EXPLICIT_CONNECTION_FAILED');
+ assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'HTTP_REJECTED',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0,httpStatus:403,
+ });
+ assert.doesNotMatch(JSON.stringify(implementation.readB2ExplicitConnectionDiagnostic(captured)),/SYNTHETIC_SECRET_MARKER/);
+});
+for(const status of [401,403,429,500])test(`HTTP requester-unban preserves only safe status ${status}`,async()=>{
+ const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('SYNTHETIC_SECRET_MARKER',{status})});
+ let captured;await assert.rejects(()=>adapter(unbanRequest()),error=>{captured=error;return true;});
+ assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'HTTP_REJECTED',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0,httpStatus:status,
+ });
+});
+test('HTTP requester-unban classifies transport without exposing provider text',async()=>{
+ const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>{throw new Error('SYNTHETIC_SECRET_MARKER');}});
+ let captured;await assert.rejects(()=>adapter(unbanRequest()),error=>{captured=error;return true;});
+ assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'TRANSPORT',attempt:0,elapsedMs:0,
+  exitCode:null,stdoutBytes:0,stderrBytes:0,
+ });
+ assert.doesNotMatch(String(captured.stack),/SYNTHETIC_SECRET_MARKER/);
 });
 test('orchestration classifies a structurally invalid provider response as output, not transport',async()=>{
  const adapter=implementation.createB2HttpAdapter({fetchImpl:async()=>new Response('not-json',{status:200})});

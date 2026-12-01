@@ -101,7 +101,9 @@ test('readiness exhaustion exposes only a closed sanitized diagnostic for the fi
  assert.equal(Object.hasOwn(captured,'diagnostic'),false);
  const diagnostic=explicitConnection.readB2ExplicitConnectionDiagnostic(captured);
  assert.deepEqual(diagnostic,{phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',
-  attempt:9,elapsedMs:25,exitCode:28,stdoutBytes:1,stderrBytes:Buffer.byteLength(secret+token)});
+  attempt:9,elapsedMs:25,exitCode:28,stdoutBytes:1,stderrBytes:Buffer.byteLength(secret+token),
+  reconciliation:{attempted:6,succeeded:6,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:25},
+  terminalBudgetExhausted:false});
  assert.ok(Object.isFrozen(diagnostic));
  assert.doesNotMatch(JSON.stringify(diagnostic)+captured.stack,new RegExp(`${secret}|${token}`));
  assert.equal(calls.filter(value=>value?.args?.[1]==='query').length,9);
@@ -294,6 +296,152 @@ test('requester unban never broadens to listed addresses during readiness exhaus
  await assert.rejects(()=>runB2ExplicitConnection(input),{message:'B2_EXPLICIT_CONNECTION_FAILED'});
  assert.equal(probes,9);assert.equal(unbans.length,6);
  for(const spec of unbans)assert.deepEqual(spec.body,{ipv4_addresses:[],requester_ip:true});
+});
+test('terminal readiness diagnostic reports successful requester-only reconciliation without sensitive data',async()=>{
+ const {input}=fixture();let captured;let probes=0;let unbans=0;
+ input.monotonicClock=()=>0;
+ input.request=explicitConnection.createB2HttpAdapter({fetchImpl:async(url,options)=>{
+  if(options.method==='GET')return new Response(JSON.stringify(primaryPoolerConfig()),{status:200});
+  if(options.method==='POST')return new Response(JSON.stringify({
+   role:'cli_login_postgres',password:secret,ttl_seconds:300}),{status:201});
+  unbans++;return new Response(null,{status:200});
+ }});
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:secret};}assert.fail('push must not run');};
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,9);assert.equal(unbans,6);
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:9,elapsedMs:0,
+  exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength(secret),
+  reconciliation:{attempted:6,succeeded:6,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0},
+  terminalBudgetExhausted:false,
+ });
+ assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),new RegExp(secret));
+});
+test('terminal readiness diagnostic reports rejected requester-only reconciliation without provider body',async()=>{
+ const {input}=fixture();let captured;let probes=0;
+ input.monotonicClock=()=>0;
+ const adapter=explicitConnection.createB2HttpAdapter({fetchImpl:async(url,options)=>{
+  if(options.method==='GET')return new Response(JSON.stringify(primaryPoolerConfig()),{status:200});
+  if(options.method==='POST')return new Response(JSON.stringify({role:'cli_login_postgres',password:secret,ttl_seconds:300}),{status:201});
+  return new Response('SYNTHETIC_SECRET_MARKER',{status:403});
+ }});
+ input.request=adapter;
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'yy'};}assert.fail('push must not run');};
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,9);
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:9,elapsedMs:0,
+  exitCode:1,stdoutBytes:0,stderrBytes:2,
+  reconciliation:{attempted:6,succeeded:0,failed:6,skippedBudget:0,lastOutcome:'HTTP_REJECTED',lastHttpStatus:403,lastElapsedMs:0},
+  terminalBudgetExhausted:false,
+ });
+ assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),/SYNTHETIC_SECRET_MARKER/);
+});
+test('terminal readiness diagnostic reports transport reconciliation failures without exception text',async()=>{
+ const {input}=fixture();let captured;
+ input.monotonicClock=()=>0;
+ const baseRequest=input.request;
+ input.request=async spec=>{if(spec.method==='DELETE')throw new Error(`SYNTHETIC_SECRET_MARKER${secret}${token}`);return baseRequest(spec);};
+ input.execute=async spec=>{if(spec.args[1]==='query')return {exitCode:1,stdout:'',stderr:''};assert.fail('push must not run');};
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(captured.message,'B2_EXPLICIT_CONNECTION_FAILED');
+ assert.equal(captured.stack,'Error: B2_EXPLICIT_CONNECTION_FAILED');
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:9,elapsedMs:0,
+  exitCode:1,stdoutBytes:0,stderrBytes:0,
+  reconciliation:{attempted:6,succeeded:0,failed:6,skippedBudget:0,lastOutcome:'TRANSPORT',lastHttpStatus:null,lastElapsedMs:0},
+  terminalBudgetExhausted:false,
+ });
+ assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),new RegExp(`SYNTHETIC_SECRET_MARKER|${secret}|${token}`));
+});
+test('terminal readiness diagnostic rejects malformed reconciliation success as output invalid',async()=>{
+ const {input}=fixture();let captured;
+ input.monotonicClock=()=>0;
+ const baseRequest=input.request;
+ input.request=async spec=>spec.method==='DELETE'?{requesterUnbanned:false}:baseRequest(spec);
+ input.execute=async spec=>spec.args[1]==='query'
+  ?{exitCode:1,stdout:'',stderr:''}:assert.fail('push must not run');
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).reconciliation,{
+  attempted:6,succeeded:0,failed:6,skippedBudget:0,lastOutcome:'OUTPUT_INVALID',lastHttpStatus:null,lastElapsedMs:0,
+ });
+});
+test('terminal readiness diagnostic preserves mixed reconciliation outcomes and last success',async()=>{
+ const {input}=fixture();let captured;let unbans=0;
+ input.monotonicClock=()=>0;
+ const baseRequest=input.request;
+ input.request=async spec=>{
+  if(spec.method!=='DELETE')return baseRequest(spec);
+  unbans++;if(unbans===1)throw new Error('SYNTHETIC_SECRET_MARKER');
+  return {requesterUnbanned:true};
+ };
+ input.execute=async spec=>spec.args[1]==='query'
+  ?{exitCode:1,stdout:'',stderr:''}:assert.fail('push must not run');
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(unbans,6);
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured).reconciliation,{
+  attempted:6,succeeded:5,failed:1,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0,
+ });
+});
+test('a later terminal readiness output failure retains prior reconciliation telemetry',async()=>{
+ const {input}=fixture();let captured;let probes=0;
+ input.monotonicClock=()=>0;
+ const baseRequest=input.request;
+ input.request=async spec=>spec.method==='DELETE'?{requesterUnbanned:true}:baseRequest(spec);
+ input.execute=async spec=>{
+  if(spec.args[1]!=='query')assert.fail('push must not run');
+  probes++;return probes<4?{exitCode:1,stdout:'',stderr:''}
+   :{exitCode:0,stdout:`invalid-${secret}`,stderr:''};
+ };
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,4);
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'OUTPUT_INVALID',attempt:4,elapsedMs:0,
+  exitCode:0,stdoutBytes:Buffer.byteLength(`invalid-${secret}`),stderrBytes:0,
+  reconciliation:{attempted:1,succeeded:1,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0},
+  terminalBudgetExhausted:false,
+ });
+ assert.doesNotMatch(JSON.stringify(explicitConnection.readB2ExplicitConnectionDiagnostic(captured)),new RegExp(secret));
+});
+test('terminal readiness diagnostic distinguishes budget-skipped reconciliation',async()=>{
+ const {input}=fixture();let now=0;let captured;let probes=0;let unbans=0;
+ input.clock=()=>now;input.monotonicClock=()=>0;
+ input.request=async spec=>{
+  if(spec.method==='GET')return primaryPoolerConfig();
+  if(spec.method==='POST')return {role:'cli_login_postgres',password:secret,ttl_seconds:160};
+  if(spec.method==='DELETE'){unbans++;return {requesterUnbanned:true};}
+  throw new Error('unexpected request');
+ };
+ input.wait=async delay=>{now+=delay;};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'yy'};}assert.fail('push must not run');};
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,5);assert.equal(unbans,0);
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:5,elapsedMs:0,
+  exitCode:1,stdoutBytes:0,stderrBytes:2,
+  reconciliation:{attempted:0,succeeded:0,failed:0,skippedBudget:3,lastOutcome:'SKIPPED_BUDGET',lastHttpStatus:null,lastElapsedMs:0},
+  terminalBudgetExhausted:true,
+ });
+});
+test('a later budget skip preserves the last executed provider rejection',async()=>{
+ const {input}=fixture();let now=0;let captured;let probes=0;let unbans=0;
+ input.clock=()=>now;input.monotonicClock=()=>0;
+ input.request=explicitConnection.createB2HttpAdapter({fetchImpl:async(url,options)=>{
+  if(options.method==='GET')return new Response(JSON.stringify(primaryPoolerConfig()),{status:200});
+  if(options.method==='POST')return new Response(JSON.stringify({
+   role:'cli_login_postgres',password:secret,ttl_seconds:174}),{status:201});
+  unbans++;return new Response(null,{status:403});
+ }});
+ input.wait=async delay=>{now+=delay;};
+ input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'yy'};}assert.fail('push must not run');};
+ await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
+ assert.equal(probes,5);assert.equal(unbans,1);
+ assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:5,elapsedMs:0,
+  exitCode:1,stdoutBytes:0,stderrBytes:2,
+  reconciliation:{attempted:1,succeeded:0,failed:1,skippedBudget:2,lastOutcome:'HTTP_REJECTED',lastHttpStatus:403,lastElapsedMs:0},
+  terminalBudgetExhausted:true,
+ });
 });
 test('local spawn failures never trigger a provider security mutation',async()=>{
  const {input}=fixture();let unbans=0;let probes=0;

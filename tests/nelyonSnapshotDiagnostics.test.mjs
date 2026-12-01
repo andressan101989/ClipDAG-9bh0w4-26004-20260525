@@ -290,7 +290,10 @@ test('runtime and CLI bridge only a trusted closed B2 connection diagnostic', as
   } catch (error) { captured = error; }
   const diagnostic = readB2ExplicitConnectionDiagnostic(captured);
   assert.deepEqual(diagnostic, { phase: 'B2_EXPLICIT_CONNECTION', boundary: 'READINESS', kind: 'EXIT_NONZERO',
-    attempt: 9, elapsedMs: 10, exitCode: 7, stdoutBytes: 0, stderrBytes: Buffer.byteLength(MARKER) });
+    attempt: 9, elapsedMs: 10, exitCode: 7, stdoutBytes: 0, stderrBytes: Buffer.byteLength(MARKER),
+    reconciliation: { attempted: 6, succeeded: 0, failed: 6, skippedBudget: 0,
+      lastOutcome: 'OUTPUT_INVALID', lastHttpStatus: null, lastElapsedMs: 10 },
+    terminalBudgetExhausted: false });
   const fixture = authorityFixture(); const runtimeClosure = closure();
   const root = mkdtempSync(join(tmpdir(), 'diagnostic-connection-'));
   const output = join(root, 'verification.json'); const env = environment(fixture, runtimeClosure, root);
@@ -300,5 +303,6 @@ test('runtime and CLI bridge only a trusted closed B2 connection diagnostic', as
   const result = await cliFor(runtime.execute, output);
   assert.deepEqual(result.status, { ...blockedStatus, diagnostic });
   assert.equal(result.stderr, 'DENY PRIVATE_AUTHORITY_STAGE_BLOCKED\n');
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(MARKER));
   assert.equal(existsSync(output), false);
 });
