@@ -26,6 +26,7 @@ const SESSION_POOLER_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.pooler\.supa
 const READINESS_SQL = "select session_user = 'cli_login_postgres' and current_user = 'postgres' and current_database() = 'postgres' as ok";
 const READINESS_ATTEMPTS = 9;
 const READINESS_TIMEOUT_MS = 15000;
+const MIN_READINESS_TIMEOUT_MS = 10000;
 const PUSH_TIMEOUT_MS = 120000;
 const ROLE_EXPIRY_SAFETY_MS = 5000;
 const fail = () => { throw new Error('B2_EXPLICIT_CONNECTION_FAILED'); };
@@ -241,6 +242,7 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     const dsn = `postgresql://${role.role}.${PROJECT}@${pooler.host}:5432/postgres?sslmode=verify-full`;
     const readinessArgs=['db','query','--db-url',dsn,'--agent=no','--output=json',READINESS_SQL];
     let ready = false;
+    let lastReadinessFailure;
     for (let attempt = 1; attempt <= READINESS_ATTEMPTS; attempt += 1) {
       let refreshed;
       try { refreshed = await verifyContext({ phase, projectRef, cwd, manifest }); }
@@ -250,8 +252,11 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       if (refreshed?.cliVersion !== '2.120.0' || refreshed?.effectiveConfigVerified !== true) {
         throw connectionDiagnosticError({ boundary:'READINESS', kind:'CONTEXT_INVALID', attempt });
       }
-      if (roleExpiresAt - readClock() < READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
-        throw connectionDiagnosticError({ boundary:'READINESS', kind:'EXPIRY_BUDGET', attempt });
+      const readinessObservedAt = readClock();
+      const readinessTimeoutMs = Math.min(READINESS_TIMEOUT_MS,
+        roleExpiresAt - readinessObservedAt - PUSH_TIMEOUT_MS - ROLE_EXPIRY_SAFETY_MS);
+      if (!Number.isSafeInteger(readinessTimeoutMs) || readinessTimeoutMs < MIN_READINESS_TIMEOUT_MS) {
+        throw lastReadinessFailure ?? connectionDiagnosticError({ boundary:'READINESS', kind:'EXPIRY_BUDGET', attempt });
       }
       let probe;
       let inherited;
@@ -259,10 +264,16 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       const attemptStartedAt = monotonicClock();
       try {
         probe = await execute({args:readinessArgs,cwd,env:{PGPASSWORD:role.password},shell:false,
-          timeoutMs:READINESS_TIMEOUT_MS,maxBuffer:65536});
+          timeoutMs:readinessTimeoutMs,notBeforeMs:readinessObservedAt,
+          deadlineMs:roleExpiresAt-PUSH_TIMEOUT_MS-ROLE_EXPIRY_SAFETY_MS,maxBuffer:65536});
       } catch (error) { executionThrew = true; inherited = readB2ExplicitConnectionDiagnostic(error); }
       const attemptElapsedMs = boundedElapsed(attemptStartedAt, monotonicClock());
-      if (inherited?.kind === 'WORKSPACE_DRIFT' || inherited?.kind === 'OUTPUT_INVALID') {
+      if (inherited?.kind === 'EXPIRY_BUDGET') {
+        throw lastReadinessFailure ?? executionFailure({ boundary:'READINESS', attempt,
+          elapsedMs:attemptElapsedMs, result:undefined, inherited });
+      }
+      if (inherited?.kind === 'WORKSPACE_DRIFT' || inherited?.kind === 'OUTPUT_INVALID'
+        || inherited?.kind === 'CONTEXT_INVALID') {
         throw executionFailure({ boundary:'READINESS', attempt, elapsedMs:attemptElapsedMs,
           result:undefined, inherited });
       }
@@ -301,9 +312,11 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
         throw executionFailure({ boundary: 'READINESS', attempt, elapsedMs: attemptElapsedMs,
           result: probe, inherited });
       }
+      lastReadinessFailure = executionFailure({ boundary:'READINESS', attempt,
+        elapsedMs:attemptElapsedMs, result:probe, inherited });
       const delay = Math.min(3000 * (1.5 ** (attempt - 1)), 60000);
-      if (roleExpiresAt - readClock() < delay + READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
-        throw connectionDiagnosticError({ boundary:'READINESS', kind:'EXPIRY_BUDGET', attempt });
+      if (roleExpiresAt - readClock() < delay + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
+        throw lastReadinessFailure;
       }
       await wait(delay);
     }
@@ -317,7 +330,8 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     if (finalContext?.cliVersion !== '2.120.0' || finalContext?.effectiveConfigVerified !== true) {
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'CONTEXT_INVALID', attempt:0 });
     }
-    if (roleExpiresAt - readClock() < PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
+    const pushObservedAt = readClock();
+    if (roleExpiresAt - pushObservedAt < PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'EXPIRY_BUDGET', attempt:0 });
     }
     const args=['db','push','--db-url',dsn,'--skip-vault','--yes'];
@@ -330,7 +344,8 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     let inherited;
     let executionThrew = false;
     try {
-      result = await execute({args,cwd,env:{PGPASSWORD:role.password},shell:false,timeoutMs:PUSH_TIMEOUT_MS,maxBuffer:1024*1024});
+      result = await execute({args,cwd,env:{PGPASSWORD:role.password},shell:false,timeoutMs:PUSH_TIMEOUT_MS,
+        notBeforeMs:pushObservedAt,deadlineMs:roleExpiresAt-ROLE_EXPIRY_SAFETY_MS,maxBuffer:1024*1024});
     } catch (error) { executionThrew = true; inherited = readB2ExplicitConnectionDiagnostic(error); }
     const pushElapsedMs = boundedElapsed(pushStartedAt,monotonicClock());
     if (!executionThrew) {
@@ -421,15 +436,19 @@ export function createB2HttpAdapter({fetchImpl=globalThis.fetch}={}) {
   };
 }
 
-export function createB2Executor({workspace,execFileImpl=execFile,monotonicClock=performance.now.bind(performance)}) {
-  if(typeof execFileImpl!=='function'||typeof monotonicClock!=='function')fail();
+export function createB2Executor({workspace,execFileImpl=execFile,clock=Date.now,
+  monotonicClock=performance.now.bind(performance)}) {
+  if(typeof execFileImpl!=='function'||typeof clock!=='function'||typeof monotonicClock!=='function')fail();
   verifyHermeticMigrationWorkspace(workspace);
+  let lastClock=-1;
   return async specification=>{
     try{
       const s=specification;
       verifyHermeticMigrationWorkspace(workspace);
       if(s?.executable!==workspace.binaryPath||s.cwd!==workspace.cwd||s.shell!==false
         ||!Array.isArray(s.args)
+        ||!Number.isSafeInteger(s.notBeforeMs)||s.notBeforeMs<0
+        ||!Number.isSafeInteger(s.deadlineMs)||s.deadlineMs<s.notBeforeMs
         ||Object.keys(s.env??{}).join(',')!=='PGPASSWORD'||typeof s.env.PGPASSWORD!=='string'
         ||!s.env.PGPASSWORD||s.env.PGPASSWORD.includes('\0'))fail();
       const args=s.args;
@@ -441,11 +460,29 @@ export function createB2Executor({workspace,execFileImpl=execFile,monotonicClock
         &&s.timeoutMs===120000&&s.maxBuffer===1048576;
       const readinessValid=args.length===7&&args[0]==='db'&&args[1]==='query'
         &&args[2]==='--db-url'&&dsnValid&&args[4]==='--agent=no'&&args[5]==='--output=json'
-        &&args[6]===READINESS_SQL&&s.timeoutMs===15000&&s.maxBuffer===65536;
+        &&args[6]===READINESS_SQL&&Number.isSafeInteger(s.timeoutMs)
+        &&s.timeoutMs>=MIN_READINESS_TIMEOUT_MS&&s.timeoutMs<=READINESS_TIMEOUT_MS&&s.maxBuffer===65536;
       if(!pushValid&&!readinessValid)fail();
       const boundary=readinessValid?'READINESS':args.length===9?'DRY_RUN':'APPLY';
-      const startedAt=monotonicClock();
       return await new Promise((resolve,reject)=>{
+        let effectiveTimeoutMs;let startedAt;
+        try{
+          const observed=clock();
+          if(!Number.isSafeInteger(observed)||s.notBeforeMs<lastClock
+            ||observed<s.notBeforeMs||observed<lastClock){
+            reject(connectionDiagnosticError({boundary,kind:'CONTEXT_INVALID',attempt:0}));return;
+          }
+          lastClock=observed;
+          const remainingMs=s.deadlineMs-observed;
+          if(!Number.isSafeInteger(remainingMs))fail();
+          effectiveTimeoutMs=readinessValid?Math.min(s.timeoutMs,remainingMs):PUSH_TIMEOUT_MS;
+          if((readinessValid&&effectiveTimeoutMs<MIN_READINESS_TIMEOUT_MS)
+            ||(!readinessValid&&remainingMs<PUSH_TIMEOUT_MS)){
+            reject(connectionDiagnosticError({boundary,kind:'EXPIRY_BUDGET',attempt:0}));return;
+          }
+          startedAt=monotonicClock();
+        }catch(error){reject(readB2ExplicitConnectionDiagnostic(error)?error:connectionDiagnosticError({
+          boundary,kind:'CONTEXT_INVALID',attempt:0}));return;}
         let callbackObserved=false;
         const callback=(error,stdout,stderr)=>{
           callbackObserved=true;
@@ -464,7 +501,7 @@ export function createB2Executor({workspace,execFileImpl=execFile,monotonicClock
             elapsedMs,exitCode:null,stdoutBytes:boundedBytes(stdout),stderrBytes:boundedBytes(stderr)}));}
         };
         try{execFileImpl(workspace.binaryPath,[...args],{cwd:workspace.cwd,env:{PGPASSWORD:s.env.PGPASSWORD,HOME:workspace.homePath,USERPROFILE:workspace.homePath,XDG_CONFIG_HOME:workspace.homePath,DO_NOT_TRACK:'1',SUPABASE_NO_UPDATE_NOTIFIER:'1',SUPABASE_TELEMETRY_DISABLED:'1'},
-          shell:false,windowsHide:true,timeout:s.timeoutMs,maxBuffer:s.maxBuffer,encoding:'utf8'},(error,stdout,stderr)=>{
+          shell:false,windowsHide:true,timeout:effectiveTimeoutMs,maxBuffer:s.maxBuffer,encoding:'utf8'},(error,stdout,stderr)=>{
           callback(error,stdout,stderr);
         });}catch{if(!callbackObserved){let elapsedMs=0;try{elapsedMs=boundedElapsed(startedAt,monotonicClock());}catch{}
           reject(connectionDiagnosticError({boundary,kind:'SPAWN',attempt:0,elapsedMs}));}}
