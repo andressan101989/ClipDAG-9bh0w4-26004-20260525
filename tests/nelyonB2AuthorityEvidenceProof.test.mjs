@@ -21,6 +21,16 @@ test('reviewed OCI index, amd64 manifest and image config remain distinct immuta
   assert.match(reviewedImage, new RegExp(`${reviewedImageIndexDigest}$`, 'u'));
   assert.match(reviewedAmd64ManifestDigest, /^sha256:[0-9a-f]{64}$/u);
   assert.match(reviewedImageId, /^sha256:[0-9a-f]{64}$/u);
+  assert.match(preparation, /imageMetadata\.Os !== 'linux'.*imageMetadata\.Architecture !== 'amd64'/su);
+  assert.match(preparation, /RepoDigests\.includes\(REVIEWED_POSTGRES_IMAGE\)/u);
+  assert.match(preparation, /input\.archiveFormat === 'oci'/u);
+  assert.match(preparation, /input\.archiveFormat === 'docker-legacy'/u);
+  assert.match(preparation, /const diffIds = config\.rootfs\?\.diff_ids/u);
+  assert.match(preparation, /imageMetadata\.RootFS\.Layers.*diffIds/su);
+  assert.match(preparation, /platformManifest\.config\.digest !== REVIEWED_POSTGRES_IMAGE_ID/u);
+  assert.match(preparation, /bytes\.length !== expectedBytes.*sha256\(bytes\).*expectedDigest/su);
+  assert.doesNotMatch(preparation, /imageMetadata\.Descriptor/u,
+    'classic Docker stores do not expose Descriptor and must remain supported');
 });
 
 test('PG17 catalog evidence is branded as a component and excludes every synthetic cron row', () => {
@@ -87,18 +97,26 @@ test('real pg_cron evidence binds the exact extension, hosted role, image and da
   assert.match(cronProof, /commandSha256:\s*sha256\('select public\.wake_scheduled_publications_b2_v1\(\)'\)/);
   assert.match(cronProof, /capabilitySha256:\s*sha256\(canonicalJson\(core\)\)/);
   assert.match(cronProof, /expectedImageIndexDigest\s*=\s*'sha256:80d7b27c3e8d77cfa7226eee9508671796da214781ff15a35b3670d7ad5ee453'/);
+  assert.match(cronProof, /expectedAmd64ManifestDigest\s*=\s*'sha256:b021e96054128399f84f24e39d29c21ee7c7169515e5d9e4e99ff15d5043d1d8'/);
   assert.match(cronProof, /expectedImageId\s*=\s*'sha256:2d3ac69ad5c95d81458cc93a6cc6c31a98dfa00cd28f88a0a9358d315e1c357a'/);
   assert.match(cronProof, /image\s*=\s*`public\.ecr\.aws\/supabase\/postgres@\$\{expectedImageIndexDigest\}`/);
-  assert.match(cronProof, /assert\.equal\(imageId,\s*expectedImageId/,
-    'the image must match one reviewed content digest, not merely a digest-shaped value');
+  assert.match(cronProof, /verifyB2ReviewedPostgresImageIdentity\(/u,
+    'the proof must validate the reviewed OCI index, platform manifest, and config as distinct identities');
+  assert.match(cronProof, /'image',\s*'save',\s*'-o'/u,
+    'the config identity must come from a portable exact local archive, not Docker image inspect .Id');
+  assert.doesNotMatch(cronProof, /'image',\s*'save',\s*'--platform'/u);
+  assert.doesNotMatch(cronProof, /'image',\s*'inspect',\s*'--platform'/u);
+  assert.match(cronProof, /archiveFormat:\s*hasOciLayout\s*\?\s*'oci'\s*:\s*'docker-legacy'/u);
+  assert.match(cronProof, /unsafe or duplicate reviewed image archive entry/u);
+  assert.doesNotMatch(cronProof, /imageId\s*=\s*imageMetadata\.Id/u,
+    'Docker 29 may expose the index or platform manifest through .Id, so .Id is not a config identity');
   assert.match(cronProof,
     /pullPolicy\s*=\s*process\.env\.NELYON_B2_REVIEWED_PROOF\s*===\s*'1'\s*\?\s*'always'\s*:\s*'never'/u,
     'a clean reviewed runner fetches the immutable index while direct local proof cannot fall back to a tag');
   assert.match(cronProof, /`--pull=\$\{pullPolicy\}`/u);
   assert.match(cronProof, /'--platform',\s*'linux\/amd64'/u);
-  assert.match(cronProof, /assert\.equal\(imageMetadata\.Os,\s*'linux'/u);
-  assert.match(cronProof, /assert\.equal\(imageMetadata\.Architecture,\s*'amd64'/u);
-  assert.match(cronProof, /imageMetadata\.RepoDigests\.includes\(image\)/u);
+  assert.match(cronProof, /RepoDigests:\s*\[expectedImageId\]/u,
+    'the real proof must reject substituting the config identity for the OCI index RepoDigest');
   assert.match(cronProof, /run\(dockerBin,\s*args/u,
     'the proof must execute the exact validated Docker binary, never a PATH lookup');
   assert.doesNotMatch(cronProof, /run\(['"]docker['"]/u);
@@ -111,19 +129,27 @@ test('catalog proof authority mode is portable and bound to the same reviewed im
   assert.match(catalogProof, /process\.platform\s*===\s*'win32'\s*\?\s*`\$\{tool\}\.exe`\s*:\s*tool/u,
     'local fallback selects the executable suffix by platform instead of hardcoding Windows');
   assert.match(catalogProof, /expectedImageIndexDigest\s*=\s*'sha256:80d7b27c3e8d77cfa7226eee9508671796da214781ff15a35b3670d7ad5ee453'/);
+  assert.match(catalogProof, /expectedAmd64ManifestDigest\s*=\s*'sha256:b021e96054128399f84f24e39d29c21ee7c7169515e5d9e4e99ff15d5043d1d8'/);
   assert.match(catalogProof, /expectedImageId\s*=\s*'sha256:2d3ac69ad5c95d81458cc93a6cc6c31a98dfa00cd28f88a0a9358d315e1c357a'/);
   assert.match(catalogProof, /image\s*=\s*`public\.ecr\.aws\/supabase\/postgres@\$\{expectedImageIndexDigest\}`/);
-  assert.match(catalogProof, /assert\.equal\(imageId,\s*expectedImageId/,
-    'catalog evidence must bind the exact reviewed runtime bytes');
+  assert.match(catalogProof, /verifyB2ReviewedPostgresImageIdentity\(/u,
+    'catalog evidence must validate the reviewed OCI index, platform manifest, and config independently');
+  assert.match(catalogProof, /'image',\s*'save',\s*'-o'/u,
+    'catalog config identity must come from the portable exact local archive');
+  assert.doesNotMatch(catalogProof, /'image',\s*'save',\s*'--platform'/u);
+  assert.doesNotMatch(catalogProof, /'image',\s*'inspect',\s*'--platform'/u);
+  assert.match(catalogProof, /archiveFormat:\s*hasOciLayout\s*\?\s*'oci'\s*:\s*'docker-legacy'/u);
+  assert.match(catalogProof, /unsafe or duplicate reviewed image archive entry/u);
+  assert.doesNotMatch(catalogProof, /imageId\s*=\s*imageMetadata\.Id/u,
+    'catalog evidence cannot treat Docker image inspect .Id as the config digest');
   assert.match(catalogProof, /dockerMode\s*=\s*process\.argv\.includes\('--authority-evidence'\)/u);
   assert.match(catalogProof,
     /pullPolicy\s*=\s*process\.env\.NELYON_B2_REVIEWED_PROOF\s*===\s*'1'\s*\?\s*'always'\s*:\s*'never'/u,
     'reviewed catalog proof fetches the immutable index while direct local proof remains cache-only');
   assert.match(catalogProof, /`--pull=\$\{pullPolicy\}`/u);
   assert.match(catalogProof, /'--platform',\s*'linux\/amd64'/u);
-  assert.match(catalogProof, /assert\.equal\(imageMetadata\.Os,\s*'linux'/u);
-  assert.match(catalogProof, /assert\.equal\(imageMetadata\.Architecture,\s*'amd64'/u);
-  assert.match(catalogProof, /imageMetadata\.RepoDigests\.includes\(image\)/u);
+  assert.match(catalogProof, /RepoDigests:\s*\[expectedImageId\]/u,
+    'catalog proof must reject substituting the config identity for the OCI index RepoDigest');
   assert.doesNotMatch(catalogProof, /(?:host|spawn)\(['"]docker['"]/u,
     'catalog proof must not execute a Docker shim found through PATH');
   assert.doesNotMatch(catalogProof, /supabase\/postgres:(?!@)/u,

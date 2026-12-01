@@ -1,17 +1,23 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { posix, resolve, win32 } from 'node:path';
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, posix, resolve, win32 } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { verifyB2ReviewedPostgresImageIdentity } from './nelyon-b2-authority-preparation.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const expectedImageIndexDigest = 'sha256:80d7b27c3e8d77cfa7226eee9508671796da214781ff15a35b3670d7ad5ee453';
+const expectedAmd64ManifestDigest = 'sha256:b021e96054128399f84f24e39d29c21ee7c7169515e5d9e4e99ff15d5043d1d8';
 const expectedImageId = 'sha256:2d3ac69ad5c95d81458cc93a6cc6c31a98dfa00cd28f88a0a9358d315e1c357a';
 const image = `public.ecr.aws/supabase/postgres@${expectedImageIndexDigest}`;
 const pullPolicy = process.env.NELYON_B2_REVIEWED_PROOF === '1' ? 'always' : 'never';
 const expectedDockerBin = process.platform === 'linux' ? '/usr/bin/docker'
   : process.platform === 'win32' ? 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe' : null;
 const dockerBin = process.env.NELYON_B2_DOCKER_BIN ?? expectedDockerBin;
+const expectedTarBin = process.platform === 'linux' ? '/usr/bin/tar'
+  : process.platform === 'win32' ? 'C:\\Windows\\System32\\tar.exe' : null;
+const tarBin = expectedTarBin;
 const dockerPath = process.platform === 'win32' ? win32 : posix;
 assert.ok(expectedDockerBin, `unsupported Docker proof platform: ${process.platform}`);
 assert.equal(dockerBin, expectedDockerBin, 'Docker proof executable must be the fixed platform path');
@@ -26,10 +32,23 @@ if (process.platform === 'linux') {
   assert.equal(dockerStat.uid, 0, 'Docker proof executable must be root-owned');
   assert.equal(dockerStat.mode & 0o022, 0, 'Docker proof executable must not be group/world-writable');
 }
+assert.ok(expectedTarBin, 'reviewed image archive platform must provide the fixed tar executable');
+assert.equal(dockerPath.isAbsolute(tarBin), true, 'tar executable must be absolute');
+assert.equal(dockerPath.normalize(tarBin), tarBin, 'tar executable must be normalized');
+const tarStat = lstatSync(tarBin);
+assert.equal(tarStat.isFile(), true, 'tar executable must be a regular file');
+assert.equal(tarStat.isSymbolicLink(), false, 'tar executable must not be a symlink');
+assert.equal(realpathSync(tarBin), tarBin, 'tar executable realpath must be exact');
+if (process.platform === 'linux') {
+  assert.equal(tarStat.uid, 0, 'tar executable must be root-owned');
+  assert.equal(tarStat.mode & 0o022, 0, 'tar executable must not be group/world-writable');
+}
 const container = `nelyon-b2-r5-c1-pgcron-${process.pid}-${randomUUID().slice(0, 8)}`;
 const migration = readFileSync(resolve(repository, 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql'), 'utf8');
 const activation = migration.match(/do \$activation\$[\s\S]*?\$activation\$;/i)?.[0];
 assert.ok(activation, 'B2 cron activation block must remain extractable');
+let scratch = null;
+let imageArchive = null;
 
 const run = (command, args, options = {}) => {
   const result = spawnSync(command, args, {
@@ -47,6 +66,51 @@ const run = (command, args, options = {}) => {
 };
 
 const docker = (args, options) => run(dockerBin, args, options);
+const reviewedImageArchiveInput = imageMetadata => {
+  assert.equal(typeof imageArchive, 'string', 'reviewed image archive must be initialized');
+  const listed = run(tarBin, ['-tf', imageArchive], { timeout: 30_000 }).stdout
+    .split(/\r?\n/u).filter(Boolean);
+  const entries = new Set();
+  for (const name of listed) {
+    const path = name.endsWith('/') ? name.slice(0, -1) : name;
+    const segments = path.split('/');
+    assert.ok(path && !path.includes('\\') && !path.includes('\0') && !path.includes('\r')
+      && !path.startsWith('/') && !/^[A-Za-z]:/u.test(path)
+      && segments.every(segment => segment && segment !== '.' && segment !== '..')
+      && !entries.has(path), `unsafe or duplicate reviewed image archive entry: ${JSON.stringify(name)}`);
+    entries.add(path);
+  }
+  const readEntry = path => {
+    assert.equal(entries.has(path), true, `reviewed image archive entry missing: ${path}`);
+    return run(tarBin, ['-xOf', imageArchive, path], { timeout: 30_000 }).stdout;
+  };
+  const hasIndex = entries.has('index.json');
+  const hasOciLayout = entries.has('oci-layout');
+  const hasOciBlobs = [...entries].some(name => name === 'blobs' || name.startsWith('blobs/'));
+  assert.equal(hasIndex, hasOciLayout, 'mixed OCI and Docker legacy archive markers are forbidden');
+  assert.equal(hasOciLayout, hasOciBlobs, 'mixed OCI and Docker legacy archive markers are forbidden');
+  const configHex = expectedImageId.slice(7);
+  if (hasOciLayout) {
+    for (const path of [
+      `blobs/sha256/${expectedImageIndexDigest.slice(7)}`,
+      `blobs/sha256/${expectedAmd64ManifestDigest.slice(7)}`,
+      `blobs/sha256/${configHex}`,
+    ]) assert.equal(entries.has(path), true, `reviewed OCI archive entry missing: ${path}`);
+  } else {
+    assert.equal(entries.has(`${configHex}.json`), true, 'reviewed Docker legacy config entry missing');
+  }
+  return {
+    archiveFormat: hasOciLayout ? 'oci' : 'docker-legacy',
+    imageMetadata,
+    layoutIndexJson: hasOciLayout ? readEntry('index.json') : null,
+    imageIndexJson: hasOciLayout
+      ? readEntry(`blobs/sha256/${expectedImageIndexDigest.slice(7)}`) : null,
+    dockerManifestJson: readEntry('manifest.json'),
+    platformManifestJson: hasOciLayout
+      ? readEntry(`blobs/sha256/${expectedAmd64ManifestDigest.slice(7)}`) : null,
+    configJson: readEntry(hasOciLayout ? `blobs/sha256/${configHex}` : `${configHex}.json`),
+  };
+};
 const psql = (source, options = {}) => docker([
   'exec', '-i', container, 'psql', '-X', '-qAt', '-U', 'supabase_admin', '-d', 'postgres',
   '-v', 'ON_ERROR_STOP=1', '--set', 'VERBOSITY=verbose',
@@ -77,6 +141,8 @@ const equal = (actual, expected, message) => {
 };
 
 try {
+  scratch = mkdtempSync(join(resolve(tmpdir()), 'nelyon-b2-pg-cron-proof-'));
+  imageArchive = join(scratch, 'reviewed-postgres-image.tar');
   docker([
     'run', `--pull=${pullPolicy}`, '--platform', 'linux/amd64', '--network', 'none', '--name', container,
     '-e', 'POSTGRES_HOST_AUTH_METHOD=trust', '-d', image,
@@ -92,13 +158,40 @@ try {
     await new Promise(resolveDelay => setTimeout(resolveDelay, 500));
   }
   equal(docker(['inspect', '--format', '{{.State.Health.Status}}', container]).stdout.trim(), 'healthy', 'disposable Supabase Postgres must become healthy');
+  docker(['image', 'save', '-o', imageArchive, image], { timeout: 5 * 60_000 });
   const imageMetadata = JSON.parse(docker(['image', 'inspect', '--format', '{{json .}}', image]).stdout);
-  const imageId = imageMetadata.Id;
-  assert.equal(imageId, expectedImageId, 'reviewed pg_cron image bytes must match the pinned digest exactly');
-  assert.equal(imageMetadata.Os, 'linux', 'reviewed pg_cron image OS must be exact');
-  assert.equal(imageMetadata.Architecture, 'amd64', 'reviewed pg_cron image architecture must be exact');
-  assert.equal(Array.isArray(imageMetadata.RepoDigests), true, 'reviewed pg_cron image must expose RepoDigests');
-  assert.equal(imageMetadata.RepoDigests.includes(image), true, 'reviewed pg_cron RepoDigests must contain the exact pinned ref');
+  const identityInput = reviewedImageArchiveInput(imageMetadata);
+  const identity = verifyB2ReviewedPostgresImageIdentity(identityInput);
+  const config = JSON.parse(identityInput.configJson);
+  const legacyIdentity = verifyB2ReviewedPostgresImageIdentity({
+    archiveFormat: 'docker-legacy',
+    imageMetadata: { ...imageMetadata, Id: expectedImageId },
+    layoutIndexJson: null,
+    imageIndexJson: null,
+    dockerManifestJson: JSON.stringify([{
+      Config: expectedImageId.slice(7) + '.json',
+      RepoTags: null,
+      Layers: config.rootfs.diff_ids.map((_, index) => `${sha256(`legacy-layer-${index}`)}/layer.tar`),
+    }]),
+    platformManifestJson: null,
+    configJson: identityInput.configJson,
+  });
+  assert.equal(legacyIdentity.imageId, expectedImageId,
+    'Docker legacy archives must bind the same reviewed config bytes');
+  assert.throws(() => verifyB2ReviewedPostgresImageIdentity({
+    ...identityInput,
+    imageMetadata: { ...imageMetadata, RepoDigests: [expectedImageId] },
+  }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID',
+  'interchanging the OCI index and config identities must fail closed');
+  if (identityInput.archiveFormat === 'oci') {
+    assert.throws(() => verifyB2ReviewedPostgresImageIdentity({
+      ...identityInput,
+      platformManifestJson: identityInput.platformManifestJson.replace(expectedImageId, expectedImageIndexDigest),
+    }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID',
+    'interchanging the platform config and OCI index identities must fail closed');
+  }
+  const imageId = identity.imageId;
+  assert.equal(imageId, expectedImageId, 'reviewed pg_cron image config must match the pinned digest exactly');
 
   psql(`
     create extension if not exists pg_cron;
@@ -202,8 +295,11 @@ try {
     })}`);
   }
 } finally {
-  if (started) {
-    const removed = docker(['rm', '-f', '-v', container], { allowFailure: true, timeout: 30_000 });
-    assert.equal(removed.status, 0, `disposable cleanup failed\n${removed.stderr ?? ''}`);
+  let removed = null;
+  try {
+    if (started) removed = docker(['rm', '-f', '-v', container], { allowFailure: true, timeout: 30_000 });
+  } finally {
+    if (scratch !== null) rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+  if (removed !== null) assert.equal(removed.status, 0, `disposable cleanup failed\n${removed.stderr ?? ''}`);
 }

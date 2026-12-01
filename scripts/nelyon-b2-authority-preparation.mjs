@@ -13,6 +13,7 @@ const postgresCatalogEvidenceValues = new WeakMap();
 const pgCronEvidenceValues = new WeakMap();
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST = 'sha256:80d7b27c3e8d77cfa7226eee9508671796da214781ff15a35b3670d7ad5ee453';
+const REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST = 'sha256:b021e96054128399f84f24e39d29c21ee7c7169515e5d9e4e99ff15d5043d1d8';
 const REVIEWED_POSTGRES_IMAGE_ID = 'sha256:2d3ac69ad5c95d81458cc93a6cc6c31a98dfa00cd28f88a0a9358d315e1c357a';
 const REVIEWED_POSTGRES_IMAGE = `public.ecr.aws/supabase/postgres@${REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST}`;
 const REVIEWED_PROOF_ENV_KEYS = Object.freeze(['COMSPEC', 'HOME', 'LANG', 'LC_ALL',
@@ -201,6 +202,96 @@ function normalize(value) {
 
 export function canonicalB2AuthorityJson(value) { return JSON.stringify(normalize(copy(value))); }
 function sha256(value) { return createHash('sha256').update(value).digest('hex'); }
+
+function exactReviewedJsonBytes(value, expectedDigest, expectedBytes) {
+  if (typeof value !== 'string' || Buffer.from(value, 'utf8').toString('utf8') !== value) fail();
+  const bytes = Buffer.from(value, 'utf8');
+  if (bytes.length !== expectedBytes || 'sha256:' + sha256(bytes) !== expectedDigest) fail();
+  return JSON.parse(value);
+}
+
+/** Verify the reviewed index and config across OCI/containerd and Docker legacy archives. */
+export function verifyB2ReviewedPostgresImageIdentity(input) {
+  try {
+    own(input, ['archiveFormat', 'imageMetadata', 'layoutIndexJson', 'imageIndexJson',
+      'dockerManifestJson', 'platformManifestJson', 'configJson']);
+    if (!['oci', 'docker-legacy'].includes(input.archiveFormat)) fail();
+    const imageMetadata = copy(input.imageMetadata);
+    if (imageMetadata.Os !== 'linux' || imageMetadata.Architecture !== 'amd64'
+      || !Array.isArray(imageMetadata.RepoDigests)
+      || !imageMetadata.RepoDigests.includes(REVIEWED_POSTGRES_IMAGE)) fail();
+
+    const config = exactReviewedJsonBytes(input.configJson, REVIEWED_POSTGRES_IMAGE_ID, 13540);
+    const diffIds = config.rootfs?.diff_ids;
+    if (config.os !== 'linux' || config.architecture !== 'amd64' || config.rootfs?.type !== 'layers'
+      || !Array.isArray(diffIds) || diffIds.length < 1
+      || diffIds.some(digest => typeof digest !== 'string' || !/^sha256:[0-9a-f]{64}$/u.test(digest))
+      || imageMetadata.RootFS?.Type !== 'layers'
+      || canonicalB2AuthorityJson(imageMetadata.RootFS.Layers) !== canonicalB2AuthorityJson(diffIds)) fail();
+
+    const dockerManifest = copy(JSON.parse(input.dockerManifestJson));
+    if (!Array.isArray(dockerManifest) || dockerManifest.length !== 1) fail();
+    own(dockerManifest[0], ['Config', 'RepoTags', 'Layers']);
+    const record = dockerManifest[0];
+    if (!(record.RepoTags === null || Array.isArray(record.RepoTags) && record.RepoTags.length === 0)
+      || !Array.isArray(record.Layers) || record.Layers.length !== diffIds.length
+      || new Set(record.Layers).size !== record.Layers.length) fail();
+
+    if (input.archiveFormat === 'oci') {
+      const layoutIndex = copy(JSON.parse(input.layoutIndexJson));
+      if (layoutIndex.schemaVersion !== 2
+        || layoutIndex.mediaType !== 'application/vnd.oci.image.index.v1+json'
+        || !Array.isArray(layoutIndex.manifests) || layoutIndex.manifests.length !== 1) fail();
+      const layoutDescriptor = layoutIndex.manifests[0];
+      if (layoutDescriptor?.mediaType !== 'application/vnd.oci.image.index.v1+json'
+        || layoutDescriptor.digest !== REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST
+        || layoutDescriptor.size !== 1609) fail();
+      const imageIndex = exactReviewedJsonBytes(
+        input.imageIndexJson, REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST, 1609,
+      );
+      if (imageIndex.schemaVersion !== 2
+        || imageIndex.mediaType !== 'application/vnd.oci.image.index.v1+json'
+        || !Array.isArray(imageIndex.manifests)) fail();
+      const amd64 = imageIndex.manifests.filter(item => item?.platform?.os === 'linux'
+        && item.platform.architecture === 'amd64');
+      if (amd64.length !== 1 || amd64[0].mediaType !== 'application/vnd.oci.image.manifest.v1+json'
+        || amd64[0].digest !== REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST || amd64[0].size !== 5775) fail();
+      const platformManifest = exactReviewedJsonBytes(
+        input.platformManifestJson, REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST, 5775,
+      );
+      if (platformManifest.schemaVersion !== 2
+        || platformManifest.mediaType !== 'application/vnd.oci.image.manifest.v1+json'
+        || platformManifest.config?.mediaType !== 'application/vnd.oci.image.config.v1+json'
+        || platformManifest.config.digest !== REVIEWED_POSTGRES_IMAGE_ID
+        || platformManifest.config.size !== 13540
+        || !Array.isArray(platformManifest.layers) || platformManifest.layers.length !== diffIds.length) fail();
+      const expectedLayers = platformManifest.layers.map(layer => {
+        if (layer?.mediaType !== 'application/vnd.oci.image.layer.v1.tar+gzip'
+          || typeof layer.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/u.test(layer.digest)
+          || !Number.isSafeInteger(layer.size) || layer.size < 1) fail();
+        return 'blobs/sha256/' + layer.digest.slice(7);
+      });
+      if (record.Config !== 'blobs/sha256/' + REVIEWED_POSTGRES_IMAGE_ID.slice(7)
+        || canonicalB2AuthorityJson(record.Layers) !== canonicalB2AuthorityJson(expectedLayers)) fail();
+    } else if (input.archiveFormat === 'docker-legacy') {
+      if (input.layoutIndexJson !== null || input.imageIndexJson !== null || input.platformManifestJson !== null
+        || imageMetadata.Id !== REVIEWED_POSTGRES_IMAGE_ID
+        || record.Config !== REVIEWED_POSTGRES_IMAGE_ID.slice(7) + '.json'
+        || record.Layers.some(path => typeof path !== 'string'
+          || !/^[0-9a-f]{64}\/layer\.tar$/u.test(path))) fail();
+    } else fail();
+
+    return Object.freeze({
+      image: REVIEWED_POSTGRES_IMAGE,
+      imageId: REVIEWED_POSTGRES_IMAGE_ID,
+      imageRepoDigest: REVIEWED_POSTGRES_IMAGE,
+      imageOs: 'linux',
+      imageArchitecture: 'amd64',
+      imagePlatform: 'linux/amd64',
+    });
+  } catch { fail(); }
+}
+
 function domainHash(domain, value) {
   return sha256(Buffer.concat([Buffer.from(domain, 'utf8'), Buffer.from([0]), Buffer.from(canonicalB2AuthorityJson(value), 'utf8')]));
 }
