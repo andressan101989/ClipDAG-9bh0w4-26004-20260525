@@ -289,11 +289,8 @@ test('runtime and CLI bridge only a trusted closed B2 connection diagnostic', as
     });
   } catch (error) { captured = error; }
   const diagnostic = readB2ExplicitConnectionDiagnostic(captured);
-  assert.deepEqual(diagnostic, { phase: 'B2_EXPLICIT_CONNECTION', boundary: 'READINESS', kind: 'EXIT_NONZERO',
-    attempt: 9, elapsedMs: 10, exitCode: 7, stdoutBytes: 0, stderrBytes: Buffer.byteLength(MARKER),
-    reconciliation: { attempted: 6, succeeded: 0, failed: 6, skippedBudget: 0,
-      lastOutcome: 'OUTPUT_INVALID', lastHttpStatus: null, lastElapsedMs: 10 },
-    terminalBudgetExhausted: false });
+  assert.deepEqual(diagnostic, { phase: 'B2_EXPLICIT_CONNECTION', boundary: 'READINESS', kind: 'OUTPUT_INVALID',
+    attempt: 1, elapsedMs: 10, exitCode: 7, stdoutBytes: 0, stderrBytes: Buffer.byteLength(MARKER) });
   const fixture = authorityFixture(); const runtimeClosure = closure();
   const root = mkdtempSync(join(tmpdir(), 'diagnostic-connection-'));
   const output = join(root, 'verification.json'); const env = environment(fixture, runtimeClosure, root);

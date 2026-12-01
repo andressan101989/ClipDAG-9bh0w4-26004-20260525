@@ -215,7 +215,7 @@ export function verifyB2ReviewedPostgresImageIdentity(input) {
   try {
     own(input, ['archiveFormat', 'imageMetadata', 'layoutIndexJson', 'imageIndexJson',
       'dockerManifestJson', 'platformManifestJson', 'configJson']);
-    if (!['oci', 'docker-legacy'].includes(input.archiveFormat)) fail();
+    if (!['oci', 'oci-platform', 'docker-legacy'].includes(input.archiveFormat)) fail();
     const imageMetadata = copy(input.imageMetadata);
     if (imageMetadata.Os !== 'linux' || imageMetadata.Architecture !== 'amd64'
       || !Array.isArray(imageMetadata.RepoDigests)
@@ -237,25 +237,32 @@ export function verifyB2ReviewedPostgresImageIdentity(input) {
       || !Array.isArray(record.Layers) || record.Layers.length !== diffIds.length
       || new Set(record.Layers).size !== record.Layers.length) fail();
 
-    if (input.archiveFormat === 'oci') {
+    if (input.archiveFormat === 'oci' || input.archiveFormat === 'oci-platform') {
       const layoutIndex = copy(JSON.parse(input.layoutIndexJson));
       if (layoutIndex.schemaVersion !== 2
         || layoutIndex.mediaType !== 'application/vnd.oci.image.index.v1+json'
         || !Array.isArray(layoutIndex.manifests) || layoutIndex.manifests.length !== 1) fail();
       const layoutDescriptor = layoutIndex.manifests[0];
-      if (layoutDescriptor?.mediaType !== 'application/vnd.oci.image.index.v1+json'
-        || layoutDescriptor.digest !== REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST
-        || layoutDescriptor.size !== 1609) fail();
-      const imageIndex = exactReviewedJsonBytes(
-        input.imageIndexJson, REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST, 1609,
-      );
-      if (imageIndex.schemaVersion !== 2
-        || imageIndex.mediaType !== 'application/vnd.oci.image.index.v1+json'
-        || !Array.isArray(imageIndex.manifests)) fail();
-      const amd64 = imageIndex.manifests.filter(item => item?.platform?.os === 'linux'
-        && item.platform.architecture === 'amd64');
-      if (amd64.length !== 1 || amd64[0].mediaType !== 'application/vnd.oci.image.manifest.v1+json'
-        || amd64[0].digest !== REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST || amd64[0].size !== 5775) fail();
+      const expectedLayoutDescriptor = input.archiveFormat === 'oci'
+        ? { mediaType: 'application/vnd.oci.image.index.v1+json',
+          digest: REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST, size: 1609 }
+        : { mediaType: 'application/vnd.oci.image.manifest.v1+json',
+          digest: REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST, size: 5775 };
+      if (layoutDescriptor?.mediaType !== expectedLayoutDescriptor.mediaType
+        || layoutDescriptor.digest !== expectedLayoutDescriptor.digest
+        || layoutDescriptor.size !== expectedLayoutDescriptor.size) fail();
+      if (input.archiveFormat === 'oci') {
+        const imageIndex = exactReviewedJsonBytes(
+          input.imageIndexJson, REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST, 1609,
+        );
+        if (imageIndex.schemaVersion !== 2
+          || imageIndex.mediaType !== 'application/vnd.oci.image.index.v1+json'
+          || !Array.isArray(imageIndex.manifests)) fail();
+        const amd64 = imageIndex.manifests.filter(item => item?.platform?.os === 'linux'
+          && item.platform.architecture === 'amd64');
+        if (amd64.length !== 1 || amd64[0].mediaType !== 'application/vnd.oci.image.manifest.v1+json'
+          || amd64[0].digest !== REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST || amd64[0].size !== 5775) fail();
+      } else if (input.imageIndexJson !== null) fail();
       const platformManifest = exactReviewedJsonBytes(
         input.platformManifestJson, REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST, 5775,
       );

@@ -178,25 +178,25 @@ function reviewedImageArchiveInput(imageMetadata) {
   assert.equal(hasIndex, hasOciLayout, 'mixed OCI and Docker legacy archive markers are forbidden');
   assert.equal(hasOciLayout, hasOciBlobs, 'mixed OCI and Docker legacy archive markers are forbidden');
   const configHex = expectedImageId.slice(7);
+  const reviewedIndexPath = `blobs/sha256/${expectedImageIndexDigest.slice(7)}`;
+  const reviewedManifestPath = `blobs/sha256/${expectedAmd64ManifestDigest.slice(7)}`;
+  const reviewedConfigPath = `blobs/sha256/${configHex}`;
+  const hasReviewedIndexBlob = entries.has(reviewedIndexPath);
   if (hasOciLayout) {
-    for (const path of [
-      `blobs/sha256/${expectedImageIndexDigest.slice(7)}`,
-      `blobs/sha256/${expectedAmd64ManifestDigest.slice(7)}`,
-      `blobs/sha256/${configHex}`,
-    ]) assert.equal(entries.has(path), true, `reviewed OCI archive entry missing: ${path}`);
+    for (const path of [reviewedManifestPath, reviewedConfigPath]) {
+      assert.equal(entries.has(path), true, `reviewed OCI archive entry missing: ${path}`);
+    }
   } else {
     assert.equal(entries.has(`${configHex}.json`), true, 'reviewed Docker legacy config entry missing');
   }
   return {
-    archiveFormat: hasOciLayout ? 'oci' : 'docker-legacy',
+    archiveFormat: hasOciLayout ? (hasReviewedIndexBlob ? 'oci' : 'oci-platform') : 'docker-legacy',
     imageMetadata,
     layoutIndexJson: hasOciLayout ? readEntry('index.json') : null,
-    imageIndexJson: hasOciLayout
-      ? readEntry(`blobs/sha256/${expectedImageIndexDigest.slice(7)}`) : null,
+    imageIndexJson: hasReviewedIndexBlob ? readEntry(reviewedIndexPath) : null,
     dockerManifestJson: readEntry('manifest.json'),
-    platformManifestJson: hasOciLayout
-      ? readEntry(`blobs/sha256/${expectedAmd64ManifestDigest.slice(7)}`) : null,
-    configJson: readEntry(hasOciLayout ? `blobs/sha256/${configHex}` : `${configHex}.json`),
+    platformManifestJson: hasOciLayout ? readEntry(reviewedManifestPath) : null,
+    configJson: readEntry(hasOciLayout ? reviewedConfigPath : `${configHex}.json`),
   };
 }
 function invoke(tool, args, input, allowFailure = false) {
@@ -677,6 +677,20 @@ try {
       },
     }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID',
     'interchanging the OCI index and config identities must fail closed');
+    if (identityInput.archiveFormat !== 'docker-legacy') {
+      const layoutDigest = identityInput.archiveFormat === 'oci'
+        ? expectedImageIndexDigest : expectedAmd64ManifestDigest;
+      assert.throws(() => verifyB2ReviewedPostgresImageIdentity({
+        ...identityInput,
+        layoutIndexJson: identityInput.layoutIndexJson.replace(layoutDigest, expectedImageId),
+      }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID',
+      'interchanging the OCI layout object and config identities must fail closed');
+      assert.throws(() => verifyB2ReviewedPostgresImageIdentity({
+        ...identityInput,
+        platformManifestJson: identityInput.platformManifestJson.replace(expectedImageId, expectedImageIndexDigest),
+      }), error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID',
+      'interchanging the platform config and OCI index identities must fail closed');
+    }
     imageId = identity.imageId;
     assert.equal(imageId, expectedImageId, 'reviewed catalog image config must match the pinned digest exactly');
     invoke('initdb', ['-D', dockerCluster, '-U', 'postgres', '-A', 'trust', '--no-locale', '--encoding=UTF8', '--no-sync']);
@@ -1280,8 +1294,8 @@ finally {
   }
   assert.ok(stopped||!started,'disposable server did not stop');
   assert.equal(dirname(resolve(cluster)),resolve(scratch));assert.ok(basename(cluster).startsWith('concurrency-proof-'));
-  rmSync(cluster,{recursive:true,maxRetries:10,retryDelay:100});
-  rmSync(scratch,{recursive:true,maxRetries:10,retryDelay:100});
+  rmSync(cluster,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  rmSync(scratch,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   console.log(`CLEANUP ${JSON.stringify({serverStopped:stopped,directoryRemoved:!existsSync(cluster)})}`);
 }
 if(failure)throw failure;
