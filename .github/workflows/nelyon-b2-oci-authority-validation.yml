@@ -20,6 +20,7 @@ on:
       - scripts/nelyon-private-authority-issuer.mjs
       - scripts/nelyon-private-authority-provider.mjs
       - scripts/nelyon-private-authority-runtime.mjs
+      - scripts/nelyon-production-snapshot-adapter.mjs
       - scripts/prove-web-control-centers-b2-disposable.mjs
       - scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs
       - tests/nelyonB2AuthorityEvidenceProof.test.mjs
@@ -38,6 +39,7 @@ on:
       - tests/nelyonPrivateAuthorityProvider.test.mjs
       - tests/nelyonPrivateAuthorityRuntime.test.mjs
       - tests/nelyonPrivateAuthorityWorkflow.test.mjs
+      - tests/nelyonProductionSnapshotAdapter.test.mjs
 
 permissions:
   contents: read
@@ -83,6 +85,9 @@ jobs:
       - name: Install exact dependencies without scripts
         shell: bash
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run bounded snapshot health regressions
+        shell: bash
+        run: node --test --test-name-pattern="health|B2 pre capture" tests/nelyonProductionSnapshotAdapter.test.mjs
       - name: Run protected pooler fallback regressions
         shell: bash
         run: node --test --test-concurrency=1 tests/nelyonB2ConcreteAdapters.test.mjs tests/nelyonB2ExplicitConnection.test.mjs tests/nelyonB2HermeticWorkspace.test.mjs tests/nelyonB2SnapshotRecovery.test.mjs tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs tests/nelyonSnapshotDiagnostics.test.mjs
