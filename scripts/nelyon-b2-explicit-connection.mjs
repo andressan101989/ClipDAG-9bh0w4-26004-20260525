@@ -204,6 +204,7 @@ function isRequesterUnbanSuccess(value) {
 function decorateTerminalReadinessFailure(error, reconciliation, terminalBudgetExhausted) {
   const diagnostic = readB2ExplicitConnectionDiagnostic(error);
   if (!diagnostic) fail();
+  if (diagnostic.boundary !== 'READINESS') return error;
   if (reconciliation.attempted === 0 && reconciliation.skippedBudget === 0) return error;
   return connectionDiagnosticError({ ...diagnostic, reconciliation, terminalBudgetExhausted });
 }

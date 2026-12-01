@@ -315,6 +315,32 @@ test('connection orchestration aborts on the first persistent hermetic postcheck
   assert.equal(spawns,1);
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+test('a hermetic postcheck drift after reconciliation preserves its trusted diagnostic',async()=>{
+ const {root,workspace}=workspaceFixture();try{
+  const unexpected=join(workspace.homePath,'unexpected');let spawns=0;let unbans=0;
+  const adapter=implementation.createB2Executor({workspace,clock:()=>0,monotonicClock:()=>0,
+   execFileImpl:(file,args,options,callback)=>{
+    spawns++;
+    if(spawns<4){callback(Object.assign(new Error('SYNTHETIC_SECRET_MARKER'),{killed:false,code:28}),'','');return;}
+    writeFileSync(unexpected,'bad');callback(null,'[{"ok":true}]','');
+   }});
+  const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;let captured;
+  await assert.rejects(()=>implementation.runB2HermeticConnection({workspace,phase:'dry-run',projectRef:ref,
+   host:`db.${ref}.supabase.co`,token:'test-token',manifest:{resources:{migrations:[]}},clock:()=>0,
+   monotonicClock:()=>0,wait:async()=>{},verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),
+   request:async spec=>{
+    if(spec.method==='GET')return [{database_type:'PRIMARY',db_user:`postgres.${ref}`,db_host:poolerHost,
+     db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}];
+    if(spec.method==='POST')return {role:'cli_login_postgres',password:'test-pass',ttl_seconds:300};
+    unbans++;return {requesterUnbanned:true};
+   },execute:adapter}),error=>{captured=error;return true;});
+  assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
+   boundary:'HERMETIC_POSTCHECK',kind:'WORKSPACE_DRIFT',attempt:4,elapsedMs:0,exitCode:null,
+   stdoutBytes:13,stderrBytes:0});
+  assert.equal(spawns,4);assert.equal(unbans,1);
+  assert.equal(captured.stack,'Error: B2_EXPLICIT_CONNECTION_FAILED');
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
 test('connection orchestration preserves the prior probe failure when concrete preflight exhausts the next budget',async()=>{
  const {root,workspace}=workspaceFixture();try{let spawns=0;let waits=0;let adapterClockIndex=0;
   const adapterClockValues=[0,15001];
