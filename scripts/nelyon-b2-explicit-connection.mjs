@@ -921,7 +921,7 @@ export function createB2Executor({workspace,execFileImpl=execFile,clock=Date.now
           catch{reject(connectionDiagnosticError({boundary:'HERMETIC_POSTCHECK',kind:'WORKSPACE_DRIFT',attempt:0,
             elapsedMs,exitCode:null,stdoutBytes:boundedBytes(stdout),stderrBytes:boundedBytes(stderr)}));}
         };
-        try{execFileImpl(workspace.binaryPath,[...args],{cwd:workspace.cwd,env:{PGPASSWORD:s.env.PGPASSWORD,HOME:workspace.homePath,USERPROFILE:workspace.homePath,XDG_CONFIG_HOME:workspace.homePath,DO_NOT_TRACK:'1',SUPABASE_NO_UPDATE_NOTIFIER:'1',SUPABASE_TELEMETRY_DISABLED:'1'},
+        try{execFileImpl(workspace.binaryPath,[...args],{cwd:workspace.cwd,env:{PGPASSWORD:s.env.PGPASSWORD,PGSSLROOTCERT:workspace.rootCertificatePath,HOME:workspace.homePath,USERPROFILE:workspace.homePath,XDG_CONFIG_HOME:workspace.homePath,DO_NOT_TRACK:'1',SUPABASE_NO_UPDATE_NOTIFIER:'1',SUPABASE_TELEMETRY_DISABLED:'1'},
           shell:false,windowsHide:true,timeout:effectiveTimeoutMs,maxBuffer:s.maxBuffer,encoding:'utf8'},(error,stdout,stderr)=>{
           callback(error,stdout,stderr);
         });}catch{if(!callbackObserved){let elapsedMs=0;try{elapsedMs=boundedElapsed(startedAt,monotonicClock());}catch{}

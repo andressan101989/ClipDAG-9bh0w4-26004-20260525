@@ -1,6 +1,7 @@
 import {execFileSync} from 'node:child_process';
+import {Buffer} from 'node:buffer';
 import {devNull} from 'node:os';
-import {createHash,randomUUID} from 'node:crypto';
+import {createHash,randomUUID,X509Certificate} from 'node:crypto';
 import {lstatSync,readFileSync,writeFileSync,readdirSync,mkdirSync,mkdtempSync,realpathSync,readlinkSync,openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {join,dirname,isAbsolute,resolve} from 'node:path';
 
@@ -8,8 +9,18 @@ const states=new WeakMap();
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const fail=()=>{throw new Error('B2_HERMETIC_WORKSPACE_INVALID');};
 const digest=/^[a-f0-9]{64}$/;
+const supabaseRootCaSha256='700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7';
+const supabaseRootCaBase64='LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUR4RENDQXF5Z0F3SUJBZ0lVYkx4TW9kNjJQMmt0Q2lBa3huS0p3dEU5VlBZd0RRWUpLb1pJaHZjTkFRRUwKQlFBd2F6RUxNQWtHQTFVRUJoTUNWVk14RURBT0JnTlZCQWdNQjBSbGJIZGhjbVV4RXpBUkJnTlZCQWNNQ2s1bApkeUJEWVhOMGJHVXhGVEFUQmdOVkJBb01ERk4xY0dGaVlYTmxJRWx1WXpFZU1Cd0dBMVVFQXd3VlUzVndZV0poCmMyVWdVbTl2ZENBeU1ESXhJRU5CTUI0WERUSXhNRFF5T0RFd05UWTFNMW9YRFRNeE1EUXlOakV3TlRZMU0xb3cKYXpFTE1Ba0dBMVVFQmhNQ1ZWTXhFREFPQmdOVkJBZ01CMFJsYkhkaGNtVXhFekFSQmdOVkJBY01DazVsZHlCRApZWE4wYkdVeEZUQVRCZ05WQkFvTURGTjFjR0ZpWVhObElFbHVZekVlTUJ3R0ExVUVBd3dWVTNWd1lXSmhjMlVnClVtOXZkQ0F5TURJeElFTkJNSUlCSWpBTkJna3Foa2lHOXcwQkFRRUZBQU9DQVE4QU1JSUJDZ0tDQVFFQXFRWFcKUXlIT0IrcVIyR0pvYkNxL0NCbVE0MEcwb0RtQ0MzbXpWbm44c3Y0WE5lV3RFNVhjRUwwdVZpaDdKbzREa3gxUQpEbUdIQkgxekRmZ3MycVhpTGI2eHB3L0NLUVB5cFpXMUpzc09UTUlmUXBwTlE4N0s3NVlhMHAyNVkzZVBTMnQyCkd0dkh4TmpVVjZrak9aakVuMnlXRWNCZHBPVkNVWUJWRkJOTUI0WUJIa05SRGEvK1M0dXl3QW9hVFduQ0pMVWkKY3ZUbEhtTXc2eFNRUW4xVWZSUUhrNTBETUNFSjdDeTFSeHJaSnJrWFhSUDNMcVFMMmlqSjZGNHlNZmgrR3liNApPNFhham9Wai8rUjRHd3l3S1lyclM4UHJTTnR3eHI1U3RsUU84eklRVVNNaXEyNndNOG1nRUxGbFMvMzJVY2x0Ck5hUTF4QlJpemt6cFpjdDlEd0lEQVFBQm8yQXdYakFMQmdOVkhROEVCQU1DQVFZd0hRWURWUjBPQkJZRUZLalgKdVhZMzJDenRraEltbmc0eUpOVXRhVVlzTUI4R0ExVWRJd1FZTUJhQUZLalh1WFkzMkN6dGtoSW1uZzR5Sk5VdAphVVlzTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3RFFZSktvWklodmNOQVFFTEJRQURnZ0VCQUI4c3B6Tm4rNFZVCnRWeGJkTWFYKzM5WjUwc2M3dUFUbXVzMTZqbW1IamhJSHorbC85R2xKNUtxQU1PeDI2bVBaZ2Z6RzdvbmVMMmIKVlcrV2dZVWtUVDNYRVBGV25UcDJSSndRYW84L3RZUFhXRUpEYzBXVlFIcnBtbldPRktVL2QzTXFCZ0JtNXkrNgpqQjgxVFUvUkcyclZlclBEV1ArMU1NY05OeTA0OTFDVEw1WFFaN0pmREpKOUNDbVhTZHRUbDR1VVFuU3V2L1F4CkNlYTEzQlgyWmdKYzdBdTMwdmloTGh1YjUyRGU0UC80Z29uS3NOSFlkYldqZzdPV0t3TnYveml0R0RWREI5WTIKQ01UeVpLRzNYRXU1R2hsMUxFbkkzUW1FS3NxYUNMdjEyQm5WamJrU2Vac01uZXZKUHMxWWU2VGpqSndkaWs1UApvL2JLaUl6K0ZxOD0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=';
+function pinnedSupabaseRootCa(){
+ const bytes=Buffer.from(supabaseRootCaBase64,'base64');
+ if(bytes.length!==1367||hash(bytes)!==supabaseRootCaSha256)fail();
+ let certificate;try{certificate=new X509Certificate(bytes);}catch{fail();}
+ if(certificate.ca!==true||certificate.subject!==certificate.issuer
+  ||certificate.checkIssued(certificate)!==true||certificate.verify(certificate.publicKey)!==true)fail();
+ return bytes;
+}
 function regularBytes(path){
- const stat=lstatSync(path);if(!stat.isFile() || stat.isSymbolicLink())fail();
+ const stat=lstatSync(path);if(!stat.isFile() || stat.isSymbolicLink() || stat.nlink!==1)fail();
  return readFileSync(path);
 }
 const metadataPath='home/.supabase/telemetry.json';
@@ -61,14 +72,17 @@ export function createHermeticMigrationWorkspace({parent,binaryPath,binarySha256
   mkdirSync(join(cwd,'tool'));
   mkdirSync(join(cwd,'home'),{mode:0o700});
   mkdirSync(join(cwd,'home','.supabase'),{mode:0o700});
+  const rootCertificatePath=join(cwd,'home','supabase-root-ca.crt');
+  writeFileSync(rootCertificatePath,pinnedSupabaseRootCa(),{flag:'wx',mode:0o400});
   const metadataCreatedAt=Date.now();
   const metadata={enabled:false,device_id:randomUUID(),session_id:randomUUID(),session_last_active:new Date(metadataCreatedAt).toISOString(),schema_version:1};
   writeFileSync(join(cwd,metadataPath),JSON.stringify(metadata),{flag:'wx',mode:0o600});
   const executable=join(cwd,'tool',process.platform==='win32'?'supabase.exe':'supabase');
   writeFileSync(executable,binary,{flag:'wx',mode:0o500});
   for(const item of checked){const path=join(cwd,item.path);writeFileSync(path,item.bytes,{flag:'wx',mode:0o400});}
-  const result=Object.freeze({cwd,binaryPath:executable,binarySha256,homePath:join(cwd,'home')});
+  const result=Object.freeze({cwd,binaryPath:executable,binarySha256,homePath:join(cwd,'home'),rootCertificatePath});
   const expected=new Map(checked.map(f=>[f.path,f.sha256]));expected.set(`tool/${process.platform==='win32'?'supabase.exe':'supabase'}`,binarySha256);
+  expected.set('home/supabase-root-ca.crt',supabaseRootCaSha256);
   states.set(result,{cwd,expected,metadata,metadataCreatedAt});verifyHermeticMigrationWorkspace(result);return result;
  }catch{fail();}
 }
