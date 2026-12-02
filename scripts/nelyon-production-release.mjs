@@ -6319,7 +6319,8 @@ export function b2HistoricalSnapshotBinding({ verifiedSource, authorityContext }
 }
 
 function b2ProofRoot(root, proofPath, expectedName = 'protected-stage-proofs.json') {
-  const allowedNames = ['protected-stage-proofs.json', 'function-deployment-proof.json'];
+  const allowedNames = ['protected-stage-proofs.json', 'function-deployment-proof.json',
+    'migration-connection-diagnostic.json'];
   if (typeof root !== 'string' || typeof proofPath !== 'string' || !isAbsolute(root) || !isAbsolute(proofPath)
     || !allowedNames.includes(expectedName) || root !== resolve(root) || proofPath !== join(root, expectedName)) b2RecoveryReject();
   for (let current = root; ; current = dirname(current)) {
@@ -6405,6 +6406,120 @@ async function persistB2MutationProof({ trustedProofRoot, proofPath, request, cu
   }
 }
 
+const B2_CONNECTION_DIAGNOSTIC_BOUNDARIES = new Set([
+  'POOLER_CONFIG', 'LOGIN_ROLE', 'READINESS', 'DRY_RUN', 'APPLY', 'HERMETIC_POSTCHECK',
+]);
+const B2_CONNECTION_DIAGNOSTIC_KINDS = new Set([
+  'TRANSPORT', 'SPAWN', 'TIMEOUT', 'EXIT_NONZERO', 'OUTPUT_INVALID',
+  'WORKSPACE_DRIFT', 'CONTEXT_INVALID', 'EXPIRY_BUDGET', 'HTTP_REJECTED',
+]);
+const B2_CONNECTION_READINESS_CLASSES = new Set([
+  'CONNECTION_REFUSED', 'NETWORK_RESTRICTION', 'AUTHENTICATION_REJECTED',
+  'TENANT_OR_USER_NOT_FOUND', 'DNS_FAILURE', 'TLS_FAILURE', 'NETWORK_TIMEOUT', 'UNCLASSIFIED',
+]);
+const B2_CONNECTION_RECONCILIATION_OUTCOMES = new Set([
+  'NOT_ATTEMPTED', 'SUCCESS', 'NO_MATCH', 'READBACK_MISMATCH',
+  'HTTP_REJECTED', 'TRANSPORT', 'OUTPUT_INVALID', 'SKIPPED_BUDGET',
+]);
+
+/** Canonicalize only the closed, non-secret diagnostic emitted by the trusted
+ * explicit-connection WeakMap. No provider text, address or credential field
+ * is accepted by this schema. */
+export function canonicalB2MigrationConnectionDiagnostic(value) {
+  try {
+    b2Exact(value, ['schemaVersion','result','runId','runAttempt','releaseId','approvedSha',
+      'manifestSha256','stage','connectionPhase','diagnostic']);
+    if (value.schemaVersion !== 1 || value.result !== 'B2_MIGRATION_CONNECTION_FAILED'
+      || !/^[1-9][0-9]*$/.test(value.runId ?? '')
+      || !Number.isSafeInteger(value.runAttempt) || value.runAttempt < 1
+      || !RELEASE_ID_PATTERN.test(value.releaseId ?? '')
+      || !/^[0-9a-f]{40}$/.test(value.approvedSha ?? '')
+      || !B2_HEX64.test(value.manifestSha256 ?? '') || value.stage !== 'migrations'
+      || !['dry-run','apply'].includes(value.connectionPhase)) b2RecoveryReject();
+    const diagnostic = value.diagnostic;
+    const optional = ['httpStatus','readinessFailureClass','reconciliation','terminalBudgetExhausted']
+      .filter(key => Object.hasOwn(diagnostic ?? {}, key));
+    b2Exact(diagnostic, ['phase','boundary','kind','attempt','elapsedMs','exitCode',
+      'stdoutBytes','stderrBytes',...optional]);
+    const hasHttpStatus = Object.hasOwn(diagnostic,'httpStatus');
+    const hasReadinessClass = Object.hasOwn(diagnostic,'readinessFailureClass');
+    const hasReconciliation = Object.hasOwn(diagnostic,'reconciliation');
+    const hasTerminalBudget = Object.hasOwn(diagnostic,'terminalBudgetExhausted');
+    if (diagnostic.phase !== 'B2_EXPLICIT_CONNECTION'
+      || !B2_CONNECTION_DIAGNOSTIC_BOUNDARIES.has(diagnostic.boundary)
+      || !B2_CONNECTION_DIAGNOSTIC_KINDS.has(diagnostic.kind)
+      || !Number.isSafeInteger(diagnostic.attempt) || diagnostic.attempt < 0 || diagnostic.attempt > 9
+      || !Number.isSafeInteger(diagnostic.elapsedMs) || diagnostic.elapsedMs < 0 || diagnostic.elapsedMs > 300000
+      || !(diagnostic.exitCode === null || (Number.isSafeInteger(diagnostic.exitCode)
+        && diagnostic.exitCode >= 0 && diagnostic.exitCode <= 0xffffffff))
+      || ![diagnostic.stdoutBytes,diagnostic.stderrBytes].every(bytes => Number.isSafeInteger(bytes)
+        && bytes >= 0 && bytes <= 1048577)
+      || (diagnostic.kind === 'HTTP_REJECTED'
+        ? !hasHttpStatus || diagnostic.boundary !== 'READINESS'
+          || !Number.isSafeInteger(diagnostic.httpStatus) || diagnostic.httpStatus < 100
+          || diagnostic.httpStatus > 599 || diagnostic.httpStatus === 200
+        : hasHttpStatus)
+      || (hasReadinessClass && (diagnostic.boundary !== 'READINESS'
+        || diagnostic.kind !== 'EXIT_NONZERO'
+        || !B2_CONNECTION_READINESS_CLASSES.has(diagnostic.readinessFailureClass)))
+      || (hasReconciliation && diagnostic.boundary !== 'READINESS')
+      || (hasTerminalBudget && (!hasReconciliation || diagnostic.boundary !== 'READINESS'
+        || typeof diagnostic.terminalBudgetExhausted !== 'boolean'))) b2RecoveryReject();
+    if (hasReconciliation) {
+      const reconciliation = diagnostic.reconciliation;
+      b2Exact(reconciliation,['attempted','succeeded','failed','skippedBudget','lastOutcome',
+        'lastHttpStatus','lastElapsedMs']);
+      if (![reconciliation.attempted,reconciliation.succeeded,reconciliation.failed,
+        reconciliation.skippedBudget].every(item => Number.isSafeInteger(item) && item >= 0 && item <= 1)
+        || reconciliation.attempted !== reconciliation.succeeded + reconciliation.failed
+        || reconciliation.attempted + reconciliation.skippedBudget > 1
+        || !B2_CONNECTION_RECONCILIATION_OUTCOMES.has(reconciliation.lastOutcome)
+        || !(reconciliation.lastHttpStatus === null || (Number.isSafeInteger(reconciliation.lastHttpStatus)
+          && reconciliation.lastHttpStatus >= 100 && reconciliation.lastHttpStatus <= 599))
+        || !Number.isSafeInteger(reconciliation.lastElapsedMs) || reconciliation.lastElapsedMs < 0
+        || reconciliation.lastElapsedMs > 300000
+        || (reconciliation.lastOutcome === 'NOT_ATTEMPTED'
+          && (reconciliation.attempted !== 0 || reconciliation.skippedBudget !== 0
+            || reconciliation.lastHttpStatus !== null || reconciliation.lastElapsedMs !== 0))
+        || (reconciliation.lastOutcome === 'SUCCESS'
+          && (reconciliation.succeeded !== 1 || reconciliation.lastHttpStatus !== 200))
+        || (reconciliation.lastOutcome === 'HTTP_REJECTED'
+          && (reconciliation.failed !== 1 || reconciliation.lastHttpStatus === null
+            || reconciliation.lastHttpStatus === 200))
+        || (['TRANSPORT','OUTPUT_INVALID','NO_MATCH'].includes(reconciliation.lastOutcome)
+          && (reconciliation.failed !== 1 || reconciliation.lastHttpStatus !== null))
+        || (reconciliation.lastOutcome === 'READBACK_MISMATCH'
+          && (reconciliation.failed !== 1 || reconciliation.lastHttpStatus !== 200))
+        || (reconciliation.lastOutcome === 'SKIPPED_BUDGET'
+          && (reconciliation.skippedBudget !== 1 || reconciliation.attempted !== 0
+            || reconciliation.lastHttpStatus !== null || reconciliation.lastElapsedMs !== 0))) b2RecoveryReject();
+    }
+    return canonicalJson(value);
+  } catch { b2RecoveryReject(); }
+}
+
+export function writeB2MigrationConnectionDiagnostic({trustedProofRoot,evidence}) {
+  const target=join(trustedProofRoot,'migration-connection-diagnostic.json');
+  const rootStat=b2ProofRoot(trustedProofRoot,target,'migration-connection-diagnostic.json');
+  if(lstatSync(target,{throwIfNoEntry:false}))b2RecoveryReject();
+  const bytes=Buffer.from(canonicalB2MigrationConnectionDiagnostic(evidence),'utf8');
+  let descriptor,createdStat;
+  try{
+    descriptor=openSync(target,'wx',0o600);createdStat=fstatSync(descriptor);
+    if(!b2SameFile(rootStat,b2ProofRoot(trustedProofRoot,target,'migration-connection-diagnostic.json'))
+      ||!b2SameFile(createdStat,lstatSync(target)))b2RecoveryReject();
+    let written=0;
+    while(written<bytes.length){const count=writeSync(descriptor,bytes,written,bytes.length-written);
+      if(!Number.isSafeInteger(count)||count<=0)b2RecoveryReject();written+=count;}
+    fsyncSync(descriptor);closeSync(descriptor);descriptor=undefined;
+    return true;
+  }catch(error){
+    if(descriptor!==undefined)closeSync(descriptor);
+    if(createdStat&&b2SameFile(createdStat,lstatSync(target,{throwIfNoEntry:false})))unlinkSync(target);
+    throw error;
+  }
+}
+
 /** Retain only the closed public mutation-attempt proof prefix, including after
  * a failed/indeterminate migration or Edge apply. This is evidence retention,
  * never authorization or an assertion that either operation succeeded. */
@@ -6438,6 +6553,30 @@ export function retainB2MigrationAttemptProof({trustedProofRoot,destinationDirec
     const destination=join(destinationDirectory,'protected-stage-proofs.json');b2ProofRoot(destinationDirectory,destination);
     const existing=lstatSync(destination,{throwIfNoEntry:false});
     if(existing&&(!existing.isFile()||existing.isSymbolicLink()||existing.nlink!==1||!readFileSync(destination).equals(bytes)))b2RecoveryReject();
+    const diagnosticSource=join(trustedProofRoot,'migration-connection-diagnostic.json');
+    b2ProofRoot(trustedProofRoot,diagnosticSource,'migration-connection-diagnostic.json');
+    const diagnosticStat=lstatSync(diagnosticSource,{throwIfNoEntry:false});
+    const diagnosticDestination=join(destinationDirectory,'migration-connection-diagnostic.json');
+    b2ProofRoot(destinationDirectory,diagnosticDestination,'migration-connection-diagnostic.json');
+    const diagnosticExisting=lstatSync(diagnosticDestination,{throwIfNoEntry:false});
+    let diagnosticBytes=null;
+    if(diagnosticStat){
+      if(!diagnosticStat.isFile()||diagnosticStat.isSymbolicLink()||diagnosticStat.nlink!==1
+        ||diagnosticStat.size<1||diagnosticStat.size>32768)b2RecoveryReject();
+      const diagnosticFd=openSync(diagnosticSource,fsConstants.O_RDONLY|(fsConstants.O_NOFOLLOW??0));
+      try{if(!b2SameFile(diagnosticStat,fstatSync(diagnosticFd)))b2RecoveryReject();diagnosticBytes=readFileSync(diagnosticFd);}finally{closeSync(diagnosticFd);}
+      const diagnostic=JSON.parse(diagnosticBytes.toString('utf8'));
+      if(canonicalB2MigrationConnectionDiagnostic(diagnostic)!==diagnosticBytes.toString('utf8')
+        ||diagnostic.runId!==String(request.runId)||diagnostic.runId!==identity.run_id
+        ||diagnostic.runAttempt!==request.runAttempt||diagnostic.runAttempt!==identity.run_attempt
+        ||diagnostic.releaseId!==request.releaseId||diagnostic.releaseId!==identity.release_id
+        ||diagnostic.approvedSha!==request.approvedSha||diagnostic.approvedSha!==identity.approved_sha
+        ||diagnostic.manifestSha256!==sha256Hex(canonicalJson(manifest)))b2RecoveryReject();
+    }
+    if(diagnosticExisting&&(!diagnosticExisting.isFile()||diagnosticExisting.isSymbolicLink()
+      ||diagnosticExisting.nlink!==1||!diagnosticBytes||!readFileSync(diagnosticDestination).equals(diagnosticBytes)))b2RecoveryReject();
+    if(existing&&diagnosticBytes&&!diagnosticExisting)b2RecoveryReject();
+    if(!diagnosticBytes&&diagnosticExisting)b2RecoveryReject();
     const functionSource=join(trustedProofRoot,'function-deployment-proof.json');
     const functionStat=lstatSync(functionSource,{throwIfNoEntry:false});
     let functionBytes=null,functionDestination=null,functionExisting=null;
@@ -6459,6 +6598,7 @@ export function retainB2MigrationAttemptProof({trustedProofRoot,destinationDirec
       if(existing&&!functionExisting)b2RecoveryReject();
     }
     if(functionBytes&&!functionExisting)writeFileSync(functionDestination,functionBytes,{flag:'wx',mode:0o600});
+    if(diagnosticBytes&&!diagnosticExisting)writeFileSync(diagnosticDestination,diagnosticBytes,{flag:'wx',mode:0o600});
     if(!existing)writeFileSync(destination,canonicalJson(proofs),{encoding:'utf8',flag:'wx',mode:0o600});
     return true;
   }catch{b2RecoveryReject();}

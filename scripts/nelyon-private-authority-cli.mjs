@@ -31,6 +31,7 @@ import {
 import {
   canonicalJson,
   b2HistoricalSnapshotBinding,
+  writeB2MigrationConnectionDiagnostic,
   sha256Hex,
   verifyB2IntegratedSource,
   verifyB2ProtectedAuthority,
@@ -1122,7 +1123,9 @@ export function createPrivateAuthorityProductionHost({ publicInputs, environment
             recordNetworkReconciliation:evidence=>{
               if(action!=='dryrun-migrations')throw new Error('blocked');
               return writeMigrationNetworkReconciliationEvidence(trustedProofRoot,evidence);
-            }};
+            },
+            ...(action==='apply-migrations'?{recordConnectionDiagnostic:evidence=>
+              writeB2MigrationConnectionDiagnostic({trustedProofRoot,evidence})}:{})};
           const result = await (action === 'apply-migrations' ? runB2ProtectedMigration : runB2ProtectedDryRun)({operation,connection,now:guardedClock});
           const evidence = action === 'apply-migrations'
             ? {schema_version:1,result:'MIGRATIONS_EXECUTED',manifest_sha256:sha256Hex(canonicalJson(manifest)),complete:result.complete}

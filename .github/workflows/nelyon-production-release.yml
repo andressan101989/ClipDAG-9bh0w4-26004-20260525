@@ -4603,6 +4603,7 @@ jobs:
             gate-evidence/migration-dry-run.json
             gate-evidence/migration-network-reconciliation-intent.json
             gate-evidence/migration-network-reconciliation-result.json
+            gate-evidence/migration-connection-diagnostic.json
             gate-evidence/protected-stage-proofs.json
             gate-evidence/function-deployment-proof.json
             gate-evidence/pre-migration-revalidation.json

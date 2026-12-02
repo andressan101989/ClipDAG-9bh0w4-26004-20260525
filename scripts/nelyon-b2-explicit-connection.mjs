@@ -4,7 +4,7 @@ import { isIPv4 } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { verifyHermeticMigrationWorkspace, verifyHermeticMigrationManifest, verifyHermeticGitSource } from './nelyon-b2-hermetic-workspace.mjs';
-import { verifyMigrationDryRun, executeB2ProtectedMutation, verifyB2ProtectedReleaseMutation } from './nelyon-production-release.mjs';
+import { canonicalJson, canonicalB2MigrationConnectionDiagnostic, sha256Hex, verifyMigrationDryRun, executeB2ProtectedMutation, verifyB2ProtectedReleaseMutation } from './nelyon-production-release.mjs';
 import {
   beginB2FunctionDeploymentAttempt,
   b2FunctionManifestSha256,
@@ -483,6 +483,7 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     };
     let reconciliationDisabled = false;
     for (let attempt = 1; attempt <= READINESS_ATTEMPTS; attempt += 1) {
+      const delay = Math.min(3000 * (1.5 ** (attempt - 1)), 60000);
       let refreshed;
       try { refreshed = await verifyContext({ phase, projectRef, cwd, manifest }); }
       catch {
@@ -494,8 +495,15 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
           boundary:'READINESS', kind:'CONTEXT_INVALID', attempt }), reconciliation, false);
       }
       const readinessObservedAt = readClock();
+      const rawReadinessBudgetMs = roleExpiresAt - readinessObservedAt
+        - PUSH_TIMEOUT_MS - ROLE_EXPIRY_SAFETY_MS;
+      const retryReserveCandidateMs = attempt < READINESS_ATTEMPTS
+        ? delay + MIN_READINESS_TIMEOUT_MS : 0;
+      const retryReserveMs = rawReadinessBudgetMs
+        >= MIN_READINESS_TIMEOUT_MS + retryReserveCandidateMs
+        ? retryReserveCandidateMs : 0;
       const readinessTimeoutMs = Math.min(READINESS_TIMEOUT_MS,
-        roleExpiresAt - readinessObservedAt - PUSH_TIMEOUT_MS - ROLE_EXPIRY_SAFETY_MS);
+        rawReadinessBudgetMs - retryReserveMs);
       if (!Number.isSafeInteger(readinessTimeoutMs) || readinessTimeoutMs < MIN_READINESS_TIMEOUT_MS) {
         if (lastReadinessFailure) {
           throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, true);
@@ -567,7 +575,6 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       lastReadinessFailure = executionFailure({ boundary:'READINESS', attempt,
         elapsedMs:attemptElapsedMs, result:probe, inherited,
         sensitiveValues:[role.password,token] });
-      const delay = Math.min(3000 * (1.5 ** (attempt - 1)), 60000);
       const readinessDiagnostic = readB2ExplicitConnectionDiagnostic(lastReadinessFailure);
       if (readinessDiagnostic?.kind === 'OUTPUT_INVALID') {
         throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, false);
@@ -936,7 +943,8 @@ export function createB2Executor({workspace,execFileImpl=execFile,clock=Date.now
 // the fresh context verifier and clock; this is NOT a candidate CLI entry point.
 export async function runB2ProtectedMigration({operation,connection,now=()=>new Date().toISOString()}) {
   if(connection?.phase!=='apply'||operation?.request?.mode!=='release'||typeof now!=='function'
-    ||![connection.request,connection.execute].every(fn=>typeof fn==='function'))fail();
+    ||![connection.request,connection.execute,connection.recordConnectionDiagnostic]
+      .every(fn=>typeof fn==='function'))fail();
   verifyHermeticMigrationWorkspace(connection.workspace);
   const revalidate=()=>{
     verifyHermeticMigrationManifest(connection.workspace,operation.manifest);
@@ -950,14 +958,29 @@ export async function runB2ProtectedMigration({operation,connection,now=()=>new 
   // already-consumed permit so one HIGH run cannot mutate provider security
   // state twice across separate Node processes.
   const networkReconciliationPermit = createNetworkReconciliationPermit(true);
+  const recordFailure=async(connectionPhase,error)=>{
+    const diagnostic=readB2ExplicitConnectionDiagnostic(error);
+    if(!diagnostic)return;
+    const evidence=Object.freeze({schemaVersion:1,result:'B2_MIGRATION_CONNECTION_FAILED',
+      runId:String(operation.request.runId),runAttempt:operation.request.runAttempt,
+      releaseId:operation.request.releaseId,approvedSha:operation.request.approvedSha,
+      manifestSha256:sha256Hex(canonicalJson(operation.manifest)),stage:'migrations',connectionPhase,
+      diagnostic});
+    canonicalB2MigrationConnectionDiagnostic(evidence);
+    await connection.recordConnectionDiagnostic(evidence);
+  };
   let result;
   await executeB2ProtectedMutation({...operation,requestedAt:now(),stage:'migrations',mutate:async()=>{
     const verifyContext=async()=>{revalidate();return {cliVersion:'2.120.0',effectiveConfigVerified:true};};
-    await runB2HermeticConnection({...connection,phase:'dry-run',manifest:operation.manifest,verifyContext,
-      networkReconciliationPermit});
+    try{
+      await runB2HermeticConnection({...connection,phase:'dry-run',manifest:operation.manifest,verifyContext,
+        networkReconciliationPermit});
+    }catch(error){await recordFailure('dry-run',error);throw error;}
     revalidate();
-    result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext,
-      networkReconciliationPermit});
+    try{
+      result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext,
+        networkReconciliationPermit});
+    }catch(error){await recordFailure('apply',error);throw error;}
   }});
   return result;
 }

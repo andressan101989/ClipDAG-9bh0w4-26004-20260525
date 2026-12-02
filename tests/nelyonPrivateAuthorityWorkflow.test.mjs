@@ -923,6 +923,7 @@ test('B2 mutation proof retention runs after Edge cleanup without credentials or
  assert.match(retain,/retainB2MigrationAttemptProof/);
  assert.ok(deploy.indexOf('name: Retain public B2 mutation attempt proofs even after failure')>deploy.indexOf('name: Clean private authority scratch after protected functions'));
  assert.match(deploy.slice(deploy.indexOf('name: Upload sanitized gate evidence')),/gate-evidence\/protected-stage-proofs\.json/);
+ assert.match(deploy.slice(deploy.indexOf('name: Upload sanitized gate evidence')),/gate-evidence\/migration-connection-diagnostic\.json/);
 });
 
 test('migration and Edge stages resolve independently pinned Linux ELF instead of passing npm shim',()=>{
