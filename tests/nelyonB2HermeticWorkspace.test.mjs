@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Buffer} from 'node:buffer';
 import {execFileSync} from 'node:child_process';
-import {createHash} from 'node:crypto';
-import {mkdtempSync,writeFileSync,readFileSync,rmSync,mkdirSync,symlinkSync,linkSync} from 'node:fs';
+import {createHash,X509Certificate} from 'node:crypto';
+import {mkdtempSync,writeFileSync,readFileSync,rmSync,mkdirSync,symlinkSync,linkSync,realpathSync,statSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
 import {createHermeticMigrationWorkspace,verifyHermeticMigrationWorkspace} from '../scripts/nelyon-b2-hermetic-workspace.mjs';
@@ -24,6 +24,14 @@ test('materializes only approved bytes and pins absolute executable digest',()=>
  const {root,input}=make();try{
  const workspace=createHermeticMigrationWorkspace(input);assert.equal(typeof workspace?.cwd,'string');
  assert.equal(verifyHermeticMigrationWorkspace(workspace),true);
+ assert.equal(workspace.rootCertificatePath,join(workspace.homePath,'supabase-root-ca.crt'));
+ assert.equal(realpathSync(workspace.rootCertificatePath),workspace.rootCertificatePath);
+ if(process.platform!=='win32')assert.equal(statSync(workspace.rootCertificatePath).mode&0o077,0);
+ assert.equal(hash(readFileSync(workspace.rootCertificatePath)),'700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7');
+ const certificate=new X509Certificate(readFileSync(workspace.rootCertificatePath));
+ assert.equal(certificate.ca,true);assert.equal(certificate.subject,certificate.issuer);
+ assert.equal(certificate.checkIssued(certificate),true);assert.equal(certificate.verify(certificate.publicKey),true);
+ assert.ok(Date.parse(certificate.validFrom)<Date.now());assert.ok(Date.now()<Date.parse(certificate.validTo));
  assert.equal(readFileSync(join(workspace.cwd,'supabase/config.toml'),'utf8'),input.files[0].bytes.toString());
  assert.equal(readFileSync(workspace.binaryPath,'utf8'),'fake binary never executed');
  }finally{rmSync(root,{recursive:true,force:true});}
@@ -41,8 +49,16 @@ for(const [name,change] of [
  ['changed migration',w=>{const p=join(w.cwd,'supabase/migrations/20260102000000_b2.sql');rmSync(p,{force:true});writeFileSync(p,'changed');}],
  ['injected dotenv',w=>writeFileSync(join(w.cwd,'.env'),'PGHOST=evil')],
  ['extra migration',w=>writeFileSync(join(w.cwd,'supabase/migrations/20260103000000_extra.sql'),'select 2;')],
- ['changed executable',w=>{rmSync(w.binaryPath,{force:true});writeFileSync(w.binaryPath,'changed');}]
+ ['changed executable',w=>{rmSync(w.binaryPath,{force:true});writeFileSync(w.binaryPath,'changed');}],
+ ['changed pinned root certificate',w=>{rmSync(w.rootCertificatePath,{force:true});writeFileSync(w.rootCertificatePath,'changed');}],
+ ['missing pinned root certificate',w=>rmSync(w.rootCertificatePath,{force:true})]
 ])test(`recheck rejects ${name}`,()=>{const {root,input}=make();try{const w=createHermeticMigrationWorkspace(input);change(w);assert.throws(()=>verifyHermeticMigrationWorkspace(w));}finally{rmSync(root,{recursive:true,force:true});}});
+
+for(const kind of ['symlink','hardlink'])test('pinned root certificate rejects '+kind+' indirection',()=>{const {root,input}=make();try{
+ const w=createHermeticMigrationWorkspace(input);const external=join(root,'external-root-ca.crt');writeFileSync(external,readFileSync(w.rootCertificatePath));
+ rmSync(w.rootCertificatePath,{force:true});if(kind==='symlink')symlinkSync(external,w.rootCertificatePath,'file');else linkSync(external,w.rootCertificatePath);
+ assert.throws(()=>verifyHermeticMigrationWorkspace(w),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+ }finally{rmSync(root,{recursive:true,force:true});}});
 
 test('hermetic wrapper checks bytes after role mint before starting pinned executable',async()=>{
  const module=await import('../scripts/nelyon-b2-explicit-connection.mjs');

@@ -163,7 +163,14 @@ test('executor uses pinned absolute binary, no shell and isolated environment',a
  assert.equal(typeof implementation.createB2Executor,'function');const {root,workspace}=workspaceFixture();try{let seen;
  const execute=implementation.createB2Executor({workspace,execFileImpl:(file,args,options,callback)=>{seen={file,args,options};callback(null,'{}','ignored');}});
  assert.deepEqual(await execute(execution(workspace)),{exitCode:0,stdout:'{}'});
- assert.equal(seen.file,workspace.binaryPath);assert.deepEqual(seen.options.env,{PGPASSWORD:'test-pass',HOME:workspace.homePath,USERPROFILE:workspace.homePath,XDG_CONFIG_HOME:workspace.homePath,DO_NOT_TRACK:'1',SUPABASE_NO_UPDATE_NOTIFIER:'1',SUPABASE_TELEMETRY_DISABLED:'1'});assert.equal(seen.options.shell,false);assert.equal(seen.options.windowsHide,true);
+ assert.equal(seen.file,workspace.binaryPath);assert.deepEqual(seen.options.env,{PGPASSWORD:'test-pass',PGSSLROOTCERT:workspace.rootCertificatePath,HOME:workspace.homePath,USERPROFILE:workspace.homePath,XDG_CONFIG_HOME:workspace.homePath,DO_NOT_TRACK:'1',SUPABASE_NO_UPDATE_NOTIFIER:'1',SUPABASE_TELEMETRY_DISABLED:'1'});assert.equal(seen.options.shell,false);assert.equal(seen.options.windowsHide,true);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('executor rejects caller-controlled root certificate before spawn',async()=>{
+ const {root,workspace}=workspaceFixture();try{let calls=0;
+ const execute=implementation.createB2Executor({workspace,execFileImpl:(file,args,options,callback)=>{calls++;callback(null,'{}','');}});
+ const specification=execution(workspace);specification.env.PGSSLROOTCERT='C:/untrusted/root-ca.crt';
+ await assert.rejects(()=>execute(specification),{message:'B2_EXPLICIT_CONNECTION_FAILED'});assert.equal(calls,0);
  }finally{rmSync(root,{recursive:true,force:true});}
 });
 test('executor permits only the exact bounded read-only readiness query',async()=>{
@@ -344,6 +351,15 @@ test('unexpected home write during executable run fails closed',async()=>{
   boundary:'HERMETIC_POSTCHECK',kind:'WORKSPACE_DRIFT',attempt:0,elapsedMs:25,exitCode:null,stdoutBytes:2,stderrBytes:0});
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+test('pinned root certificate mutation during executable run fails closed',async()=>{
+ const {root,workspace}=workspaceFixture();try{let monotonic=0;const execute=implementation.createB2Executor({workspace,
+  monotonicClock:()=>{const value=monotonic;monotonic+=25;return value;},
+  execFileImpl:(f,a,o,cb)=>{rmSync(workspace.rootCertificatePath,{force:true});writeFileSync(workspace.rootCertificatePath,'changed');cb(null,'{}','');}});
+ let captured;await assert.rejects(()=>execute(execution(workspace)),value=>{captured=value;return true;});
+ assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
+  boundary:'HERMETIC_POSTCHECK',kind:'WORKSPACE_DRIFT',attempt:0,elapsedMs:25,exitCode:null,stdoutBytes:2,stderrBytes:0});
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
 test('connection orchestration aborts on the first persistent hermetic postcheck drift',async()=>{
  const {root,workspace}=workspaceFixture();try{
   const unexpected=join(workspace.homePath,'unexpected');
@@ -459,7 +475,7 @@ test('executor explicitly disables CLI telemetry and update checks without inher
  await execute(execution(workspace));
  assert.equal(seen.DO_NOT_TRACK,'1');assert.equal(seen.SUPABASE_NO_UPDATE_NOTIFIER,'1');assert.equal(seen.SUPABASE_TELEMETRY_DISABLED,'1');
  assert.equal(seen.SUPABASE_ACCESS_TOKEN,undefined);
- assert.deepEqual(Object.keys(seen).sort(),['DO_NOT_TRACK','HOME','PGPASSWORD','SUPABASE_NO_UPDATE_NOTIFIER','SUPABASE_TELEMETRY_DISABLED','USERPROFILE','XDG_CONFIG_HOME'].sort());
+ assert.deepEqual(Object.keys(seen).sort(),['DO_NOT_TRACK','HOME','PGPASSWORD','PGSSLROOTCERT','SUPABASE_NO_UPDATE_NOTIFIER','SUPABASE_TELEMETRY_DISABLED','USERPROFILE','XDG_CONFIG_HOME'].sort());
  }finally{rmSync(root,{recursive:true,force:true});}
 });
 
