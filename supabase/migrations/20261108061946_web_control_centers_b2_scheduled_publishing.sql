@@ -1192,7 +1192,9 @@ begin
   if current_user <> 'postgres' then
     raise exception using errcode='42501',message='publication_scheduler_executor_invalid';
   end if;
-  lock table cron.job in share row exclusive mode;
+  perform pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('process-scheduled-publications-b2',0)
+  );
   select pg_catalog.count(*)::integer,pg_catalog.min(j.jobid),pg_catalog.min(j.username)
     into v_job_count,v_job_id,v_job_username
     from cron.job j where j.jobname='process-scheduled-publications-b2';

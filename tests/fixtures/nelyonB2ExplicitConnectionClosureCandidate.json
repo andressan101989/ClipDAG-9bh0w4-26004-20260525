@@ -89,7 +89,7 @@
       },
       {
         "path": "scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs",
-        "sha256": "f0712c200fc035304dd3cdcd52fc945469751473b541fe8f73870b6f8be76651"
+        "sha256": "b024669eb4d8d26fc551938db4638420bb3dff6b7de5ae0c5519bdad06a59c7f"
       },
       {
         "path": "shared/web-deployment/publicSupabaseBuildEnv.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "f1bd708b1090e482ad082d306a5c5d322c492ada732da5b4fe735d32c3716fbb"
+    "closure_sha256": "c07d25d344d585f1d5188fa170d25d952fdc936eb3c0124ef73bfe52e209b501"
   },
   "proposed_members": [
     {

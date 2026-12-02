@@ -35,7 +35,8 @@ test('B2 migration installs one fail-closed canonical one-minute wake without em
   assert.match(sql, /'\* \* \* \* \*'/);
   assert.match(sql, /select public\.wake_scheduled_publications_b2_v1\(\)/);
   assert.match(sql, /cron\.alter_job/);
-  assert.match(sql, /lock table cron\.job in share row exclusive mode/);
+  assert.match(sql, /pg_catalog\.pg_advisory_xact_lock\s*\(\s*pg_catalog\.hashtextextended\s*\(\s*'process-scheduled-publications-b2'\s*,\s*0\s*\)\s*\)/);
+  assert.doesNotMatch(sql, /lock table cron\.job/);
   assert.match(sql, /select pg_catalog\.count\(\*\)::integer into v_job_count[\s\S]*?if v_job_count<>1 or not exists/);
   assert.match(sql, /active\s*:=\s*true/);
   assert.match(sql, /database\s*:=\s*pg_catalog\.current_database\(\)/);
