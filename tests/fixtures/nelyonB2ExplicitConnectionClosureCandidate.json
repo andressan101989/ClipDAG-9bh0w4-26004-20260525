@@ -29,7 +29,7 @@
       },
       {
         "path": "scripts/nelyon-b2-explicit-connection.mjs",
-        "sha256": "c23cee2e226483eea68764617f4c633be3d71ac7a94f777f9d4fc33b3228614c"
+        "sha256": "4207d80e4c156348f0c7a3f99c8a0c7f3e39a96ee291a953bd3bc6945bfe3623"
       },
       {
         "path": "scripts/nelyon-b2-function-deployment-proof.mjs",
@@ -41,7 +41,7 @@
       },
       {
         "path": "scripts/nelyon-b2-recovery-provenance.mjs",
-        "sha256": "f9e16bcfce74d0177246b605d6654e44974f7c59fa4481a64d9087e9d57d7d19"
+        "sha256": "91f4aa278852d6a44829d6f660820af32360a17dbc0f7a1968145a8f2c338a53"
       },
       {
         "path": "scripts/nelyon-b2-source-parity.mjs",
@@ -73,7 +73,7 @@
       },
       {
         "path": "scripts/nelyon-production-release.mjs",
-        "sha256": "32998ce92e944ffd9102377a38c0de8afe9fe56a655cbea4d677d2d4703a8974"
+        "sha256": "28955b2b314586d3d57ad74a53d612d42bd1fa3aa959c48e002f6c1e00de34cf"
       },
       {
         "path": "scripts/nelyon-production-snapshot-adapter.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "dbca4076faecee2613868665cb05c82a8b113b10e651da137da565f14d8d2f42"
+    "closure_sha256": "68c1013943f7311daac914f594c146013ef572bdec2d40a21182fc128bb60040"
   },
   "proposed_members": [
     {
@@ -121,11 +121,11 @@
     },
     {
       "path": "scripts/nelyon-b2-explicit-connection.mjs",
-      "sha256": "c23cee2e226483eea68764617f4c633be3d71ac7a94f777f9d4fc33b3228614c"
+      "sha256": "4207d80e4c156348f0c7a3f99c8a0c7f3e39a96ee291a953bd3bc6945bfe3623"
     },
     {
       "path": "scripts/nelyon-b2-recovery-provenance.mjs",
-      "sha256": "f9e16bcfce74d0177246b605d6654e44974f7c59fa4481a64d9087e9d57d7d19"
+      "sha256": "91f4aa278852d6a44829d6f660820af32360a17dbc0f7a1968145a8f2c338a53"
     },
     {
       "path": "scripts/nelyon-private-authority-cli.mjs",
@@ -133,7 +133,7 @@
     },
     {
       "path": "scripts/nelyon-production-release.mjs",
-      "sha256": "32998ce92e944ffd9102377a38c0de8afe9fe56a655cbea4d677d2d4703a8974"
+      "sha256": "28955b2b314586d3d57ad74a53d612d42bd1fa3aa959c48e002f6c1e00de34cf"
     }
   ]
 }
