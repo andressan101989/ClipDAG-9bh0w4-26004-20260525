@@ -204,6 +204,25 @@ test('B2 source rejects missing ambiguous proof and candidate or generic run tim
   }
 });
 
+test('B2 recovery loader, staging and verifier bind an optional migration connection diagnostic', async () => {
+  const diagnosticFor = ({source}) => ({ schemaVersion: 1, result: 'B2_MIGRATION_CONNECTION_FAILED',
+    runId: source.run_id, runAttempt: source.run_attempt, releaseId: source.release_id,
+    approvedSha: source.source_sha, manifestSha256: source.manifest_sha256, stage: 'migrations',
+    connectionPhase: 'dry-run', diagnostic: { phase: 'B2_EXPLICIT_CONNECTION', boundary: 'READINESS',
+      kind: 'EXIT_NONZERO', attempt: 1, elapsedMs: 25, exitCode: 28, stdoutBytes: 0, stderrBytes: 19,
+      readinessFailureClass: 'NETWORK_TIMEOUT' } });
+  const accepted=await b2AdminHistoricalFixture({migrationConnectionDiagnostic:diagnosticFor});
+  assert.ok(accepted.verifiedB2Source.authorityReceipt);
+  for (const mutate of [
+    value=>{value.runId='999';},
+    value=>{value.secret='SYNTHETIC_SECRET_MARKER';},
+  ]) {
+    await assert.rejects(b2AdminHistoricalFixture({migrationConnectionDiagnostic:context=>{
+      const diagnostic=diagnosticFor(context);mutate(diagnostic);return diagnostic;
+    }}));
+  }
+});
+
 test('B2 historical source rejects a mutation interval extending past private expiry', async () => {
   const f = await b2AdminHistoricalFixture({ proofAt: '2026-11-10T12:00:00.000Z', allowUnresolvedAuthority: true });
   await assert.rejects(release.resolveB2HistoricalAuthority({ verifiedSource: f.historical.verifiedSource,

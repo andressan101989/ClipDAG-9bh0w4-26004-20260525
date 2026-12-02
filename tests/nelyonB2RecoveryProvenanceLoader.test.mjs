@@ -444,20 +444,43 @@ test('recovery archive downloads negotiate the GitHub REST media type before rec
   }
 });
 
-test('recovery archive accepts sanitized migration connection records and rejects other extras', async () => {
+test('recovery archive accepts only a canonical identity-bound migration connection record', async () => {
+  const diagnostic = {
+    schemaVersion: 1,
+    result: 'B2_MIGRATION_CONNECTION_FAILED',
+    runId: RUN_ID,
+    runAttempt: ATTEMPT,
+    releaseId: RELEASE_ID,
+    approvedSha: SOURCE_SHA,
+    manifestSha256: MANIFEST_SHA,
+    stage: 'migrations',
+    connectionPhase: 'dry-run',
+    diagnostic: {
+      phase: 'B2_EXPLICIT_CONNECTION', boundary: 'READINESS', kind: 'EXIT_NONZERO', attempt: 1,
+      elapsedMs: 25, exitCode: 28, stdoutBytes: 0, stderrBytes: 19,
+      readinessFailureClass: 'NETWORK_TIMEOUT',
+    },
+  };
   const accepted = makeFixture({
     gateExtraEntries: [
       ['migration-network-reconciliation-intent.json', '{"phase":"dry-run","state":"DELETE_INTENT"}\n'],
       ['migration-network-reconciliation-result.json', '{"phase":"dry-run","state":"COMPLETE"}\n'],
-      ['migration-connection-diagnostic.json', '{"result":"B2_MIGRATION_CONNECTION_FAILED"}\n'],
+      ['migration-connection-diagnostic.json', canonical(diagnostic)],
     ],
   });
   await assert.doesNotReject(loader(fakeGithub(accepted).fetchImpl)
     .loadExactAttempt({ approvedSource: approved(accepted) }));
 
-  const rejected = makeFixture({ gateExtraEntries: [['migration-network-reconciliation-extra.json', '{}\n']] });
-  await assertRejected(loader(fakeGithub(rejected).fetchImpl)
-    .loadExactAttempt({ approvedSource: approved(rejected) }));
+  for (const gateExtraEntries of [
+    [['migration-network-reconciliation-extra.json', '{}\n']],
+    [['migration-connection-diagnostic.json', canonical({ ...diagnostic, runId: '90000000009' })]],
+    [['migration-connection-diagnostic.json', canonical({ ...diagnostic, secret: 'SYNTHETIC_SECRET_MARKER' })]],
+    [['migration-connection-diagnostic.json', '{"result":"B2_MIGRATION_CONNECTION_FAILED"}\n']],
+  ]) {
+    const rejected = makeFixture({ gateExtraEntries });
+    await assertRejected(loader(fakeGithub(rejected).fetchImpl)
+      .loadExactAttempt({ approvedSource: approved(rejected) }));
+  }
 });
 
 test('separate Admin authorization pins the exact unexpired Admin artifact', async () => {

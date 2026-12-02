@@ -35,6 +35,13 @@ const NETWORK_REQUEST_TIMEOUT_MS = 15000;
 const NETWORK_RECONCILIATION_TIMEOUT_MS = NETWORK_REQUEST_TIMEOUT_MS * 3;
 const PUSH_TIMEOUT_MS = 120000;
 const ROLE_EXPIRY_SAFETY_MS = 5000;
+// The hosted login role currently has a 150-second minimum TTL. Keep bounded,
+// explicit time for every mandatory revalidation and process handoff rather
+// than letting probe timeouts consume those transitions at equality.
+const CONTEXT_REVALIDATION_RESERVE_MS = 250;
+const EXECUTOR_HANDOFF_RESERVE_MS = 250;
+const ROLE_OPERATION_SLACK_MS = 500;
+const PUSH_TRANSITION_RESERVE_MS = CONTEXT_REVALIDATION_RESERVE_MS + EXECUTOR_HANDOFF_RESERVE_MS;
 const fail = () => { throw new Error('B2_EXPLICIT_CONNECTION_FAILED'); };
 const connectionDiagnostics = new WeakMap();
 const networkReconciliationPermits = new WeakMap();
@@ -496,14 +503,16 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       }
       const readinessObservedAt = readClock();
       const rawReadinessBudgetMs = roleExpiresAt - readinessObservedAt
-        - PUSH_TIMEOUT_MS - ROLE_EXPIRY_SAFETY_MS;
+        - PUSH_TIMEOUT_MS - ROLE_EXPIRY_SAFETY_MS - PUSH_TRANSITION_RESERVE_MS
+        - ROLE_OPERATION_SLACK_MS;
       const retryReserveCandidateMs = attempt < READINESS_ATTEMPTS
-        ? delay + MIN_READINESS_TIMEOUT_MS : 0;
+        ? delay + CONTEXT_REVALIDATION_RESERVE_MS + EXECUTOR_HANDOFF_RESERVE_MS
+          + MIN_READINESS_TIMEOUT_MS : 0;
       const retryReserveMs = rawReadinessBudgetMs
-        >= MIN_READINESS_TIMEOUT_MS + retryReserveCandidateMs
+        >= EXECUTOR_HANDOFF_RESERVE_MS + MIN_READINESS_TIMEOUT_MS + retryReserveCandidateMs
         ? retryReserveCandidateMs : 0;
       const readinessTimeoutMs = Math.min(READINESS_TIMEOUT_MS,
-        rawReadinessBudgetMs - retryReserveMs);
+        rawReadinessBudgetMs - EXECUTOR_HANDOFF_RESERVE_MS - retryReserveMs);
       if (!Number.isSafeInteger(readinessTimeoutMs) || readinessTimeoutMs < MIN_READINESS_TIMEOUT_MS) {
         if (lastReadinessFailure) {
           throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, true);
@@ -518,7 +527,8 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       try {
         probe = await execute({args:readinessArgs,cwd,env:{PGPASSWORD:role.password},shell:false,
           timeoutMs:readinessTimeoutMs,notBeforeMs:readinessObservedAt,
-          deadlineMs:roleExpiresAt-PUSH_TIMEOUT_MS-ROLE_EXPIRY_SAFETY_MS,maxBuffer:65536});
+          deadlineMs:roleExpiresAt-PUSH_TIMEOUT_MS-ROLE_EXPIRY_SAFETY_MS
+            -PUSH_TRANSITION_RESERVE_MS-ROLE_OPERATION_SLACK_MS,maxBuffer:65536});
       } catch (error) { executionThrew = true; inherited = readB2ExplicitConnectionDiagnostic(error); }
       const attemptElapsedMs = boundedElapsed(attemptStartedAt, monotonicClock());
       if (inherited?.kind === 'EXPIRY_BUDGET') {
@@ -598,7 +608,9 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
         }
         const reconciliationObservedAt = readClock();
         const requiredAfterReconciliation = NETWORK_RECONCILIATION_TIMEOUT_MS + delay
-          + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS;
+          + CONTEXT_REVALIDATION_RESERVE_MS + EXECUTOR_HANDOFF_RESERVE_MS
+          + MIN_READINESS_TIMEOUT_MS + PUSH_TRANSITION_RESERVE_MS + ROLE_OPERATION_SLACK_MS
+          + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS;
         const hasReconciliationBudget =
           roleExpiresAt - reconciliationObservedAt >= requiredAfterReconciliation;
         if (hasReconciliationBudget) {
@@ -689,7 +701,9 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
           }
         }
       }
-      if (roleExpiresAt - readClock() < delay + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
+      if (roleExpiresAt - readClock() < delay + CONTEXT_REVALIDATION_RESERVE_MS
+        + EXECUTOR_HANDOFF_RESERVE_MS + MIN_READINESS_TIMEOUT_MS + PUSH_TRANSITION_RESERVE_MS
+        + ROLE_OPERATION_SLACK_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
         throw decorateTerminalReadinessFailure(lastReadinessFailure, reconciliation, true);
       }
       await wait(delay);
@@ -705,7 +719,8 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'CONTEXT_INVALID', attempt:0 });
     }
     const pushObservedAt = readClock();
-    if (roleExpiresAt - pushObservedAt < PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
+    if (roleExpiresAt - pushObservedAt < EXECUTOR_HANDOFF_RESERVE_MS + PUSH_TIMEOUT_MS
+      + ROLE_EXPIRY_SAFETY_MS + ROLE_OPERATION_SLACK_MS) {
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'EXPIRY_BUDGET', attempt:0 });
     }
     const args=['db','push','--db-url',dsn,'--skip-vault','--yes'];
@@ -719,7 +734,8 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     let executionThrew = false;
     try {
       result = await execute({args,cwd,env:{PGPASSWORD:role.password},shell:false,timeoutMs:PUSH_TIMEOUT_MS,
-        notBeforeMs:pushObservedAt,deadlineMs:roleExpiresAt-ROLE_EXPIRY_SAFETY_MS,maxBuffer:1024*1024});
+        notBeforeMs:pushObservedAt,deadlineMs:roleExpiresAt-ROLE_EXPIRY_SAFETY_MS
+          -ROLE_OPERATION_SLACK_MS,maxBuffer:1024*1024});
     } catch (error) { executionThrew = true; inherited = readB2ExplicitConnectionDiagnostic(error); }
     const pushElapsedMs = boundedElapsed(pushStartedAt,monotonicClock());
     if (!executionThrew) {
