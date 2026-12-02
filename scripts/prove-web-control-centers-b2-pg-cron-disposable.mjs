@@ -357,10 +357,12 @@ try {
     alter role cli_login_fixture set role to postgres;
     grant usage on schema cron to postgres,other_scheduler;
     grant execute on all functions in schema cron to postgres,other_scheduler;
-    grant select,update on cron.job to postgres;
+    grant select on cron.job to postgres;
   `);
   equal(scalar("select extversion from pg_extension where extname='pg_cron'"), '1.6.4', 'proof must use real pg_cron 1.6.4');
   equal(scalar("select rolsuper::text||':'||rolbypassrls::text from pg_roles where rolname='postgres'"), 'false:true', 'hosted-equivalent postgres must be NOSUPERUSER BYPASSRLS');
+  equal(scalar("select has_table_privilege('postgres','cron.job','select')::text||':'||has_table_privilege('postgres','cron.job','update')::text"),
+    'true:false', 'hosted-equivalent postgres must read cron.job without direct write privileges');
   equal(psqlAs('cli_login_fixture', "select session_user||':'||current_user||':'||pg_has_role(session_user,'postgres','MEMBER')").stdout.trim(),
     'cli_login_fixture:postgres:true', 'temporary CLI login must enter the hosted-equivalent postgres role without superuser');
 
