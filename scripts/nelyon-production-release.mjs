@@ -5907,6 +5907,7 @@ const RECOVERY_GATE_FILES = [
   'protected-stage-proofs.json',
   'function-deployment-proof.json',
   'gate-proof.json',
+  'migration-connection-diagnostic.json',
   'migration-dry-run.json',
   'migration-network-reconciliation-intent.json',
   'migration-network-reconciliation-result.json',
@@ -6498,6 +6499,17 @@ export function canonicalB2MigrationConnectionDiagnostic(value) {
   } catch { b2RecoveryReject(); }
 }
 
+function verifyB2RecoveryMigrationConnectionDiagnostic(gateDirectory,source){
+  const path=join(gateDirectory,'migration-connection-diagnostic.json');
+  if(!existsSync(path))return;
+  let bytes,value;
+  try{bytes=readFileSync(path,'utf8');value=JSON.parse(bytes);}catch{b2RecoveryReject();}
+  if(canonicalB2MigrationConnectionDiagnostic(value)!==bytes
+    ||value.runId!==source.run_id||value.runAttempt!==source.run_attempt
+    ||value.releaseId!==source.release_id||value.approvedSha!==source.source_sha
+    ||value.manifestSha256!==source.manifest_sha256)b2RecoveryReject();
+}
+
 export function writeB2MigrationConnectionDiagnostic({trustedProofRoot,evidence}) {
   const target=join(trustedProofRoot,'migration-connection-diagnostic.json');
   const rootStat=b2ProofRoot(trustedProofRoot,target,'migration-connection-diagnostic.json');
@@ -6698,6 +6710,7 @@ function verifyRecoveryArtifactProvenanceInternal({ source, run, artifacts, rele
   const gateDirectory = resolve(gateEvidence?.directory ?? '');
   assertSafeRecoveryDirectory(releaseDirectory, RECOVERY_RELEASE_FILES, ['bundle', 'remote-evidence.json', 'request.json']);
   assertSafeRecoveryDirectory(gateDirectory, RECOVERY_GATE_FILES, ['release-observation.json']);
+  verifyB2RecoveryMigrationConnectionDiagnostic(gateDirectory,source);
   const bundleDirectory = join(releaseDirectory, 'bundle');
   assertSafeRecoveryDirectory(bundleDirectory, BUNDLE_FILES, BUNDLE_FILES);
   if (trustedProvenance?.authorizationSha256) {

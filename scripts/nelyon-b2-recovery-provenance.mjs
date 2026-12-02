@@ -122,6 +122,100 @@ function canonical(value) {
   return `${JSON.stringify(normalize(value))}\n`;
 }
 
+const MIGRATION_DIAGNOSTIC_RELEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
+const MIGRATION_DIAGNOSTIC_BOUNDARIES = new Set([
+  'POOLER_CONFIG', 'LOGIN_ROLE', 'READINESS', 'DRY_RUN', 'APPLY', 'HERMETIC_POSTCHECK',
+]);
+const MIGRATION_DIAGNOSTIC_KINDS = new Set([
+  'TRANSPORT', 'SPAWN', 'TIMEOUT', 'EXIT_NONZERO', 'OUTPUT_INVALID',
+  'WORKSPACE_DRIFT', 'CONTEXT_INVALID', 'EXPIRY_BUDGET', 'HTTP_REJECTED',
+]);
+const MIGRATION_DIAGNOSTIC_READINESS_CLASSES = new Set([
+  'CONNECTION_REFUSED', 'NETWORK_RESTRICTION', 'AUTHENTICATION_REJECTED',
+  'TENANT_OR_USER_NOT_FOUND', 'DNS_FAILURE', 'TLS_FAILURE', 'NETWORK_TIMEOUT', 'UNCLASSIFIED',
+]);
+const MIGRATION_DIAGNOSTIC_RECONCILIATION_OUTCOMES = new Set([
+  'NOT_ATTEMPTED', 'SUCCESS', 'NO_MATCH', 'READBACK_MISMATCH',
+  'HTTP_REJECTED', 'TRANSPORT', 'OUTPUT_INVALID', 'SKIPPED_BUDGET',
+]);
+
+/** Closed public schema for the optional failed-migration connection record.
+ * Provider text, addresses, headers and credentials have no representable key. */
+export function canonicalB2MigrationConnectionDiagnostic(value) {
+  try {
+    const root=exact(value,['schemaVersion','result','runId','runAttempt','releaseId','approvedSha',
+      'manifestSha256','stage','connectionPhase','diagnostic']);
+    if(root.schemaVersion!==1||root.result!=='B2_MIGRATION_CONNECTION_FAILED'
+      ||typeof root.runId!=='string'||!POSITIVE_INTEGER.test(root.runId)||!Number.isSafeInteger(Number(root.runId))
+      ||!Number.isSafeInteger(root.runAttempt)||root.runAttempt<1
+      ||typeof root.releaseId!=='string'||!MIGRATION_DIAGNOSTIC_RELEASE_ID.test(root.releaseId)
+      ||typeof root.approvedSha!=='string'||!SHA40.test(root.approvedSha)
+      ||typeof root.manifestSha256!=='string'||!HEX64.test(root.manifestSha256)
+      ||root.stage!=='migrations'||!['dry-run','apply'].includes(root.connectionPhase))reject();
+    const diagnosticValue=root.diagnostic;
+    const optional=['httpStatus','readinessFailureClass','reconciliation','terminalBudgetExhausted']
+      .filter(key=>Object.hasOwn(diagnosticValue??{},key));
+    const diagnostic=exact(diagnosticValue,['phase','boundary','kind','attempt','elapsedMs','exitCode',
+      'stdoutBytes','stderrBytes',...optional]);
+    const hasHttpStatus=Object.hasOwn(diagnostic,'httpStatus');
+    const hasReadinessClass=Object.hasOwn(diagnostic,'readinessFailureClass');
+    const hasReconciliation=Object.hasOwn(diagnostic,'reconciliation');
+    const hasTerminalBudget=Object.hasOwn(diagnostic,'terminalBudgetExhausted');
+    if(diagnostic.phase!=='B2_EXPLICIT_CONNECTION'
+      ||!MIGRATION_DIAGNOSTIC_BOUNDARIES.has(diagnostic.boundary)
+      ||!MIGRATION_DIAGNOSTIC_KINDS.has(diagnostic.kind)
+      ||!Number.isSafeInteger(diagnostic.attempt)||diagnostic.attempt<0||diagnostic.attempt>9
+      ||!Number.isSafeInteger(diagnostic.elapsedMs)||diagnostic.elapsedMs<0||diagnostic.elapsedMs>300000
+      ||!(diagnostic.exitCode===null||(Number.isSafeInteger(diagnostic.exitCode)
+        &&diagnostic.exitCode>=0&&diagnostic.exitCode<=0xffffffff))
+      ||![diagnostic.stdoutBytes,diagnostic.stderrBytes].every(bytes=>Number.isSafeInteger(bytes)
+        &&bytes>=0&&bytes<=1048577)
+      ||(diagnostic.kind==='HTTP_REJECTED'
+        ?!hasHttpStatus||diagnostic.boundary!=='READINESS'||!Number.isSafeInteger(diagnostic.httpStatus)
+          ||diagnostic.httpStatus<100||diagnostic.httpStatus>599||diagnostic.httpStatus===200
+        :hasHttpStatus)
+      ||(hasReadinessClass&&(diagnostic.boundary!=='READINESS'||diagnostic.kind!=='EXIT_NONZERO'
+        ||!MIGRATION_DIAGNOSTIC_READINESS_CLASSES.has(diagnostic.readinessFailureClass)))
+      ||(hasReconciliation&&diagnostic.boundary!=='READINESS')
+      ||(hasTerminalBudget&&(!hasReconciliation||diagnostic.boundary!=='READINESS'
+        ||typeof diagnostic.terminalBudgetExhausted!=='boolean')))reject();
+    if(hasReconciliation){
+      const reconciliation=exact(diagnostic.reconciliation,['attempted','succeeded','failed','skippedBudget',
+        'lastOutcome','lastHttpStatus','lastElapsedMs']);
+      if(![reconciliation.attempted,reconciliation.succeeded,reconciliation.failed,reconciliation.skippedBudget]
+        .every(item=>Number.isSafeInteger(item)&&item>=0&&item<=1)
+        ||reconciliation.attempted!==reconciliation.succeeded+reconciliation.failed
+        ||reconciliation.attempted+reconciliation.skippedBudget>1
+        ||!MIGRATION_DIAGNOSTIC_RECONCILIATION_OUTCOMES.has(reconciliation.lastOutcome)
+        ||!(reconciliation.lastHttpStatus===null||(Number.isSafeInteger(reconciliation.lastHttpStatus)
+          &&reconciliation.lastHttpStatus>=100&&reconciliation.lastHttpStatus<=599))
+        ||!Number.isSafeInteger(reconciliation.lastElapsedMs)||reconciliation.lastElapsedMs<0
+        ||reconciliation.lastElapsedMs>300000
+        ||(reconciliation.lastOutcome==='NOT_ATTEMPTED'&&(reconciliation.attempted!==0
+          ||reconciliation.skippedBudget!==0||reconciliation.lastHttpStatus!==null||reconciliation.lastElapsedMs!==0))
+        ||(reconciliation.lastOutcome==='SUCCESS'&&(reconciliation.succeeded!==1||reconciliation.lastHttpStatus!==200))
+        ||(reconciliation.lastOutcome==='HTTP_REJECTED'&&(reconciliation.failed!==1
+          ||reconciliation.lastHttpStatus===null||reconciliation.lastHttpStatus===200))
+        ||(['TRANSPORT','OUTPUT_INVALID','NO_MATCH'].includes(reconciliation.lastOutcome)
+          &&(reconciliation.failed!==1||reconciliation.lastHttpStatus!==null))
+        ||(reconciliation.lastOutcome==='READBACK_MISMATCH'
+          &&(reconciliation.failed!==1||reconciliation.lastHttpStatus!==200))
+        ||(reconciliation.lastOutcome==='SKIPPED_BUDGET'&&(reconciliation.skippedBudget!==1
+          ||reconciliation.attempted!==0||reconciliation.lastHttpStatus!==null||reconciliation.lastElapsedMs!==0)))reject();
+    }
+    return canonical(value);
+  }catch{reject();}
+}
+
+function validateMigrationConnectionDiagnosticFile(files,source){
+  if(!files.has('migration-connection-diagnostic.json'))return;
+  const parsed=parseJsonBytes(files.get('migration-connection-diagnostic.json'),32768);
+  if(canonicalB2MigrationConnectionDiagnostic(parsed.value)!==parsed.source
+    ||parsed.value.runId!==source.run_id||parsed.value.runAttempt!==source.run_attempt
+    ||parsed.value.releaseId!==source.release_id||parsed.value.approvedSha!==source.source_sha
+    ||parsed.value.manifestSha256!==source.manifest_sha256)reject();
+}
+
 function deepFreeze(value) {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
   for (const child of Object.values(value)) deepFreeze(child);
@@ -857,6 +951,7 @@ export function createB2RecoveryProvenanceLoader(options = {
         let gateFileDigests = null; let releaseFileDigests = null; let gateFiles = null; let releaseFiles = null;
         gateFiles = extractArchiveFiles(archive, GATE_ARCHIVE_FILES);
         if (!gateFiles.has('protected-stage-proofs.json') || !gateFiles.has('release-observation.json')) reject();
+        validateMigrationConnectionDiagnosticFile(gateFiles,source);
         gateFileDigests = deepFreeze(Object.fromEntries([...gateFiles].map(([name, bytes]) => [name, hash(bytes)])));
         const releaseArchive = await request(config.fetchImpl, config.githubToken,
           `${base}/actions/artifacts/${source.release_artifact.id}/zip`, MAX_ARCHIVE_BYTES, 'application/vnd.github+json');
@@ -971,6 +1066,7 @@ export function createB2RecoveryProvenanceLoader(options = {
           const extracted = extractArchiveFiles(archive, allowed);
           archiveFiles[kind] = extracted;
           if (required.some(name => !extracted.has(name))) reject();
+          if (kind === 'gate') validateMigrationConnectionDiagnosticFile(extracted,chain);
           if (kind === 'release') manifestBytes = extracted.get('bundle/manifest.json');
           fileDigests[kind] = deepFreeze(Object.fromEntries([...extracted].map(([name, bytes]) => [name, hash(bytes)])));
         }

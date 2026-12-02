@@ -84,7 +84,7 @@ const bundle = (directory, manifest, request) => {
 
 export async function b2HistoricalCapture({ manifest: inputManifest, request: inputRequest, contextArgs, policy, at, admin = false,
   adminStages = [], observedAdminStages = adminStages, proofAt = at, allowUnresolvedAuthority = false,
-  deployedFunctionRows = null }) {
+  deployedFunctionRows = null, migrationConnectionDiagnostic = null }) {
   const manifest = structuredClone(inputManifest); manifest.identity.mode = 'release';
   const request = { ...inputRequest, repository: policy.repository, mainSha: inputRequest.approvedSha, mode: 'release' };
   const paths = directories(); const digest = hash(release.canonicalJson(manifest));
@@ -170,8 +170,14 @@ export async function b2HistoricalCapture({ manifest: inputManifest, request: in
   bundle(paths.release, manifest, request); write(join(paths.gate, 'release-observation.json'), observation);
   write(join(paths.gate, 'protected-stage-proofs.json'), proofs);
   if (functionProof) writeFileSync(join(paths.gate,'function-deployment-proof.json'),canonicalB2FunctionDeploymentProof(functionProof));
+  if(migrationConnectionDiagnostic!==null){
+    if(typeof migrationConnectionDiagnostic!=='function')throw new Error('synthetic migration diagnostic fixture rejected');
+    writeFileSync(join(paths.gate,'migration-connection-diagnostic.json'),
+      release.canonicalJson(migrationConnectionDiagnostic({source,request,manifestDigest:digest})));
+  }
   const gateNames = ['release-observation.json', 'protected-stage-proofs.json',
     ...(functionProof ? ['function-deployment-proof.json'] : []),
+    ...(migrationConnectionDiagnostic!==null ? ['migration-connection-diagnostic.json'] : []),
     ...(admin ? ['postcheck-result.json'] : [])];
   gateArchive = storedZipFiles(gateNames.map(name => [name, readFileSync(join(paths.gate, name))]));
   source.gate_artifact.digest = `sha256:${hash(gateArchive)}`;
@@ -262,7 +268,8 @@ export async function b2HistoricalCapture({ manifest: inputManifest, request: in
 }
 
 export async function b2AdminHistoricalFixture({ adminStages = [], observedAdminStages = adminStages, proofAt,
-  allowUnresolvedAuthority = false, approvedSha = 'a'.repeat(40), reviewedSourceSha = approvedSha } = {}) {
+  allowUnresolvedAuthority = false, approvedSha = 'a'.repeat(40), reviewedSourceSha = approvedSha,
+  migrationConnectionDiagnostic = null } = {}) {
   const at = '2026-11-08T12:00:00.000Z';
   const policy = JSON.parse(readFileSync(new URL('../../.github/nelyon-production-release-policy.json', import.meta.url)));
   const descriptor = JSON.parse(readFileSync(new URL('../../.github/nelyon-web-control-centers-b2-release-descriptor.json', import.meta.url)));
@@ -331,7 +338,7 @@ export async function b2AdminHistoricalFixture({ adminStages = [], observedAdmin
       snapshot_adapter_path: 'scripts/nelyon-production-snapshot-adapter.mjs',
       snapshot_adapter_sha256: runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-snapshot-adapter.mjs').sha256 } };
   const historical = await b2HistoricalCapture({ manifest, request, contextArgs, policy, at, admin: true,
-    adminStages, observedAdminStages, proofAt, allowUnresolvedAuthority });
+    adminStages, observedAdminStages, proofAt, allowUnresolvedAuthority, migrationConnectionDiagnostic });
   const adminDirectory = historical.paths.admin;
   const recoveryRequest = { ...request, mode: 'admin_recovery', scopeConfirmation: policy.scope_confirmations.admin_recovery,
     runId: '123456790', releaseId: 'nelyon-20261110-001', recoverySourceRunId: request.runId, productiveResources: [] };
