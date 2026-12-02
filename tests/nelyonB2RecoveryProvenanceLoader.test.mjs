@@ -444,11 +444,12 @@ test('recovery archive downloads negotiate the GitHub REST media type before rec
   }
 });
 
-test('recovery archive accepts the two sanitized migration reconciliation records and rejects other extras', async () => {
+test('recovery archive accepts sanitized migration connection records and rejects other extras', async () => {
   const accepted = makeFixture({
     gateExtraEntries: [
       ['migration-network-reconciliation-intent.json', '{"phase":"dry-run","state":"DELETE_INTENT"}\n'],
       ['migration-network-reconciliation-result.json', '{"phase":"dry-run","state":"COMPLETE"}\n'],
+      ['migration-connection-diagnostic.json', '{"result":"B2_MIGRATION_CONNECTION_FAILED"}\n'],
     ],
   });
   await assert.doesNotReject(loader(fakeGithub(accepted).fetchImpl)

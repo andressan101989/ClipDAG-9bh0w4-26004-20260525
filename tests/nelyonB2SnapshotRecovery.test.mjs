@@ -803,6 +803,7 @@ test('explicit migration connection runs inside existing protected mutation gate
   const operation={repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath,trustedProofRoot:root};
   const parameters={phase:'apply',projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture-token',workspace,
    verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),
+   recordConnectionDiagnostic:async()=>{},
    request:async spec=>{assert.ok(fs.existsSync(proofPath));calls++;return spec.method==='GET'?migrationPoolerConfig():{role:'cli_login_postgres',password:'fixture-password',ttl_seconds:300};},
    execute:async spec=>{calls++;return {exitCode:0,stdout:spec.args[1]==='query'?'[{"ok":true}]':JSON.stringify({dryRun:true,message:'ok',migrations:[],roles:[],seeds:[],upToDate:true})};}};
   await assert.rejects(()=>connection.runB2ProtectedMigration({operation,now:()=>'2026-11-10T12:00:00.000Z',connection:parameters}));assert.equal(calls,0);
@@ -819,6 +820,7 @@ test('workflow dry-run is the sole reconciliation stage and preserves sanitized 
   const workspace=createHermeticMigrationWorkspace({parent:root,binaryPath:join(root,'fake'),binarySha256:hash(binary),files:[{path:'supabase/config.toml',bytes:config,sha256:hash(config)}]});
   const repositoryRoot=bindExplicitConnectionSource(root,workspace,f,op);let stage='dry-run';let dryProbes=0;let protectedProbes=0;
   let dryPushes=0,applyPushes=0,inventoryReads=0,deletes=0;
+  const connectionDiagnostics=[];
   const request=async spec=>{
    if(spec.method==='GET')return migrationPoolerConfig();
    if(spec.url.endsWith('/cli/login-role'))return {role:'cli_login_postgres',password:'fixture-password',ttl_seconds:300};
@@ -848,12 +850,44 @@ test('workflow dry-run is the sole reconciliation stage and preserves sanitized 
    complete:true,pending_versions:[],network_reconciliation:{attempted:1,succeeded:1,failed:0,skippedBudget:0,lastOutcome:'SUCCESS',lastHttpStatus:200,lastElapsedMs:0},
   });
   stage='protected';let captured;
-  await assert.rejects(()=>connection.runB2ProtectedMigration({operation,now:()=>AT,connection:{...common,phase:'apply'}}),error=>{captured=error;return true;});
+  await assert.rejects(()=>connection.runB2ProtectedMigration({operation,now:()=>AT,connection:{...common,phase:'apply',
+   recordConnectionDiagnostic:async evidence=>connectionDiagnostics.push(evidence)}}),error=>{captured=error;return true;});
   assert.equal(captured.code,'B2_RECOVERY_AUTHORITY_INVALID');
   assert.equal(connection.readB2ExplicitConnectionDiagnostic(captured),undefined);
   assert.equal(dryProbes,4);assert.equal(protectedProbes,9);assert.equal(dryPushes,1);assert.equal(applyPushes,0);
   assert.equal(inventoryReads,2);assert.equal(deletes,1);
   assert.deepEqual(records.map(value=>value.state),['DELETE_INTENT','COMPLETE']);
+  assert.deepEqual(connectionDiagnostics,[{
+   schemaVersion:1,result:'B2_MIGRATION_CONNECTION_FAILED',runId:f.request.runId,
+   runAttempt:f.request.runAttempt,releaseId:f.request.releaseId,approvedSha:f.request.approvedSha,
+   manifestSha256:hash(release.canonicalJson(f.manifest)),stage:'migrations',connectionPhase:'dry-run',
+   diagnostic:{phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:9,
+    elapsedMs:0,exitCode:1,stdoutBytes:0,stderrBytes:18,readinessFailureClass:'CONNECTION_REFUSED'},
+  }]);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+test('protected apply failure records only the trusted sanitized apply diagnostic before outer collapse',async()=>{
+ const connection=await import('../scripts/nelyon-b2-explicit-connection.mjs');
+ const {createHermeticMigrationWorkspace}=await import('../scripts/nelyon-b2-hermetic-workspace.mjs');
+ const f=fixture(),op=operationFixture(f);f.request.mode='release';f.manifest.resources.migrations=[];
+ op.currentGate={...op.currentGate,run_id:f.request.runId,release_id:f.request.releaseId,manifest_sha256:hash(release.canonicalJson(f.manifest))};
+ const root=mkdtempSync(join(process.cwd(),'.b2-apply-diagnostic-'));try{
+  const binary=Buffer.from('fake');writeFileSync(join(root,'fake'),binary);const config=Buffer.from('');
+  const workspace=createHermeticMigrationWorkspace({parent:root,binaryPath:join(root,'fake'),binarySha256:hash(binary),files:[{path:'supabase/config.toml',bytes:config,sha256:hash(config)}]});
+  const repositoryRoot=bindExplicitConnectionSource(root,workspace,f,op);const diagnostics=[];let pushes=0;
+  const operation={repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root};
+  const parameters={phase:'apply',workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture-token',clock:()=>0,monotonicClock:()=>0,
+   request:async spec=>spec.method==='GET'?migrationPoolerConfig():({role:'cli_login_postgres',password:'fixture-password',ttl_seconds:300}),
+   execute:async spec=>{if(spec.args[1]==='query')return {exitCode:0,stdout:'[{"ok":true}]'};pushes++;return spec.args.includes('--dry-run')
+    ?{exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:[],roles:[],seeds:[],upToDate:true})}
+    :{exitCode:7,stdout:'x',stderr:'yy'};},
+   recordConnectionDiagnostic:async evidence=>diagnostics.push(evidence)};
+  let captured;await assert.rejects(()=>connection.runB2ProtectedMigration({operation,now:()=>AT,connection:parameters}),error=>{captured=error;return true;});
+  assert.equal(captured.code,'B2_RECOVERY_AUTHORITY_INVALID');assert.equal(connection.readB2ExplicitConnectionDiagnostic(captured),undefined);
+  assert.equal(pushes,2);assert.equal(diagnostics.length,1);assert.equal(diagnostics[0].connectionPhase,'apply');
+  assert.deepEqual(diagnostics[0].diagnostic,{phase:'B2_EXPLICIT_CONNECTION',boundary:'APPLY',kind:'EXIT_NONZERO',attempt:0,
+   elapsedMs:0,exitCode:7,stdoutBytes:1,stderrBytes:2});
+  assert.doesNotMatch(JSON.stringify(diagnostics),/fixture-password|fixture-token|postgresql:/u);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 test('post-mint protected authorization uses fresh clock rather than caller boolean',async()=>{
@@ -865,7 +899,7 @@ test('post-mint protected authorization uses fresh clock rather than caller bool
  const binary=Buffer.from('fake');writeFileSync(join(root,'fake'),binary);const config=Buffer.from('');
  const workspace=createHermeticMigrationWorkspace({parent:root,binaryPath:join(root,'fake'),binarySha256:hash(binary),files:[{path:'supabase/config.toml',bytes:config,sha256:hash(config)}]});
  const repositoryRoot=bindExplicitConnectionSource(root,workspace,f,op);let time=AT,executes=0,mints=0;
- await assert.rejects(()=>connection.runB2ProtectedMigration({operation:{repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root},now:()=>time,connection:{phase:'apply',workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture',verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),request:async spec=>{if(spec.method==='GET')return migrationPoolerConfig();mints++;time='2026-11-10T12:00:00.000Z';return {role:'cli_login_postgres',password:'fixture',ttl_seconds:300};},execute:async()=>{executes++;return {exitCode:0};}}}));
+ await assert.rejects(()=>connection.runB2ProtectedMigration({operation:{repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root},now:()=>time,connection:{phase:'apply',workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture',verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),recordConnectionDiagnostic:async()=>{},request:async spec=>{if(spec.method==='GET')return migrationPoolerConfig();mints++;time='2026-11-10T12:00:00.000Z';return {role:'cli_login_postgres',password:'fixture',ttl_seconds:300};},execute:async()=>{executes++;return {exitCode:0};}}}));
  assert.equal(mints,1);assert.equal(executes,0);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
@@ -876,7 +910,7 @@ test('protected apply rejects an extra pending migration from exact dry-run',asy
  const binary=Buffer.from('fake');writeFileSync(join(root,'fake'),binary);const config=Buffer.from('');const extra=Buffer.from('select 1;');
  const workspace=createHermeticMigrationWorkspace({parent:root,binaryPath:join(root,'fake'),binarySha256:hash(binary),files:[{path:'supabase/config.toml',bytes:config,sha256:hash(config)},{path:'supabase/migrations/20260102000000_extra.sql',bytes:extra,sha256:hash(extra)}]});
  const repositoryRoot=bindExplicitConnectionSource(root,workspace,f,op);let applies=0,dryRuns=0;
- await assert.rejects(()=>connection.runB2ProtectedMigration({operation:{repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root},now:()=>AT,connection:{phase:'apply',workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture',request:async spec=>spec.method==='GET'?migrationPoolerConfig():({role:'cli_login_postgres',password:'fixture',ttl_seconds:300}),execute:async spec=>{if(spec.args[1]==='query')return {exitCode:0,stdout:'[{"ok":true}]'};if(spec.args.includes('--dry-run'))dryRuns++;else applies++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'pending',migrations:['20260102000000_extra.sql'],roles:[],seeds:[],upToDate:false})};}}}));
+ await assert.rejects(()=>connection.runB2ProtectedMigration({operation:{repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root},now:()=>AT,connection:{phase:'apply',workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture',recordConnectionDiagnostic:async()=>{},request:async spec=>spec.method==='GET'?migrationPoolerConfig():({role:'cli_login_postgres',password:'fixture',ttl_seconds:300}),execute:async spec=>{if(spec.args[1]==='query')return {exitCode:0,stdout:'[{"ok":true}]'};if(spec.args.includes('--dry-run'))dryRuns++;else applies++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'pending',migrations:['20260102000000_extra.sql'],roles:[],seeds:[],upToDate:false})};}}}));
  assert.equal(dryRuns,1);assert.equal(applies,0);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
@@ -900,7 +934,7 @@ test('unapproved extra workspace migration is rejected before any role mint',asy
  const binary=Buffer.from('fake');writeFileSync(join(root,'fake'),binary);const config=Buffer.from('');const extra=Buffer.from('select 1;');const extraPath='supabase/migrations/20260102000000_extra.sql';
  const workspace=createHermeticMigrationWorkspace({parent:root,binaryPath:join(root,'fake'),binarySha256:hash(binary),files:[{path:'supabase/config.toml',bytes:config,sha256:hash(config)},{path:extraPath,bytes:extra,sha256:hash(extra)}]});
  const repositoryRoot=bindExplicitConnectionSource(root,workspace,f,op,[extraPath]);let requests=0,executes=0;
- await assert.rejects(()=>connection.runB2ProtectedMigration({operation:{repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root},now:()=>AT,connection:{phase:'apply',workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture',request:async()=>{requests++;return {role:'cli_login_postgres',password:'fixture',ttl_seconds:300};},execute:async()=>{executes++;return {exitCode:0,stdout:''};}}}));
+ await assert.rejects(()=>connection.runB2ProtectedMigration({operation:{repositoryRoot,manifest:f.manifest,request:f.request,currentGate:op.currentGate,authorityContext:f.context,policy:op.policy,backup:op.backup,requestedAt:AT,proofPath:join(root,'protected-stage-proofs.json'),trustedProofRoot:root},now:()=>AT,connection:{phase:'apply',workspace,projectRef:'aewwdlvbwpczqyvkwvvj',host:'db.aewwdlvbwpczqyvkwvvj.supabase.co',token:'fixture',recordConnectionDiagnostic:async()=>{},request:async()=>{requests++;return {role:'cli_login_postgres',password:'fixture',ttl_seconds:300};},execute:async()=>{executes++;return {exitCode:0,stdout:''};}}}));
  assert.equal(requests,0);assert.equal(executes,0);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
