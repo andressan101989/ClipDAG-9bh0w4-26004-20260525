@@ -127,6 +127,6 @@
     "required": true,
     "schema_version": 1,
     "authority_id": "web-control-centers-b2-release-authority-v1",
-    "sha256": "01d590518e7a2bcf9b80f2ea5be427e5ce76a96865176c233a1ee64c0e43d216"
+    "sha256": "7fc7ddce1073103c65d61a0676065c49ba8da25448ffae4234435e2e5193c5fd"
   }
 }
