@@ -459,6 +459,35 @@ test('150-second role retains a bounded retry through positive revalidation and 
   assert.ok(timeouts[0]>=10000&&timeouts[1]>=10000);assert.equal(timeouts[2],120000);
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+test('150-second role retains its retry after realistic role mint and concrete handoff latency',async()=>{
+ const {root,workspace}=workspaceFixture();try{let now=0;let spawns=0;let waits=0;let contextChecks=0;
+  const timeouts=[];
+  const adapter=implementation.createB2Executor({workspace,clock:()=>{now+=1;return now;},monotonicClock:()=>0,
+   execFileImpl:(file,args,options,callback)=>{
+    spawns++;timeouts.push(options.timeout);
+    if(args[1]==='query'){
+     now+=options.timeout;
+     if(spawns===1){callback(Object.assign(new Error('SYNTHETIC_SECRET_MARKER'),{killed:true,code:null}),'','connection timed out');return;}
+     callback(null,'[{"ok":true}]','');return;
+    }
+    callback(null,JSON.stringify({dryRun:true,message:'ok',migrations:[],roles:[],seeds:[],upToDate:true}),'');
+   }});
+  const connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres`;
+  const result=await implementation.runB2HermeticConnection({workspace,phase:'dry-run',projectRef:ref,
+   host:`db.${ref}.supabase.co`,token:'test-token',manifest:{resources:{migrations:[]}},clock:()=>now,
+   monotonicClock:()=>0,wait:async delay=>{waits++;now+=delay;},
+   verifyContext:async()=>{contextChecks++;if(contextChecks>1)now+=1;
+    return {cliVersion:'2.120.0',effectiveConfigVerified:true};},
+   request:async spec=>{
+    if(spec.method==='GET')return [{database_type:'PRIMARY',db_user:`postgres.${ref}`,db_host:poolerHost,
+     db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}];
+    now+=251;return {role:'cli_login_postgres',password:'test-pass',ttl_seconds:150};
+   },execute:adapter});
+  assert.deepEqual(result,{complete:true,pending_versions:[]});
+  assert.equal(spawns,3);assert.equal(waits,1);assert.equal(contextChecks,4);
+  assert.ok(timeouts[0]>=10000&&timeouts[1]>=10000);assert.equal(timeouts[2],120000);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
 test('connection orchestration treats a regressing concrete clock as terminal context failure',async()=>{
  const {root,workspace}=workspaceFixture();try{let spawns=0;let waits=0;let captured;
   const adapter=implementation.createB2Executor({workspace,clock:()=>999,monotonicClock:()=>0,
@@ -488,7 +517,7 @@ test('connection orchestration rejects an outer clock rollback even when the con
    verifyContext:async()=>({cliVersion:'2.120.0',effectiveConfigVerified:true}),
    request:async spec=>spec.method==='GET'?[{database_type:'PRIMARY',db_user:`postgres.${ref}`,db_host:poolerHost,
     db_port:6543,db_name:'postgres',pool_mode:'transaction',connection_string:connection,connectionString:connection}]
-    :{role:'cli_login_postgres',password:'test-pass',ttl_seconds:150},execute:adapter}),error=>{captured=error;return true;});
+    :{role:'cli_login_postgres',password:'test-pass',ttl_seconds:300},execute:adapter}),error=>{captured=error;return true;});
   assert.deepEqual(implementation.readB2ExplicitConnectionDiagnostic(captured),{phase:'B2_EXPLICIT_CONNECTION',
    boundary:'DRY_RUN',kind:'CONTEXT_INVALID',attempt:0,elapsedMs:0,exitCode:null,stdoutBytes:0,stderrBytes:0});
   assert.equal(spawns,1);
