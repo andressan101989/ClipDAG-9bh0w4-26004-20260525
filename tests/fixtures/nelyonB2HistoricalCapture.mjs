@@ -84,7 +84,7 @@ const bundle = (directory, manifest, request) => {
 
 export async function b2HistoricalCapture({ manifest: inputManifest, request: inputRequest, contextArgs, policy, at, admin = false,
   adminStages = [], observedAdminStages = adminStages, proofAt = at, allowUnresolvedAuthority = false,
-  deployedFunctionRows = null, migrationConnectionDiagnostic = null }) {
+  deployedFunctionRows = null, migrationConnectionDiagnostic = null, deferProvenanceValidation = false }) {
   const manifest = structuredClone(inputManifest); manifest.identity.mode = 'release';
   const request = { ...inputRequest, repository: policy.repository, mainSha: inputRequest.approvedSha, mode: 'release' };
   const paths = directories(); const digest = hash(release.canonicalJson(manifest));
@@ -241,6 +241,11 @@ export async function b2HistoricalCapture({ manifest: inputManifest, request: in
       }
       return new Response('{}', { status: 404 });
     };
+  if (deferProvenanceValidation) {
+    return { verifiedSource: null, authorityContext: null, recoveryProvenance: null,
+      historicalRuntimeClosure: null, source, manifest, request, observation, paths, run,
+      policyBytes, fetchImpl, adminArtifact };
+  }
   const github = createB2RecoveryProvenanceLoader({
     githubToken: 'synthetic-token', repository: policy.repository, workflowPath: policy.workflow_path,
     apiOrigin: 'https://github.invalid', fetchImpl,
@@ -269,7 +274,7 @@ export async function b2HistoricalCapture({ manifest: inputManifest, request: in
 
 export async function b2AdminHistoricalFixture({ adminStages = [], observedAdminStages = adminStages, proofAt,
   allowUnresolvedAuthority = false, approvedSha = 'a'.repeat(40), reviewedSourceSha = approvedSha,
-  migrationConnectionDiagnostic = null } = {}) {
+  migrationConnectionDiagnostic = null, deferProvenanceValidation = false } = {}) {
   const at = '2026-11-08T12:00:00.000Z';
   const policy = JSON.parse(readFileSync(new URL('../../.github/nelyon-production-release-policy.json', import.meta.url)));
   const descriptor = JSON.parse(readFileSync(new URL('../../.github/nelyon-web-control-centers-b2-release-descriptor.json', import.meta.url)));
@@ -338,7 +343,8 @@ export async function b2AdminHistoricalFixture({ adminStages = [], observedAdmin
       snapshot_adapter_path: 'scripts/nelyon-production-snapshot-adapter.mjs',
       snapshot_adapter_sha256: runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-snapshot-adapter.mjs').sha256 } };
   const historical = await b2HistoricalCapture({ manifest, request, contextArgs, policy, at, admin: true,
-    adminStages, observedAdminStages, proofAt, allowUnresolvedAuthority, migrationConnectionDiagnostic });
+    adminStages, observedAdminStages, proofAt, allowUnresolvedAuthority, migrationConnectionDiagnostic,
+    deferProvenanceValidation });
   const adminDirectory = historical.paths.admin;
   const recoveryRequest = { ...request, mode: 'admin_recovery', scopeConfirmation: policy.scope_confirmations.admin_recovery,
     runId: '123456790', releaseId: 'nelyon-20261110-001', recoverySourceRunId: request.runId, productiveResources: [] };

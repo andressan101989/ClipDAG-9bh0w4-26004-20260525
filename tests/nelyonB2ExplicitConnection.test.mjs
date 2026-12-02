@@ -637,9 +637,9 @@ test('terminal readiness diagnostic distinguishes budget-skipped reconciliation'
  input.wait=async delay=>{now+=Math.ceil(delay);};
  input.execute=async spec=>{if(spec.args[1]==='query'){probes++;return {exitCode:1,stdout:'',stderr:'connection refused'};}assert.fail('push must not run');};
  await assert.rejects(()=>runB2ExplicitConnection(input),error=>{captured=error;return true;});
- assert.equal(probes,4);assert.equal(unbans,0);
+ assert.equal(probes,5);assert.equal(unbans,0);
  assert.deepEqual(explicitConnection.readB2ExplicitConnectionDiagnostic(captured),{
-  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:4,elapsedMs:0,
+  phase:'B2_EXPLICIT_CONNECTION',boundary:'READINESS',kind:'EXIT_NONZERO',attempt:5,elapsedMs:0,
   exitCode:1,stdoutBytes:0,stderrBytes:Buffer.byteLength('connection refused'),
   readinessFailureClass:'CONNECTION_REFUSED',
   reconciliation:{attempted:0,succeeded:0,failed:0,skippedBudget:1,lastOutcome:'SKIPPED_BUDGET',lastHttpStatus:null,lastElapsedMs:0},
@@ -749,8 +749,8 @@ test('uses the remaining safe readiness budget instead of discarding a viable fi
   pushes++;deadlines.push(spec.deadlineMs);notBefore.push(spec.notBeforeMs);return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
  };
  assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
- assert.equal(probes,2);assert.equal(pushes,1);assert.deepEqual(timeouts,[10250,10750]);
- assert.deepEqual(deadlines,[24000,24000,144500]);
+ assert.equal(probes,2);assert.equal(pushes,1);assert.deepEqual(timeouts,[10000,10000]);
+ assert.deepEqual(deadlines,[12000,25000,145000]);
  assert.deepEqual(notBefore,[0,13000,14000]);
 });
 test('reserves one bounded retry when a 150-second role consumes the first readiness timeout',async()=>{
@@ -766,7 +766,46 @@ test('reserves one bounded retry when a 150-second role consumes the first readi
   pushes++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
  };
  assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
- assert.equal(probes,2);assert.equal(pushes,1);assert.deepEqual(timeouts,[10250,10500]);
+ assert.equal(probes,2);assert.equal(pushes,1);assert.deepEqual(timeouts,[10000,10000]);
+});
+test('allocates the full 150-second transition headroom after positive role-mint latency',async()=>{
+ const {input}=fixture();let now=0;let contextChecks=0;let probes=0;let pushes=0;let waits=0;
+ const timeouts=[];
+ input.clock=()=>now;
+ input.verifyContext=async()=>{contextChecks++;if(contextChecks>1)now+=1;
+  return {cliVersion:'2.120.0',effectiveConfigVerified:true};};
+ input.request=async spec=>{
+  if(spec.method==='GET')return primaryPoolerConfig();
+  now+=251;return {role:'cli_login_postgres',password:secret,ttl_seconds:150};
+ };
+ input.wait=async delay=>{assert.equal(delay,3000);waits++;now+=delay;};
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){
+   probes++;timeouts.push(spec.timeoutMs);now+=spec.timeoutMs;
+   return probes===1?{exitCode:28,stdout:'x',stderr:'yy'}:{exitCode:0,stdout:'[{"ok":true}]'};
+  }
+  pushes++;return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ };
+ assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
+ assert.equal(probes,2);assert.equal(waits,1);assert.equal(pushes,1);
+ assert.ok(timeouts.every(timeout=>Number.isSafeInteger(timeout)&&timeout>=10000));
+});
+test('normalizes every exponential readiness retry delay to a safe integer',async()=>{
+ const {input}=fixture();let now=0;let probes=0;const waits=[];
+ input.clock=()=>now;
+ input.request=async spec=>spec.method==='GET'?primaryPoolerConfig()
+  :{role:'cli_login_postgres',password:secret,ttl_seconds:300};
+ input.wait=async delay=>{waits.push(delay);now+=delay;};
+ input.execute=async spec=>{
+  if(spec.args[1]==='query'){
+   probes++;return probes<6?{exitCode:28,stdout:'x',stderr:'yy'}:{exitCode:0,stdout:'[{"ok":true}]'};
+  }
+  return {exitCode:0,stdout:JSON.stringify({dryRun:true,message:'ok',migrations:['20260102000000_b2.sql'],roles:[],seeds:[],upToDate:false})};
+ };
+ assert.deepEqual(await runB2ExplicitConnection(input),{complete:true,pending_versions:['20260102000000']});
+ assert.equal(probes,6);assert.equal(waits.length,5);
+ assert.ok(waits.every(delay=>Number.isSafeInteger(delay)));
+ assert.equal(waits[4],15188);
 });
 test('preserves the last sanitized readiness failure when no safe retry budget remains',async()=>{
  const {input}=fixture();let now=0;let probes=0;let pushes=0;

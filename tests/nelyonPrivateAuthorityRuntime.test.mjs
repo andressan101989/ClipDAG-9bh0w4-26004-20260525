@@ -533,7 +533,16 @@ test('unknown B2 recovery root names are rejected as reserved configuration', ()
 });
 
 test('protected recovery loads separate authorization under the unchanged real policy', async () => {
-  const source = await b2AdminHistoricalFixture();
+  const diagnosticFor = ({ source: recoverySource }) => ({ schemaVersion: 1,
+    result: 'B2_MIGRATION_CONNECTION_FAILED', runId: recoverySource.run_id,
+    runAttempt: recoverySource.run_attempt, releaseId: recoverySource.release_id,
+    approvedSha: recoverySource.source_sha, manifestSha256: recoverySource.manifest_sha256,
+    stage: 'migrations', connectionPhase: 'dry-run', diagnostic: {
+      phase: 'B2_EXPLICIT_CONNECTION', boundary: 'READINESS', kind: 'EXIT_NONZERO',
+      attempt: 1, elapsedMs: 25, exitCode: 28, stdoutBytes: 0, stderrBytes: 19,
+      readinessFailureClass: 'NETWORK_TIMEOUT',
+    } });
+  const source = await b2AdminHistoricalFixture({ migrationConnectionDiagnostic: diagnosticFor });
   const policyBytes = readFileSync(new URL('../.github/nelyon-production-release-policy.json', import.meta.url));
   const authorizationBytes = Buffer.from(canonicalJson({ schema_version: 1,
     kind: 'nelyon-b2-exact-attempt-recovery-v1', repository: source.policy.repository,
@@ -569,6 +578,10 @@ test('protected recovery loads separate authorization under the unchanged real p
   assert.deepEqual(staged, { schemaVersion: 1, result: 'VERIFIED', releaseReady: false });
   assert.deepEqual(readFileSync(join(env.RUNNER_TEMP, 'nelyon-b2-recovery-source', 'admin', 'admin-web-manifest.sha256')),
     readFileSync(join(source.adminEvidence.directory, 'admin-web-manifest.sha256')));
+  const stagedRelease = { directory: join(env.RUNNER_TEMP, 'nelyon-b2-recovery-source', 'release') };
+  const stagedGate = { directory: join(env.RUNNER_TEMP, 'nelyon-b2-recovery-source', 'gate') };
+  assert.deepEqual(readFileSync(join(stagedGate.directory, 'migration-connection-diagnostic.json')),
+    readFileSync(join(source.gateEvidence.directory, 'migration-connection-diagnostic.json')));
   const sentinel = join(env.RUNNER_TEMP, 'nelyon-b2-recovery-source', 'sentinel');
   writeFileSync(sentinel, 'preserve');
   await assertClosedError(stageProtectedB2RecoverySource({ bootstrapCapability, environment: env, policyBytes,
@@ -577,9 +590,41 @@ test('protected recovery loads separate authorization under the unchanged real p
   calls.length = 0;
   const loaded = await loadProtectedB2RecoveryRuntime({ bootstrapCapability, environment: env, policyBytes,
     runId: source.historical.request.runId, runAttempt: source.historical.request.runAttempt,
-    releaseBundle: source.releaseBundle, gateEvidence: source.gateEvidence, fetchImpl });
+    releaseBundle: stagedRelease, gateEvidence: stagedGate, fetchImpl });
   assert.equal(loaded.verifiedSource.source_run_id, source.historical.request.runId);
   assert.deepEqual(calls.map(call => call.method), ['HEAD', 'GET']);
+  for (const mutate of [
+    diagnostic => { diagnostic.runId = '999999999'; },
+    diagnostic => { diagnostic.secret = 'SYNTHETIC_SECRET_MARKER'; },
+  ]) {
+    const rejectedSource = await b2AdminHistoricalFixture({ deferProvenanceValidation: true,
+      migrationConnectionDiagnostic: context => { const diagnostic = diagnosticFor(context); mutate(diagnostic); return diagnostic; } });
+    const rejectedAuthorizationBytes = Buffer.from(canonicalJson({ schema_version: 1,
+      kind: 'nelyon-b2-exact-attempt-recovery-v1', repository: rejectedSource.policy.repository,
+      workflow_path: rejectedSource.policy.workflow_path, policy_sha256: hash(policyBytes), approved_sources: [{
+        source: rejectedSource.historical.source, admin_artifact: { id: '13', name: rejectedSource.artifacts[2].name,
+          digest: rejectedSource.artifacts[2].digest }, postcheck_chain: null,
+      }] }));
+    const rejectedEnv = environment(fixture, closure(), mkdtempSync(join(tmpdir(), 'nelyon-runtime-rejected-diagnostic-')), {
+      NELYON_RELEASE_POLICY_SHA256: hash(policyBytes),
+      NELYON_B2_RECOVERY_AUTHORIZATION_SHA256: hash(rejectedAuthorizationBytes),
+      GITHUB_TOKEN: 'synthetic-github-token', SUPABASE_ACCESS_TOKEN: 'synthetic-supabase-token',
+    });
+    const rejectedBootstrap = await bootstrap(rejectedEnv);
+    const rejectedFetch = async (request, init) => {
+      if (request instanceof Request && new URL(request.url).hostname.endsWith('.r2.cloudflarestorage.com')) {
+        return r2Fetch(rejectedAuthorizationBytes, [])(request);
+      }
+      if (typeof request === 'string' && request.startsWith('https://api.supabase.com/')) {
+        return new Response('[]', { status: 200 });
+      }
+      return rejectedSource.historical.fetchImpl(request, init);
+    };
+    await assertClosedError(stageProtectedB2RecoverySource({ bootstrapCapability: rejectedBootstrap,
+      environment: rejectedEnv, policyBytes, runId: rejectedSource.historical.request.runId,
+      fetchImpl: rejectedFetch }), 'PRIVATE_AUTHORITY_SOURCE_INVALID');
+    assert.equal(existsSync(join(rejectedEnv.RUNNER_TEMP, 'nelyon-b2-recovery-source')), false);
+  }
   let mismatchCalls = 0;
   for (const change of [{ NELYON_RELEASE_POLICY_SHA256: '0'.repeat(64) },
     { NELYON_B2_RECOVERY_AUTHORIZATION_SHA256: '0'.repeat(64) }]) {
