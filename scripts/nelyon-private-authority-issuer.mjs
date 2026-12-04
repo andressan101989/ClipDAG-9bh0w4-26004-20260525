@@ -374,10 +374,13 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
       return Object.freeze({ runId, runAttempt: 1, releaseId });
     },
     async authenticatePersistentOwnerDecision(input) {
-      exact(input, ['materialInput', 'runId', 'environmentId', 'decision']);
+      const keys = ['materialInput', 'runId', 'environmentId', 'decision'];
+      if (Object.hasOwn(plain(input), 'dispatcherId')) keys.push('dispatcherId');
+      exact(input, keys);
       const { scope, releaseId, sha256 } = computeB2ReleaseMaterialScope(input.materialInput);
       const runId = positiveIntegerString(input.runId);
       const environmentId = positiveIntegerString(input.environmentId);
+      const dispatcherId = keys.includes('dispatcherId') ? positiveIntegerString(input.dispatcherId) : null;
       if (!['approve', 'revoke'].includes(input.decision)) reject();
       const owner = plain((await jsonRequest(fetchImpl, token, base)).owner);
       if (owner.login !== OWNER) reject();
@@ -422,7 +425,7 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
       if (positiveIntegerString(run.id) !== runId || run.run_attempt !== 1 || run.event !== 'workflow_dispatch'
         || run.head_branch !== 'main' || run.head_sha !== decisionSourceSha
         || run.path !== WORKFLOW || run.repository?.full_name !== REPOSITORY
-        || actorId !== triggeringActorId || actorId === ownerId
+        || actorId !== triggeringActorId || actorId === ownerId || (dispatcherId !== null && actorId !== dispatcherId)
         || run.status !== 'completed' || run.conclusion !== 'success'
         || run.display_title !== `Nelyon B2 consent | ${input.decision} | ${releaseId}`) reject();
       const commit = await jsonRequest(fetchImpl, token, `${base}/git/commits/${scope.reviewedSourceSha}`);
@@ -440,7 +443,8 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
         || positiveIntegerString(record.environments[0]?.id) !== environmentId) reject();
       const decision = Object.freeze({ schemaVersion: 2, kind: 'nelyon-b2-persistent-owner-decision',
         decision: input.decision, releaseId, materialSha256: sha256, environmentId, runId, runAttempt: 1, jobId,
-        decisionSourceSha, recordedAt: githubTime(run.updated_at), reviewer: Object.freeze({ login: OWNER, id: ownerId }) });
+        decisionSourceSha, dispatcherId: actorId, recordedAt: githubTime(run.updated_at),
+        reviewer: Object.freeze({ login: OWNER, id: ownerId }) });
       const capability = Object.freeze({ schemaVersion: 2, result: 'AUTHENTICATED_PERSISTENT_OWNER_DECISION' });
       persistentDecisionCapabilities.set(capability, Object.freeze({ decision, scope }));
       return capability;

@@ -51,6 +51,8 @@
 - The new terminal `release_v2_plan` mode authenticates the original GitHub review and the current protected dispatch, renews technical evidence and records the exact migration plan. The plan compares the approved Git inventory with the live ledger. It has no route to deploy.
 - Every dispatch permit references its exact release, intent and fence. The same conditional write that checks revocation marks dispatch. An ambiguous result must be reconciled against observed state before the stage is verified. An undispatched reservation may be released only with its exact intent and fence.
 - Isolated CI exercises this recovery with PostgreSQL and a package produced and extracted by the Supabase Edge Runtime. The fixture's version is local. The protected executor still needs an end-to-end proof that compares the managed provider's deployed version and package after a partial failure.
+- Resume from the first pending checkpoint after reconciliation. A verified plan records the original ledger and must be independently validated as historical evidence once an applied migration changes it. Mutation readback must prove the successor belongs to the admitted intent. Preserve read-only reconciliation of an admitted effect if the owner revokes consent.
+- A new decision validates the independent GitHub dispatch principal alongside the owner review. Before enabling mutations, preserve authenticated decision history independently of workflow run retention and protect the journal from rollback. Recovery still needs the V2 technical authority, gate, mutation, postcheck and baseline bindings.
 
 ## Administrative setup before protected rollout
 

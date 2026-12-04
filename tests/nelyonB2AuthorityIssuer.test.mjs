@@ -147,6 +147,10 @@ test('persistent consent requires the exact protected review and remains revocab
   await assert.rejects(observer().verifyPersistentPlanRun({ ...planRun, dispatcherId: '914' }));
   await assert.rejects(observer({ actorId: OWNER_ID }).verifyPersistentPlanRun({ ...planRun, dispatcherId: String(OWNER_ID) }));
   const authenticated = await observer().authenticatePersistentOwnerDecision(input);
+  await assert.rejects(observer().authenticatePersistentOwnerDecision({ ...input, dispatcherId: '914' }));
+  await assert.rejects(observer({ actorId: 915 })
+    .authenticatePersistentOwnerDecision({ ...input, dispatcherId: '913' }));
+  await assert.doesNotReject(() => observer().authenticatePersistentOwnerDecision({ ...input, dispatcherId: '913' }));
   const grant = issuerModule.readTrustedB2PersistentOwnerDecision(authenticated);
   assert.equal(grant.releaseId, releaseId);
   assert.equal(grant.reviewer.id, String(OWNER_ID));

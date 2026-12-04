@@ -59,6 +59,7 @@ test('V2 owner review uses a dedicated environment and cannot enter the producti
   assert.match(review, /inputs\.mode == 'release_v2_approve'/u);
   assert.match(review, /inputs\.mode == 'release_v2_revoke'/u);
   assert.match(review, /needs:\s*release-v2-material/u);
+  assert.match(review, /github\.actor_id == vars\.NELYON_RELEASE_DISPATCHER_ID/u);
   assert.doesNotMatch(review, /secrets\.|:\s*write\b|env:\s*production/u);
   const plan = job('plan', 'private-authority-check');
   for (const mode of ['release_v2_approve', 'release_v2_revoke']) {
@@ -73,6 +74,7 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(registrar, /actions:\s*read/u);
   assert.match(registrar, /Authenticate and record completed B2 review/u);
   assert.match(registrar, /authenticatePersistentOwnerDecision/u);
+  assert.match(registrar, /dispatcherId:\s*env\.NELYON_RELEASE_DISPATCHER_ID/u);
   assert.match(registrar, /createR2B2ReleaseJournalStore/u);
   assert.match(registrar, /prepareB2ReleaseMaterialScope/u);
   const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');

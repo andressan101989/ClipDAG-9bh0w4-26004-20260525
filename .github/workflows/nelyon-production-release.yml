@@ -76,7 +76,7 @@ env:
 jobs:
   release-v2-consent:
     name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || 'Register protected B2 owner decision' }}
-    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' }}
+    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: production
@@ -133,6 +133,7 @@ jobs:
           INPUT_MATERIAL_SHA: ${{ inputs.consent_material_sha }}
           INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
           OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
+          NELYON_RELEASE_DISPATCHER_ID: ${{ vars.NELYON_RELEASE_DISPATCHER_ID }}
           GITHUB_TOKEN: ${{ github.token }}
           NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
           NELYON_PRIVATE_AUTHORITY_R2_BUCKET: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_BUCKET }}
@@ -163,7 +164,8 @@ jobs:
           const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl: fetch, githubToken: env.GITHUB_TOKEN,
             repository: env.GITHUB_REPOSITORY, workflowPath: material.scope.workflowPath, apiOrigin: 'https://api.github.com' });
           const review = await observer.authenticatePersistentOwnerDecision({ materialInput,
-            runId: env.INPUT_REVIEW_RUN, environmentId: env.OWNER_CONSENT_ENVIRONMENT_ID, decision });
+            runId: env.INPUT_REVIEW_RUN, environmentId: env.OWNER_CONSENT_ENVIRONMENT_ID,
+            dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID, decision });
           const control = createB2ReleaseConsentControl(createR2B2ReleaseJournalStore({ fetch,
             accountId: env.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID, bucket: env.NELYON_PRIVATE_AUTHORITY_R2_BUCKET,
             accessKeyId: env.NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID,
@@ -278,7 +280,7 @@ jobs:
 
   release-v2-owner-review:
     name: Record persistent B2 owner consent
-    if: ${{ inputs.mode == 'release_v2_approve' || inputs.mode == 'release_v2_revoke' }}
+    if: ${{ (inputs.mode == 'release_v2_approve' || inputs.mode == 'release_v2_revoke') && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     needs: release-v2-material
     runs-on: ubuntu-24.04
     timeout-minutes: 5

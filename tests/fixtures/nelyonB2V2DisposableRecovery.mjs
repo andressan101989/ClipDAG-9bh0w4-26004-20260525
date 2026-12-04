@@ -36,12 +36,15 @@ function compilePackage({ read, docker, scratch }) {
   const recoveredEszip = brotliDecompressSync(readback.subarray(4));
   assert.ok(recoveredEszip.equals(eszip));
   writeFileSync(join(outputRoot, 'recovered.eszip'), recoveredEszip);
-  docker([...command, '--network=none', runtime, 'unbundle', '--eszip', '/proof/recovered.eszip', '--output', '/proof/unpacked']);
+  // Match the CLI layout. The unpacking root contains the function directory
+  // and its sibling shared modules.
+  docker([...command, '--network=none', runtime, 'unbundle', '--eszip', '/proof/recovered.eszip',
+    '--output', '/proof/unpacked/ai-handoff']);
   const unpacked = join(outputRoot, 'unpacked');
   const extracted = readdirSync(unpacked, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile()).map(entry => relative(unpacked, join(entry.parentPath, entry.name)));
   const files = paths.map(path => {
-    const matches = extracted.filter(file => file === path || file === 'reviewed/' + path);
+    const matches = extracted.filter(file => file === path);
     assert.equal(matches.length, 1,
       'real ESZIP must contain exactly one reviewed ' + path + ' (reported paths: ' + extracted.slice(0, 12).join(', ') + ')');
     const bytes = readFileSync(join(unpacked, matches[0]));
