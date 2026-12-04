@@ -101,9 +101,9 @@ test('persistent consent requires the exact protected review and remains revocab
   const approval = { state: 'approved', comment: `NELYON_RELEASE_V2_APPROVE ${releaseId}`,
     user: { login: 'andressan101989', id: OWNER_ID }, environments: [consentEnvironment] };
   function observer({ record = approval, attempt = 1, reviewSha = SHA, canBypass = false,
-    actorId = 913, decision = 'approve', currentMain = SHA, ancestor = true } = {}) {
+    actorId = 913, decision = 'approve', currentMain = SHA, ancestor = true, mainProtected = true } = {}) {
     const endpoints = new Map([
-      ['', { owner: { login: 'andressan101989', id: OWNER_ID } }],
+      ['', { full_name: REPOSITORY, owner: { login: 'andressan101989', id: OWNER_ID } }],
       [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: attempt, head_sha: reviewSha,
         head_branch: 'main', path: WORKFLOW, event: 'workflow_dispatch', status: 'completed',
         conclusion: 'success', display_title: `Nelyon B2 consent | ${decision} | ${releaseId}`,
@@ -116,6 +116,13 @@ test('persistent consent requires the exact protected review and remains revocab
       }] }],
       [`/git/commits/${SHA}`, { sha: SHA, tree: { sha: TREE } }],
       ['/git/ref/heads/main', { ref: 'refs/heads/main', object: { type: 'commit', sha: currentMain } }],
+      ['/branches/main', { name: 'main', commit: { sha: currentMain }, protected: mainProtected }],
+      ['/actions/runs/9021/attempts/1', { id: 9021, run_attempt: 1, status: 'in_progress',
+        conclusion: null, path: WORKFLOW, event: 'workflow_dispatch', head_branch: 'main', head_sha: SHA,
+        repository: { full_name: REPOSITORY }, actor: { id: actorId }, triggering_actor: { id: actorId },
+        display_title: 'Nelyon production release | release_v2_plan | ' + releaseId }],
+      ['/actions/runs/9021/attempts/1/jobs', { total_count: 1, jobs: [{ id: 9031, run_id: 9021, run_attempt: 1,
+        head_sha: SHA, status: 'in_progress', conclusion: null, name: 'Plan reviewed B2 material with persistent consent' }] }],
       [`/compare/${reviewSha}...${currentMain}`, { status: ancestor ? 'ahead' : 'diverged',
         merge_base_commit: { sha: ancestor ? reviewSha : SHA } }],
       [`/environments/${consentEnvironment.name}`, { ...consentEnvironment, can_admins_bypass: canBypass,
@@ -133,6 +140,12 @@ test('persistent consent requires the exact protected review and remains revocab
       } });
   }
   const input = { materialInput, runId, environmentId: '713', decision: 'approve' };
+  const planRun = { materialInput, runId: '9021', dispatcherId: '913' };
+  assert.deepEqual(await observer().verifyPersistentPlanRun(planRun), { runId: '9021', runAttempt: 1, releaseId });
+  await assert.rejects(observer({ mainProtected: false }).verifyPersistentPlanRun(planRun));
+  await assert.rejects(observer({ currentMain: TREE }).verifyPersistentPlanRun(planRun));
+  await assert.rejects(observer().verifyPersistentPlanRun({ ...planRun, dispatcherId: '914' }));
+  await assert.rejects(observer({ actorId: OWNER_ID }).verifyPersistentPlanRun({ ...planRun, dispatcherId: String(OWNER_ID) }));
   const authenticated = await observer().authenticatePersistentOwnerDecision(input);
   const grant = issuerModule.readTrustedB2PersistentOwnerDecision(authenticated);
   assert.equal(grant.releaseId, releaseId);

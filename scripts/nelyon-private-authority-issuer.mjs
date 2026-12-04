@@ -349,6 +349,30 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
   const fetchImpl = options.fetchImpl;
   const token = options.githubToken;
   return Object.freeze({
+    async verifyPersistentPlanRun(input) {
+      exact(input, ['materialInput', 'runId', 'dispatcherId']);
+      const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
+      const runId = positiveIntegerString(input.runId);
+      const dispatcherId = positiveIntegerString(input.dispatcherId);
+      const repository = await jsonRequest(fetchImpl, token, base);
+      const owner = plain(repository.owner);
+      if (repository.full_name !== REPOSITORY || owner.login !== OWNER
+        || positiveIntegerString(owner.id) === dispatcherId) reject();
+      const main = await jsonRequest(fetchImpl, token, base + '/branches/main');
+      if (main.name !== 'main' || main.protected !== true || main.commit?.sha !== scope.reviewedSourceSha) reject();
+      const url = base + '/actions/runs/' + runId + '/attempts/1';
+      const run = await jsonRequest(fetchImpl, token, url);
+      if (positiveIntegerString(run.id) !== runId || run.run_attempt !== 1 || run.status !== 'in_progress'
+        || run.conclusion !== null || run.path !== WORKFLOW || run.event !== 'workflow_dispatch'
+        || run.head_branch !== 'main' || run.head_sha !== scope.reviewedSourceSha
+        || run.repository?.full_name !== REPOSITORY || positiveIntegerString(run.actor?.id) !== dispatcherId
+        || positiveIntegerString(run.triggering_actor?.id) !== dispatcherId
+        || run.display_title !== 'Nelyon production release | release_v2_plan | ' + releaseId) reject();
+      const jobs = await paginate({ fetchImpl, token, url: url + '/jobs', field: 'jobs' });
+      validateJob(jobs, { runId, name: 'Plan reviewed B2 material with persistent consent',
+        approvedSha: scope.reviewedSourceSha, completed: false });
+      return Object.freeze({ runId, runAttempt: 1, releaseId });
+    },
     async authenticatePersistentOwnerDecision(input) {
       exact(input, ['materialInput', 'runId', 'environmentId', 'decision']);
       const { scope, releaseId, sha256 } = computeB2ReleaseMaterialScope(input.materialInput);
@@ -746,10 +770,12 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       // A lost outcome after the conditional claim can only be reconciled from provider state.
       return effect(permit);
     },
-    async releaseReservation(capability) {
+    async releaseReservation(capability, checkpoint) {
       const { current, state, row } = await readApproval(capability, ['OPEN', 'REVOKED']);
       const pending = row.checkpoints.at(-1);
-      if (pending?.status !== 'PENDING' || pending.dispatchedAt !== null) return false;
+      if (pending?.status !== 'PENDING' || pending.dispatchedAt !== null
+        || pending.stage !== checkpoint.stage || pending.intentId !== checkpoint.intentId
+        || pending.fence !== checkpoint.fence) return false;
       await writeRow(current, state, { ...row, checkpoints: row.checkpoints.slice(0, -1) });
       return true;
     },
@@ -766,22 +792,28 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           if (await verifyEffect(verified, scope) !== checkpoint.expectedPostStateSha256) reject();
           return verified;
         }
-        if (checkpoint.dispatchedAt !== null) return control.reconcile(capability);
-        await control.releaseReservation(capability);
+        if (checkpoint.dispatchedAt !== null) return control.reconcile(capability, checkpoint);
+        if (!await control.releaseReservation(capability, checkpoint)) reject();
       }
       if (row.status !== 'OPEN') reject();
       const evidence = await renewal.current(input.minimumValidityMs);
       const permit = await control.admit(capability, { ...input, evidence });
       await control.dispatch(permit, effect);
-      return control.reconcile(capability);
+      return control.reconcile(capability, permit);
     },
-    async reconcile(capability) {
+    async reconcile(capability, expected = null) {
       if (!verifyEffect) reject();
       const { current, state, row, scope } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
-      const last = row.checkpoints.at(-1);
+      const last = expected === null ? row.checkpoints.at(-1)
+        : row.checkpoints.find(entry => entry.stage === expected.stage && entry.intentId === expected.intentId
+          && entry.fence === expected.fence && entry.expectedPostStateSha256 === expected.expectedPostStateSha256);
+      if (!last && expected !== null) reject();
       if (!last) return null;
       const entry = Object.freeze({ releaseId: row.releaseId, ...last });
-      if (last.status === 'VERIFIED') return entry;
+      if (last.status === 'VERIFIED') {
+        if (expected !== null && await verifyEffect(entry, scope) !== last.expectedPostStateSha256) reject();
+        return entry;
+      }
       if (last.dispatchedAt === null) return entry;
       const observed = await verifyEffect(entry, scope);
       if (observed === null) return entry;

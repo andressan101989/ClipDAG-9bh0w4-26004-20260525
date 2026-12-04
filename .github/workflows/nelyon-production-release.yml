@@ -25,6 +25,7 @@ on:
           - release_v2_approve
           - release_v2_revoke
           - release_v2_record
+          - release_v2_plan
           - r2_access_probe
           - authority_observe
           - authority_issue
@@ -74,8 +75,8 @@ env:
 
 jobs:
   release-v2-consent:
-    name: Register protected B2 owner decision
-    if: ${{ inputs.mode == 'release_v2_record' && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' }}
+    name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || 'Register protected B2 owner decision' }}
+    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: production
@@ -113,7 +114,7 @@ jobs:
           import { readFileSync } from 'node:fs';
           const verifier = './scripts/nelyon-private-runtime-closure.mjs';
           if (process.versions.node !== '24.21.0' || createHash('sha256').update(readFileSync(verifier)).digest('hex')
-            !== '31ffce3e846fe3fb65fb69e685ed3205299a85b634b5c867e670452d023185b7') {
+            !== '232a784c9e0444406a90036ee1940508646fef32c3b311bf17444f86d17f1717') {
             throw new Error('Protected B2 closure verifier does not match its pin');
           }
           const { buildPrivateRuntimeClosure } = await import(verifier);
@@ -124,6 +125,7 @@ jobs:
           NODE
           npm ci --ignore-scripts --no-audit --no-fund
       - name: Authenticate and record completed B2 review
+        if: ${{ inputs.mode == 'release_v2_record' }}
         shell: bash
         env:
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
@@ -168,6 +170,31 @@ jobs:
             secretAccessKey: env.NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY, timeoutMs: 10_000 }));
           const row = await control.record(review);
           console.log(JSON.stringify({ releaseId: row.releaseId, status: row.status }));
+          NODE
+
+      - name: Verify exact B2 migration plan with persistent consent
+        if: ${{ inputs.mode == 'release_v2_plan' }}
+        shell: bash
+        env:
+          INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
+          NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
+          NELYON_RELEASE_DISPATCHER_ID: ${{ vars.NELYON_RELEASE_DISPATCHER_ID }}
+          PROTECTED_CLOSURE: ${{ vars.NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256 }}
+          NELYON_RELEASE_POLICY_SHA256: ${{ vars.NELYON_RELEASE_POLICY_SHA256 }}
+          GITHUB_TOKEN: ${{ github.token }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_BUCKET: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_BUCKET }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { executeProtectedB2PersistentPlan } from './scripts/nelyon-private-authority-cli.mjs';
+          const result = await executeProtectedB2PersistentPlan({ environment: process.env, repositoryRoot: process.cwd() });
+          console.log(JSON.stringify({ releaseId: result.releaseId, fence: result.checkpoint.fence, plan: result.plan }));
           NODE
 
   release-v2-material:
@@ -500,6 +527,7 @@ jobs:
             'scripts/nelyon-b2-explicit-connection.mjs',
             'scripts/nelyon-b2-function-deployment-proof.mjs',
             'scripts/nelyon-b2-hermetic-workspace.mjs',
+            'scripts/nelyon-b2-readonly-migration-plan.mjs',
             'scripts/nelyon-b2-recovery-provenance.mjs',
             'scripts/nelyon-b2-source-parity.mjs',
             'scripts/nelyon-private-authority-cli.mjs',
@@ -749,6 +777,7 @@ jobs:
             'scripts/nelyon-b2-explicit-connection.mjs',
             'scripts/nelyon-b2-function-deployment-proof.mjs',
             'scripts/nelyon-b2-hermetic-workspace.mjs',
+            'scripts/nelyon-b2-readonly-migration-plan.mjs',
             'scripts/nelyon-b2-recovery-provenance.mjs',
             'scripts/nelyon-b2-source-parity.mjs',
             'scripts/nelyon-private-authority-cli.mjs',
@@ -904,7 +933,7 @@ jobs:
 
   plan:
     name: Build immutable release plan
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -1262,6 +1291,7 @@ jobs:
             'scripts/nelyon-b2-explicit-connection.mjs',
             'scripts/nelyon-b2-function-deployment-proof.mjs',
             'scripts/nelyon-b2-hermetic-workspace.mjs',
+            'scripts/nelyon-b2-readonly-migration-plan.mjs',
             'scripts/nelyon-b2-recovery-provenance.mjs',
             'scripts/nelyon-b2-source-parity.mjs',
             'scripts/nelyon-private-authority-cli.mjs',

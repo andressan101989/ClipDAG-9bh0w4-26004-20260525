@@ -29,7 +29,7 @@ const WRANGLER_VERSION = '4.135.0';
 const AWS_VERSION = '1.0.20';
 const AWS_INTEGRITY = 'sha512-/djoAN709iY65ETD6LKCtyyEI04XIBP5xVvfmNxsEP0uJB5tyaGBztSryRr4HqMStr9R06PisQE7m9zDTXKu6g==';
 const AWS_RESOLVED = 'https://registry.npmjs.org/aws4fetch/-/aws4fetch-1.0.20.tgz';
-const EXPECTED_CLOSURE_SHA256 = 'af1729530c2b2ab158507927cf9d0650aa5052da5b78d44a4627038d0cbf1fa8';
+const EXPECTED_CLOSURE_SHA256 = '1ce15d2da8d72e133ca86864bddfebe6f5ff84abc010e8f39914f32c4910d311';
 const MARKER = 'SYNTHETIC_RUNTIME_CLOSURE_PRIVATE_MARKER';
 
 const MEMBERS = Object.freeze([
@@ -41,6 +41,7 @@ const MEMBERS = Object.freeze([
   'scripts/nelyon-b2-explicit-connection.mjs',
   'scripts/nelyon-b2-function-deployment-proof.mjs',
   'scripts/nelyon-b2-hermetic-workspace.mjs',
+  'scripts/nelyon-b2-readonly-migration-plan.mjs',
   'scripts/nelyon-b2-recovery-provenance.mjs',
   'scripts/nelyon-b2-source-parity.mjs',
   'scripts/nelyon-private-authority-cli.mjs',
@@ -157,7 +158,7 @@ function verifiedOptions(files, manifestClosure = buildClosure({
   };
 }
 
-test('builds the exact sorted 22-member canonical closure from exact bytes', () => {
+test('builds the exact sorted 23-member canonical closure from exact bytes', () => {
   const files = fixtureFiles();
   const calls = [];
   const actual = buildClosure({ repositoryRoot: ROOT, readFile: fixtureReader(files, calls) });

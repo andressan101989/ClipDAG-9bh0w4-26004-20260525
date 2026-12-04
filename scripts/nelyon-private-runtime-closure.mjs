@@ -27,6 +27,7 @@ const CLOSURE_MEMBERS = Object.freeze([
   'scripts/nelyon-b2-explicit-connection.mjs',
   'scripts/nelyon-b2-function-deployment-proof.mjs',
   'scripts/nelyon-b2-hermetic-workspace.mjs',
+  'scripts/nelyon-b2-readonly-migration-plan.mjs',
   'scripts/nelyon-b2-recovery-provenance.mjs',
   'scripts/nelyon-b2-source-parity.mjs',
   'scripts/nelyon-private-authority-cli.mjs',

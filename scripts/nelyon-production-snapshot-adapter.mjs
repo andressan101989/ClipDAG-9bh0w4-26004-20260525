@@ -6672,6 +6672,18 @@ function normalizeMigrations(body) {
   return { complete: true, count: items.length, latest: items.at(-1) ?? null, items, sha256: sha256(canonicalJson(items)) };
 }
 
+/** The ledger reader used for the V2 plan never mints a PostgreSQL role. */
+export async function captureB2ReleaseMigrationLedger({ token, fetchImpl }) {
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function') {
+    fail('INVALID_REMOTE_INVENTORY', 'B2 ledger capture input is invalid');
+  }
+  const remote = await fixedRequest({ fetchImpl, token, path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/migrations',
+    expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'migration inventory' });
+  const ledger = normalizeMigrations(remote.body);
+  validateNormalizedMigrations(ledger);
+  return ledger;
+}
+
 function normalizeFunctions(body) {
   if (!Array.isArray(body)) fail('INVALID_REMOTE_INVENTORY', 'function inventory is not an array');
   const items = body.map(item => ({

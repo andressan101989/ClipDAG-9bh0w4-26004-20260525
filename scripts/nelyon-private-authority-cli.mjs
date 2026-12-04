@@ -22,6 +22,7 @@ import {
   createTrustedB2ReviewedTree,
 } from './nelyon-b2-source-parity.mjs';
 import { createHermeticMigrationWorkspace, readApprovedMigrationFiles } from './nelyon-b2-hermetic-workspace.mjs';
+import { planReadOnlyMigrations } from './nelyon-b2-readonly-migration-plan.mjs';
 import { createB2Executor, createB2HttpAdapter, runB2ProtectedDryRun, runB2ProtectedFunctions, runB2ProtectedMigration } from './nelyon-b2-explicit-connection.mjs';
 import { canonicalB2FunctionDeploymentProof } from './nelyon-b2-function-deployment-proof.mjs';
 import {
@@ -47,7 +48,9 @@ import {
 } from './nelyon-production-release.mjs';
 import {
   captureB2AuthorityObservation,
+  captureB2ReleaseMigrationLedger,
   captureProductionSnapshot,
+  createB2ReleaseEvidenceRenewal,
   readSnapshotDiagnostic,
   verifyB2AuthorityObservation,
   verifyProductionPreSnapshot,
@@ -57,9 +60,11 @@ import {
 import {
   B2_AUTHORITY_INTEGRATION_BASE_SHA,
   createB2AuthorityIssuanceGithubObserver,
+  createB2ReleaseConsentControl,
   issueB2PrivateAuthority,
   prepareB2AuthorityIssuance,
   prepareB2AuthorityPreissuanceFromVerifiedObservation,
+  prepareB2ReleaseMaterialScope,
   readB2ApprovedDescriptorMaterialization,
   readB2AuthorityIssuanceDiagnostic,
   readB2AuthorityPreparationSummary,
@@ -67,6 +72,7 @@ import {
 import {
   createR2PrivateAuthorityAccessProbe,
   createR2PrivateAuthorityPublisher,
+  createR2B2ReleaseJournalStore,
 } from './nelyon-private-authority-provider.mjs';
 
 const ACTIONS = new Set([
@@ -1381,6 +1387,76 @@ export async function executeR2AccessProbe({ invocation, environment, fetchImpl,
   });
   writeR2AccessProbeReceipt(output, `${canonicalJson(receipt)}\n`);
   return SUCCESS;
+}
+
+/** Protected plan is a terminal stage. It reads the provider ledger and
+ * records its verified checkpoint without invoking the Supabase deploy CLI. */
+export async function executeProtectedB2PersistentPlan({ environment, repositoryRoot, fetchImpl = fetch }) {
+  const env = (name, pattern) => environmentText(environment, name, pattern);
+  const shaPattern = /^[0-9a-f]{40}$/u;
+  const sha = env('GITHUB_SHA', shaPattern);
+  const releaseId = env('INPUT_RELEASE_ID', /^nelyon-b2-v2-[0-9a-f]{64}$/u);
+  const repository = env('GITHUB_REPOSITORY', /^andressan101989\/ClipDAG-9bh0w4-26004-20260525$/u);
+  const workflowPath = '.github/workflows/nelyon-production-release.yml';
+  const root = realpathSync(repositoryRoot);
+  const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', root, ...args],
+    { encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  if (process.versions.node !== '24.21.0' || env('GITHUB_EVENT_NAME', /^workflow_dispatch$/u) !== 'workflow_dispatch'
+    || env('GITHUB_REF', /^refs\/heads\/main$/u) !== 'refs/heads/main'
+    || env('GITHUB_WORKFLOW_REF', /^.{1,1024}$/u) !== repository + '/' + workflowPath + '@refs/heads/main'
+    || env('INPUT_APPROVED_SHA', shaPattern) !== sha || git('rev-parse', 'HEAD') !== sha
+    || env('INPUT_CONFIRMATION', /^RELEASE_V2_PLAN_ONLY$/u) !== 'RELEASE_V2_PLAN_ONLY') throw new Error('blocked');
+  const material = prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: sha,
+    approvedTreeSha: git('rev-parse', 'HEAD^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+  if (material.releaseId !== releaseId || material.scope.runtimeClosureSha256
+    !== env('PROTECTED_CLOSURE', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
+  const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
+  const policyBytes = boundedRead(path.join(root, '.github', 'nelyon-production-release-policy.json'), 2 * 1024 * 1024);
+  if (sha256Hex(policyBytes) !== material.scope.policySha256
+    || sha256Hex(policyBytes) !== env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
+  const policy = jsonBytes(policyBytes);
+  validatePolicy(policy);
+  const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl, repository, workflowPath,
+    githubToken: env('GITHUB_TOKEN', /^[\x21-\x7e]{1,2048}$/u), apiOrigin: 'https://api.github.com' });
+  const execution = await observer.verifyPersistentPlanRun({ materialInput,
+    runId: env('GITHUB_RUN_ID', /^[1-9][0-9]*$/u), dispatcherId: env('NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u) });
+  const store = createR2B2ReleaseJournalStore({ fetch: fetchImpl,
+    accountId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID', /^[0-9a-f]{32}$/u),
+    bucket: env('NELYON_PRIVATE_AUTHORITY_R2_BUCKET', /^nelyon-b2-release-authority-prod$/u),
+    accessKeyId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID', /^[\x21-\x7e]{1,512}$/u),
+    secretAccessKey: env('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY', /^[\x21-\x7e]{1,512}$/u), timeoutMs: 10_000 });
+  const token = env('SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
+  const localFiles = readApprovedMigrationFiles({ repositoryRoot: root, approvedSha: sha })
+    .filter(file => file.path.startsWith('supabase/migrations/')).map(({ path, bytes }) => ({ path, content: bytes }));
+  const migration = material.manifest.migration;
+  const manifest = { identity: { approved_sha: sha }, resources: { migrations: [
+    { path: migration.path, version: migration.path.split('/').at(-1).slice(0, 14), sha256: migration.sha256 },
+  ] } };
+  async function capturePlan() {
+    const ledger = await captureB2ReleaseMigrationLedger({ token, fetchImpl });
+    if (ledger.count !== policy.baseline.migration_count
+      || ledger.latest?.version + '_' + ledger.latest?.name !== policy.baseline.latest_migration) throw new Error('blocked');
+    return planReadOnlyMigrations({ projectRef: material.scope.projectRef, sourceSha: sha,
+      migrationsEnabled: true, localFiles, remoteRows: ledger.items.map(({ version }) => ({ version })), manifest });
+  }
+  const planDigest = plan => sha256Hex(canonicalJson({ releaseId, materialSha256: material.sha256, plan }));
+  const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent =>
+    intent.stage === 'plan' ? planDigest(await capturePlan()) : null });
+  const reference = await control.readApprovalReference(materialInput);
+  if (reference.environmentId !== env('NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID', /^[1-9][0-9]*$/u)) throw new Error('blocked');
+  const approval = await observer.authenticatePersistentOwnerDecision({ materialInput, ...reference });
+  await control.readActive(approval);
+  const renewal = createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: sha, approvedTreeSha: material.scope.reviewedSourceTreeSha,
+    token, fetchImpl, repository, backupPolicy: policy.supabase.backup });
+  const plan = await capturePlan();
+  const expectedPostStateSha256 = planDigest(plan);
+  const receipt = await control.executeStage(approval, { stage: 'plan', runId: execution.runId,
+    runAttempt: execution.runAttempt, minimumValidityMs: 30_000, expectedPostStateSha256 }, renewal, async () => {
+    if (planDigest(await capturePlan()) !== expectedPostStateSha256) throw new Error('blocked');
+  });
+  if (receipt.stage !== 'plan' || receipt.status !== 'VERIFIED'
+    || receipt.expectedPostStateSha256 !== expectedPostStateSha256) throw new Error('blocked');
+  return Object.freeze({ releaseId, plan, checkpoint: receipt });
 }
 
 export async function executeAuthorityObservation({ invocation, environment, fetchImpl, repositoryRoot,

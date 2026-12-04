@@ -73,7 +73,7 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
       { ...completed, id: 99905, run_id: Number(reviewRun), name: 'Record persistent B2 owner consent' }] }],
     ['/actions/runs/' + reviewRun + '/approvals', [{ user: reviewer, state: 'approved', environments: [environment],
       comment: 'NELYON_RELEASE_V2_APPROVE ' + releaseId }]],
-    ['/git/commits/' + scope.reviewedSourceSha, { sha: scope.reviewedSourceSha, tree: scope.reviewedSourceTreeSha }],
+    ['/git/commits/' + scope.reviewedSourceSha, { sha: scope.reviewedSourceSha, tree: { sha: scope.reviewedSourceTreeSha } }],
   ]);
   const observer = createB2AuthorityIssuanceGithubObserver({ repository: scope.repository, workflowPath: scope.workflowPath,
     apiOrigin: 'https://api.github.com', githubToken: 'disposable-only', fetchImpl: async (url, init) => {
@@ -82,7 +82,7 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
       return value === undefined ? new Response(null, { status: 404 }) : Response.json(value);
     } });
   const approval = await observer.authenticatePersistentOwnerDecision({ materialInput, runId: reviewRun,
-    environmentId, decision: 'approve' });
+    environmentId, decision: 'approve' }).catch(error => { throw new Error('Disposable owner review rejected', { cause: error }); });
   let time = Date.parse('2026-12-01T08:00:00.000Z');
   const now = () => new Date(time).toISOString();
   let revision = 0;
@@ -147,15 +147,16 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
   };
   const open = () => createB2ReleaseConsentControl(store, { now, verifyEffect });
   const first = open();
-  await first.record(approval);
+  await first.record(approval).catch(error => { throw new Error('Disposable journal registration rejected', { cause: error }); });
   let applies = 0;
   const input = (stage, expectedPostStateSha256, runId = '99906') =>
     ({ stage, runId, runAttempt: 1, minimumValidityMs: 30_000, expectedPostStateSha256 });
   const renewal = createB2ReleaseEvidenceRenewal(renewalConfig);
   for (const stage of ['plan', 'gate']) {
     const digest = sha256(stage + releaseId);
-    assert.equal((await first.executeStage(approval, input(stage, digest), renewal,
-      () => hashes.set(stage, digest))).status, 'VERIFIED');
+    const checkpoint = await first.executeStage(approval, input(stage, digest), renewal,
+      () => hashes.set(stage, digest)).catch(error => { throw new Error('Disposable ' + stage + ' rejected', { cause: error }); });
+    assert.equal(checkpoint.status, 'VERIFIED');
   }
   await assert.rejects(first.executeStage(approval, input('migrations', migrationSha), renewal, () => {
     applies++;

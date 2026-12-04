@@ -333,7 +333,7 @@ test('provider configuration is step-scoped only to closed private runtime invoc
         assert.match(owningStep, /authenticatePersistentOwnerDecision[\s\S]*createR2B2ReleaseJournalStore[\s\S]*control\.record\(review\)/u);
         assert.doesNotMatch(owningStep, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|executeB2ProtectedMutation|\bauthority-issue\b/u);
       } else {
-        assert.match(owningStep, /- name: (?:Verify protected R2 runtime access|Issue exact immutable B2 private authority|Resolve protected private authority|Revalidate protected release|Preflight protected release|Stage exact protected B2 recovery source|Verify B2 Admin recovery gate)/);
+        assert.match(owningStep, /- name: (?:Verify exact B2 migration plan with persistent consent|Verify protected R2 runtime access|Issue exact immutable B2 private authority|Resolve protected private authority|Revalidate protected release|Preflight protected release|Stage exact protected B2 recovery source|Verify B2 Admin recovery gate)/);
         assert.match(owningStep, /nelyon-private-authority-cli\.mjs/);
       }
       assert.doesNotMatch(owningStep, /npm ci|build:deployment|supabase\s+(?:db\s+push|functions\s+deploy)|versions (?:upload|deploy)|triggers deploy/);
