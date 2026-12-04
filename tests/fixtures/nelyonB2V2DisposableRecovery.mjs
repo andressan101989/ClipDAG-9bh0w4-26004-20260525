@@ -146,6 +146,8 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
     const inventoryRow = { id, slug: name, version, status: 'ACTIVE', ezbr_sha256: digest,
       verify_jwt: false, import_map: false, entrypoint_path: prefix + entrypoint };
     const output = await captureReviewedB2FunctionReadback({ contract, inventoryRow, token: 'disposable-only',
+      expectedVersion: version,
+      readArchive: async () => ({ bytes: readFileSync(deployedPackage), encoding: 'identity' }),
       fetchImpl: async url => {
         if (!url.pathname.endsWith('/body')) return Response.json(inventoryRow);
         const form = new FormData();

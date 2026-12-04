@@ -30,6 +30,7 @@ const expectedPaths = [
     'tests/nelyonB2AuthorityObservationWorkflow.test.mjs',
   'tests/nelyonB2ConcreteAdapters.test.mjs',
   'tests/nelyonB2ExplicitConnection.test.mjs',
+    'tests/nelyonB2FunctionDeploymentProof.test.mjs',
   'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
     'tests/fixtures/nelyonB2V2DisposableRecovery.mjs',
   'tests/nelyonB2HermeticWorkspace.test.mjs',

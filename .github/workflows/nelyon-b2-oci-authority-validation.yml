@@ -31,6 +31,7 @@ on:
       - tests/nelyonB2AuthorityObservationWorkflow.test.mjs
       - tests/nelyonB2ConcreteAdapters.test.mjs
       - tests/nelyonB2ExplicitConnection.test.mjs
+      - tests/nelyonB2FunctionDeploymentProof.test.mjs
       - tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json
       - tests/fixtures/nelyonB2V2DisposableRecovery.mjs
       - tests/nelyonB2HermeticWorkspace.test.mjs
@@ -92,7 +93,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify V2 owner review, renewal and Edge source readback
         shell: bash
-        run: node --test tests/nelyonB2AuthorityObservation.test.mjs tests/nelyonB2AuthorityObservationWorkflow.test.mjs
+        run: node --test tests/nelyonB2AuthorityObservation.test.mjs tests/nelyonB2AuthorityObservationWorkflow.test.mjs tests/nelyonB2FunctionDeploymentProof.test.mjs
       - name: Run bounded snapshot health regressions
         shell: bash
         run: node --test --test-name-pattern="health|B2 pre capture|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs

@@ -349,8 +349,14 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
   const fetchImpl = options.fetchImpl;
   const token = options.githubToken;
   return Object.freeze({
-    async verifyPersistentPlanRun(input) {
-      exact(input, ['materialInput', 'runId', 'dispatcherId']);
+    async verifyPersistentExecutionRun(input) {
+      exact(input, ['materialInput', 'runId', 'dispatcherId', 'stage']);
+      const { stage } = input;
+      const jobName = new Map([
+        ['plan', 'Plan reviewed B2 material with persistent consent'],
+        ['gate', 'Verify B2 admission with persistent consent'],
+      ]).get(stage);
+      if (!jobName) reject();
       const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
       const runId = positiveIntegerString(input.runId);
       const dispatcherId = positiveIntegerString(input.dispatcherId);
@@ -367,11 +373,28 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
         || run.head_branch !== 'main' || run.head_sha !== scope.reviewedSourceSha
         || run.repository?.full_name !== REPOSITORY || positiveIntegerString(run.actor?.id) !== dispatcherId
         || positiveIntegerString(run.triggering_actor?.id) !== dispatcherId
-        || run.display_title !== 'Nelyon production release | release_v2_plan | ' + releaseId) reject();
+        || run.display_title !== `Nelyon production release | release_v2_${stage} | ${releaseId}`) reject();
       const jobs = await paginate({ fetchImpl, token, url: url + '/jobs', field: 'jobs' });
-      validateJob(jobs, { runId, name: 'Plan reviewed B2 material with persistent consent',
+      validateJob(jobs, { runId, name: jobName,
         approvedSha: scope.reviewedSourceSha, completed: false });
       return Object.freeze({ runId, runAttempt: 1, releaseId });
+    },
+    async readPersistentGateInputs({ runId, environmentName }) {
+      const currentRun = positiveIntegerString(runId);
+      if (environmentName !== 'production') reject();
+      const environmentUrl = `${base}/environments/${environmentName}`;
+      const ownerRun = `${base}/actions/runs/${currentRun}`;
+      const statuses = ['requested', 'queued', 'waiting', 'pending', 'in_progress'];
+      const envelope = items => ({ complete: true, pages: [{ items }] });
+      const [environment, branchPolicies, reviews, ...runs] = await Promise.all([
+        jsonRequest(fetchImpl, token, environmentUrl),
+        paginate({ fetchImpl, token, url: `${environmentUrl}/deployment-branch-policies`, field: 'branch_policies' }),
+        jsonRequest(fetchImpl, token, ownerRun + '/approvals', true),
+        ...statuses.map(status => paginate({ fetchImpl, token,
+          url: `${base}/actions/workflows/nelyon-production-release.yml/runs?status=${status}`, field: 'workflow_runs' })),
+      ]);
+      return { environment, branchPolicies: envelope(branchPolicies), runs: envelope(runs.flat()),
+        approvals: { ...envelope(reviews), sourceRunId: currentRun, sourceRunAttempt: 1 } };
     },
     async authenticatePersistentOwnerDecision(input) {
       const keys = ['materialInput', 'runId', 'environmentId', 'decision'];

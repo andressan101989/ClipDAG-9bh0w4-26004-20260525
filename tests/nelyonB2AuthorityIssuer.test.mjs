@@ -23,6 +23,7 @@ import {
   verifyB2ApprovedDescriptorRenewalBoundary,
 } from '../scripts/nelyon-private-authority-issuer.mjs';
 import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
+import * as authorityCli from '../scripts/nelyon-private-authority-cli.mjs';
 import { createR2PrivateAuthorityPublisher } from '../scripts/nelyon-private-authority-provider.mjs';
 import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
 
@@ -140,12 +141,14 @@ test('persistent consent requires the exact protected review and remains revocab
       } });
   }
   const input = { materialInput, runId, environmentId: '713', decision: 'approve' };
-  const planRun = { materialInput, runId: '9021', dispatcherId: '913' };
-  assert.deepEqual(await observer().verifyPersistentPlanRun(planRun), { runId: '9021', runAttempt: 1, releaseId });
-  await assert.rejects(observer({ mainProtected: false }).verifyPersistentPlanRun(planRun));
-  await assert.rejects(observer({ currentMain: TREE }).verifyPersistentPlanRun(planRun));
-  await assert.rejects(observer().verifyPersistentPlanRun({ ...planRun, dispatcherId: '914' }));
-  await assert.rejects(observer({ actorId: OWNER_ID }).verifyPersistentPlanRun({ ...planRun, dispatcherId: String(OWNER_ID) }));
+  const planRun = { materialInput, runId: '9021', dispatcherId: '913', stage: 'plan' };
+  assert.deepEqual(await observer().verifyPersistentExecutionRun(planRun), { runId: '9021', runAttempt: 1, releaseId });
+  await assert.rejects(observer({ mainProtected: false }).verifyPersistentExecutionRun(planRun));
+  await assert.rejects(observer({ currentMain: TREE }).verifyPersistentExecutionRun(planRun));
+  await assert.rejects(observer().verifyPersistentExecutionRun({ ...planRun, dispatcherId: '914' }));
+  await assert.rejects(observer().verifyPersistentExecutionRun({ ...planRun, stage: 'gate' }));
+  await assert.rejects(observer().verifyPersistentExecutionRun({ ...planRun, stage: 'migrations' }));
+  await assert.rejects(observer({ actorId: OWNER_ID }).verifyPersistentExecutionRun({ ...planRun, dispatcherId: String(OWNER_ID) }));
   const authenticated = await observer().authenticatePersistentOwnerDecision(input);
   await assert.rejects(observer().authenticatePersistentOwnerDecision({ ...input, dispatcherId: '914' }));
   await assert.rejects(observer({ actorId: 915 })
@@ -224,6 +227,55 @@ test('persistent consent requires the exact protected review and remains revocab
     },
   });
   const evidence = await captures.current(10_000);
+  const artifactStore = new Map();
+  let savedHead = { etag: `"${'0'.repeat(32)}"`, bytes: genesis, sha256: hash(genesis) };
+  let savedRevision = 0;
+  const persistentStore = {
+    readHead: async () => savedHead,
+    compareAndSwap: async (etag, bytes) => {
+      if (etag !== savedHead.etag) return null;
+      savedHead = { etag: `"${String(++savedRevision).padStart(32, '0')}"`, bytes: Buffer.from(bytes), sha256: hash(bytes) };
+      return savedHead;
+    },
+  };
+  await issuerModule.createB2ReleaseConsentControl(persistentStore).record(reauthenticated);
+  const durablePlan = Object.freeze({ pending_files: ['supabase/migrations/20261108061946_b2.sql'] });
+  let planCaptures = 0;
+  let archiveWrites = 0;
+  const planOptions = {
+    material: { releaseId, sha256: grant.materialSha256 },
+    approval: reauthenticated, execution: { runId: '9901', runAttempt: 1 },
+    store: persistentStore, renewal: captures,
+    capturePlan: async () => { planCaptures += 1; return durablePlan; },
+    archive: {
+      getBySha256: async sha => Buffer.from(artifactStore.get(sha)),
+      publishBySha256: async (sha, bytes) => {
+        archiveWrites += 1;
+        artifactStore.set(sha, Buffer.from(bytes));
+        throw new Error('artifact acknowledgement lost');
+      },
+    },
+  };
+  await assert.rejects(authorityCli.executeB2PersistentPlanCheckpoint(planOptions), /artifact acknowledgement lost/u);
+  const resumedOptions = { ...planOptions, execution: { runId: '9909', runAttempt: 1 },
+    capturePlan: async () => assert.fail('historical plan cannot read the post-migration ledger') };
+  const durable = await authorityCli.executeB2PersistentPlanCheckpoint(resumedOptions);
+  assert.equal(durable.checkpoint.status, 'VERIFIED');
+  assert.deepEqual(durable.plan, durablePlan);
+  assert.equal(planCaptures, 2, 'check the plan at admission and before publication');
+  assert.equal(archiveWrites, 1);
+  const gate = { environmentId: '19', baseline: 'confirmed' };
+  const gateRun = { runId: '9910', runAttempt: 1 };
+  const checkedGate = await authorityCli.executeB2PersistentGateCheckpoint({ ...resumedOptions, execution: gateRun,
+    inspectGate: async () => gate, archive: { ...planOptions.archive, publishBySha256: async (sha, bytes) => {
+      artifactStore.set(sha, Buffer.from(bytes));
+    } } });
+  assert.equal(checkedGate.checkpoint.status, 'VERIFIED');
+  assert.equal(checkedGate.checkpoint.stage, 'gate');
+  assert.equal(checkedGate.gate.planSha256, durable.checkpoint.expectedPostStateSha256);
+  assert.ok(checkedGate.checkpoint.fence > durable.checkpoint.fence);
+  artifactStore.set(durable.checkpoint.expectedPostStateSha256, Buffer.from('{}\n'));
+  await assert.rejects(authorityCli.executeB2PersistentPlanCheckpoint(resumedOptions));
   let observedEffect = null;
   let effectReads = 0;
   const verifyEffect = async intent => {

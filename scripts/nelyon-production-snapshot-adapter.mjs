@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { get as httpsGet } from 'node:https';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { publicAuthorityReceipt, assertAuthorityReceiptMatch } from './nelyon-release-authority-context.mjs';
@@ -6584,24 +6585,60 @@ async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expe
   }
 }
 
+/** HTTP fetch decodes Brotli. Keep the management API's encoded body for the EZBR digest. */
+export async function readB2EdgeArchive({ token, projectRef, name }) {
+  const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed');
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
+    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '') || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '')) reject();
+  const url = new URL(`/v1/projects/${projectRef}/functions/${name}/body`, API_ORIGIN);
+  let response;
+  const chunks = [];
+  try {
+    response = await new Promise((resolve, rejectRequest) => {
+      httpsGet(url, { signal: AbortSignal.timeout(GET_TIMEOUT_MS), headers: { accept: '*/*',
+        'accept-encoding': 'br, identity', authorization: `Bearer ${token}` } }, resolve).once('error', rejectRequest);
+    });
+    const encoding = response.headers['content-encoding'] ?? 'identity';
+    if (response.statusCode !== 200 || !['br', 'identity'].includes(encoding)) reject();
+    let length = 0;
+    for await (const chunk of response) {
+      chunks.push(chunk);
+      length += chunk.length;
+      if (length > MAX_RESPONSE_BYTES || chunks.length > 2048) reject();
+    }
+    if (length < 5) reject();
+    return { bytes: Buffer.concat(chunks, length), encoding };
+  } catch {
+    reject();
+  } finally {
+    for (const chunk of chunks) chunk.fill(0);
+    response?.destroy();
+  }
+}
+
 /** Read a candidate recovery effect without invoking a function or returning its source. */
-export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow }) {
+export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow,
+  projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive }) {
   const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function readback differs from the reviewed deployment');
   const { name, entrypoint, import_map, source_files, source_sha256, verify_jwt } = contract;
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function'
+    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '')
     || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '') || typeof verify_jwt !== 'boolean'
+    || (expectedVersion === undefined ? readArchive !== undefined
+      : (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1 || typeof readArchive !== 'function'))
     || !Array.isArray(source_files) || source_files.length < 1 || source_files.length > 256
     || sha256(canonicalJson({ entrypoint, import_map, source_files })) !== source_sha256) reject();
   const inventory = normalizeFunctions([inventoryRow]).items[0];
-  if (inventory.slug !== name || inventory.verify_jwt !== verify_jwt) reject();
-  const path = `/v1/projects/${PRODUCTION_PROJECT_REF}/functions/${name}`;
+  if (inventory.slug !== name || inventory.verify_jwt !== verify_jwt
+    || (expectedVersion !== undefined && inventory.version !== expectedVersion)) reject();
+  const path = `/v1/projects/${projectRef}/functions/${name}`;
   const read = (suffix, edgeSource = false) => fixedRequest({ fetchImpl, token, path: `${path}${suffix}`,
     label: 'Edge function readback', expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, edgeSource, sensitive: true });
 
   function checkedMetadata(row) {
     if (!row || typeof row.id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(row.id)
       || canonicalJson(normalizeFunctions([row]).items[0]) !== canonicalJson(inventory)) reject();
-    const prefix = `/tmp/user_fn_${PRODUCTION_PROJECT_REF}_${row.id}_${row.version}/`;
+    const prefix = `/tmp/user_fn_${projectRef}_${row.id}_${row.version}/`;
     function sourcePath(value, requireDeploymentPrefix = false) {
       if (typeof value !== 'string' || value.length > 1024 || /[\\%?#]/u.test(value)
         || value.split('/').some(segment => segment === '.' || segment === '..')) reject();
@@ -6637,7 +6674,21 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
       bytes.fill(0);
     }
   }
-  if (expected.size !== 0 || checkedMetadata((await read('')).body).id !== before.id) reject();
+  if (expected.size !== 0) reject();
+  if (readArchive) {
+    const { bytes, encoding } = await readArchive({ token, projectRef, name });
+    if (!Buffer.isBuffer(bytes)) reject();
+    try {
+      const digest = createHash('sha256');
+      if (encoding === 'br') digest.update('EZBR');
+      else if (encoding !== 'identity' || bytes.subarray(0, 4).toString() !== 'EZBR') reject();
+      if (bytes.length < 5 || bytes.length > MAX_RESPONSE_BYTES
+        || digest.update(bytes).digest('hex') !== inventory.ezbr_sha256) reject();
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  if (checkedMetadata((await read('')).body).id !== before.id) reject();
   return Object.freeze({ name, version: inventory.version, verifyJwt: verify_jwt, sourceSha256: source_sha256,
     providerPackageSha256: inventory.ezbr_sha256 });
 }

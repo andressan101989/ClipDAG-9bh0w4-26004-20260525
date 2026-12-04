@@ -273,6 +273,18 @@ test('V2 recovery verifies real Edge source bytes and metadata rather than trust
   }
   await assert.rejects(read(transport({ ending: { ...metadata, ezbr_sha256: 'b'.repeat(64) } })));
   await assert.rejects(read(transport(), { ...contract, source_sha256: 'c'.repeat(64) }));
+  const archive = Buffer.from('EZBR fixture archive');
+  const checkedRow = { ...metadata, ezbr_sha256: sha(archive) };
+  const metadataAndSource = transport({ ending: checkedRow });
+  const readback = (version, bytes, encoding = 'identity') => captureReviewedB2FunctionReadback({ token: 'synthetic-only',
+    fetchImpl: async (url, init) => url.pathname.endsWith('/body') ? metadataAndSource(url, init) : response(checkedRow),
+    contract, inventoryRow: checkedRow, expectedVersion: version,
+    readArchive: async () => ({ bytes: Buffer.from(bytes), encoding }) });
+  assert.equal((await readback(1, archive)).providerPackageSha256, checkedRow.ezbr_sha256);
+  assert.equal((await readback(1, archive.subarray(4), 'br')).providerPackageSha256, checkedRow.ezbr_sha256);
+  await assert.rejects(() => readback(2, archive), /INVALID_EDGE_SOURCE/u);
+  await assert.rejects(() => readback(1, Buffer.from('EZBR divergent archive')), /INVALID_EDGE_SOURCE/u);
+  await assert.rejects(() => readback(1, Buffer.from('ESZIP2.3 decompressed archive'), 'br'), /INVALID_EDGE_SOURCE/u);
 });
 
 test('authority observation ignores unrelated secret rotation and zeroes an injected nonce buffer', async () => {

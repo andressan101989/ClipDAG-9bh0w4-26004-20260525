@@ -90,6 +90,8 @@ test('V2 registration authenticates an already completed review and cannot enter
   const plan = job('plan', 'private-authority-check');
   assert.match(plan, /inputs\.mode != 'release_v2_record'/u);
   assert.match(plan, /inputs\.mode != 'release_v2_plan'/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_gate'/u);
+  assert.match(controlledPlan, /executeProtectedB2PersistentGate/u);
 });
 
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {
