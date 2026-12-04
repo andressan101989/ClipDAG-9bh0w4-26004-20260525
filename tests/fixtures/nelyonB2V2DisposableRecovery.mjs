@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { createB2AuthorityIssuanceGithubObserver, createB2ReleaseConsentControl } from '../../scripts/nelyon-private-authority-issuer.mjs';
 import { captureReviewedB2FunctionReadback, createB2ReleaseEvidenceRenewal } from '../../scripts/nelyon-production-snapshot-adapter.mjs';
@@ -21,7 +21,8 @@ function compilePackage({ read, docker, scratch }) {
     writeFileSync(join(sourceRoot, path), read('supabase/functions/' + path));
   }
   mkdirSync(outputRoot);
-  const command = ['run', '--rm', '--platform=linux/amd64',
+  const command = ['run', '--rm', '--platform=linux/amd64', '--workdir', '/reviewed',
+    '--user', `${process.getuid()}:${process.getgid()}`, '--env', 'HOME=/proof', '--env', 'DENO_DIR=/proof/deno-cache',
     '--mount', `type=bind,src=${sourceRoot},dst=/reviewed,readonly`,
     '--mount', `type=bind,src=${outputRoot},dst=/proof`];
   docker([...command, runtime, 'bundle', '--entrypoint', '/reviewed/ai-handoff/index.ts', '--output', '/proof/edge.eszip']);
@@ -38,11 +39,12 @@ function compilePackage({ read, docker, scratch }) {
   docker([...command, '--network=none', runtime, 'unbundle', '--eszip', '/proof/recovered.eszip', '--output', '/proof/unpacked']);
   const unpacked = join(outputRoot, 'unpacked');
   const extracted = readdirSync(unpacked, { recursive: true, withFileTypes: true })
-    .filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
+    .filter(entry => entry.isFile()).map(entry => relative(unpacked, join(entry.parentPath, entry.name)));
   const files = paths.map(path => {
-    const matches = extracted.filter(file => file.replaceAll('\\', '/').endsWith('/' + path));
-    assert.equal(matches.length, 1, 'real ESZIP must contain exactly one reviewed ' + path);
-    const bytes = readFileSync(matches[0]);
+    const matches = extracted.filter(file => file === path || file === 'reviewed/' + path);
+    assert.equal(matches.length, 1,
+      'real ESZIP must contain exactly one reviewed ' + path + ' (reported paths: ' + extracted.slice(0, 12).join(', ') + ')');
+    const bytes = readFileSync(join(unpacked, matches[0]));
     assert.equal(sha256(bytes), sha256(read('supabase/functions/' + path)));
     return { path: 'supabase/functions/' + path, bytes };
   });
