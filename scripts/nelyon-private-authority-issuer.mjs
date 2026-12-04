@@ -806,10 +806,12 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       await writeRow(current, state, { ...row, checkpoints: row.checkpoints.slice(0, -1) });
       return true;
     },
-    async executeStage(capability, input, renewal, effect) {
+    async executeStage(capability, input, renewal, effect, prepareReadinessReceipt) {
       exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256']);
       if (!verifyEffect || typeof renewal?.current !== 'function' || typeof effect !== 'function'
-        || types.isProxy(effect)) reject();
+        || types.isProxy(effect)
+        || (prepareReadinessReceipt !== undefined && (!['plan', 'gate'].includes(input.stage)
+          || typeof prepareReadinessReceipt !== 'function' || types.isProxy(prepareReadinessReceipt)))) reject();
       const { row, scope } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
       const checkpoint = row.checkpoints.find(item => item.stage === input.stage);
       if (checkpoint) {
@@ -825,6 +827,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       if (row.status !== 'OPEN') reject();
       const evidence = await renewal.current(input.minimumValidityMs);
       const permit = await control.admit(capability, { ...input, evidence });
+      if (prepareReadinessReceipt) await prepareReadinessReceipt(permit);
       await control.dispatch(permit, effect);
       return control.reconcile(capability, permit);
     },

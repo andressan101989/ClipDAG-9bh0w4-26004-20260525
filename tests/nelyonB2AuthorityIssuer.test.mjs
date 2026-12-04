@@ -248,7 +248,10 @@ test('persistent consent requires the exact protected review and remains revocab
     store: persistentStore, renewal: captures,
     capturePlan: async () => { planCaptures += 1; return durablePlan; },
     archive: {
-      getBySha256: async sha => Buffer.from(artifactStore.get(sha)),
+      getBySha256: async sha => {
+        if (!artifactStore.has(sha)) throw Object.assign(new Error('unavailable'), { code: 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE' });
+        return Buffer.from(artifactStore.get(sha));
+      },
       publishBySha256: async (sha, bytes) => {
         archiveWrites += 1;
         artifactStore.set(sha, Buffer.from(bytes));
@@ -257,19 +260,28 @@ test('persistent consent requires the exact protected review and remains revocab
     },
   };
   await assert.rejects(authorityCli.executeB2PersistentPlanCheckpoint(planOptions), /artifact acknowledgement lost/u);
-  const resumedOptions = { ...planOptions, execution: { runId: '9909', runAttempt: 1 },
-    capturePlan: async () => assert.fail('historical plan cannot read the post-migration ledger') };
-  const durable = await authorityCli.executeB2PersistentPlanCheckpoint(resumedOptions);
+  const restarted = { ...planOptions, execution: { runId: '9909', runAttempt: 1 } };
+  const durable = await authorityCli.executeB2PersistentPlanCheckpoint(restarted);
   assert.equal(durable.checkpoint.status, 'VERIFIED');
   assert.deepEqual(durable.plan, durablePlan);
-  assert.equal(planCaptures, 2, 'check the plan at admission and before publication');
+  const resumedOptions = { ...restarted,
+    capturePlan: async () => assert.fail('historical plan cannot read the post-migration ledger') };
+  assert.deepEqual((await authorityCli.executeB2PersistentPlanCheckpoint(resumedOptions)).plan, durablePlan);
+  assert.equal(planCaptures, 3, 'validate the pending evidence once again before it is dispatched');
   assert.equal(archiveWrites, 1);
   const gate = { environmentId: '19', baseline: 'confirmed' };
   const gateRun = { runId: '9910', runAttempt: 1 };
-  const checkedGate = await authorityCli.executeB2PersistentGateCheckpoint({ ...resumedOptions, execution: gateRun,
+  const gateOptions = { ...resumedOptions, execution: gateRun,
     inspectGate: async () => gate, archive: { ...planOptions.archive, publishBySha256: async (sha, bytes) => {
       artifactStore.set(sha, Buffer.from(bytes));
-    } } });
+    } } };
+  await assert.rejects(authorityCli.executeB2PersistentGateCheckpoint({ ...gateOptions,
+    archive: { ...gateOptions.archive, publishBySha256: async () => { throw new Error('lost before archive write'); } } }),
+  /lost before archive write/u);
+  const stalled = (await issuerModule.createB2ReleaseConsentControl(persistentStore).readActive(reauthenticated)).checkpoints.at(-1);
+  assert.equal(stalled.stage, 'gate');
+  assert.equal(stalled.dispatchedAt, null);
+  const checkedGate = await authorityCli.executeB2PersistentGateCheckpoint(gateOptions);
   assert.equal(checkedGate.checkpoint.status, 'VERIFIED');
   assert.equal(checkedGate.checkpoint.stage, 'gate');
   assert.equal(checkedGate.gate.planSha256, durable.checkpoint.expectedPostStateSha256);

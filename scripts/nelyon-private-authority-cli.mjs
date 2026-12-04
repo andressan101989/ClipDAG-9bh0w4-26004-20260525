@@ -1433,14 +1433,25 @@ async function executeB2PersistentCheckpoint({ stage, material, capture, store, 
     input = Object.freeze({ plan: await readEvidence('plan', planProof.expectedPostStateSha256),
       planSha256: planProof.expectedPostStateSha256 });
   }
-  const prior = active.checkpoints.find(item => item.stage === stage && item.dispatchedAt !== null);
-  const value = prior ? await readEvidence(stage, prior.expectedPostStateSha256) : await capture(input);
+  const prior = active.checkpoints.find(item => item.stage === stage);
+  let archived = null;
+  if (prior) {
+    try {
+      archived = await readEvidence(stage, prior.expectedPostStateSha256);
+    } catch (error) {
+      if (prior.dispatchedAt !== null || error?.code !== 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE') throw error;
+    }
+  }
+  const value = archived ?? await capture(input);
   const bytes = checkpointBytes(stage, value);
   const expectedPostStateSha256 = sha256Hex(bytes);
   const receipt = await control.executeStage(approval, { stage, runId: execution.runId,
-    runAttempt: execution.runAttempt, minimumValidityMs: 30_000, expectedPostStateSha256 }, renewal, async () => {
+    runAttempt: execution.runAttempt, minimumValidityMs: 30_000, expectedPostStateSha256 }, renewal, () => {}, async permit => {
     if (!checkpointBytes(stage, await capture(input)).equals(bytes)) throw new Error('blocked');
-    await archive.publishBySha256(expectedPostStateSha256, bytes);
+    const reservation = (await control.readActive(approval)).checkpoints.at(-1);
+    if (!reservation || reservation.intentId !== permit.intentId || reservation.fence !== permit.fence
+      || reservation.dispatchedAt !== null) throw new Error('blocked');
+    if (archived === null) await archive.publishBySha256(expectedPostStateSha256, bytes);
   });
   if (receipt.stage !== stage || receipt.status !== 'VERIFIED'
     || receipt.expectedPostStateSha256 !== expectedPostStateSha256) throw new Error('blocked');
