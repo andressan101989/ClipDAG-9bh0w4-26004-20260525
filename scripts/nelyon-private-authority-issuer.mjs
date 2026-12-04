@@ -11,6 +11,7 @@ import {
   canonicalJson,
   parseB2ReleaseDescriptor,
   parseFunctionConfig,
+  validatePolicy,
 } from './nelyon-production-release.mjs';
 import { verifyB2AuthorityObservation } from './nelyon-production-snapshot-adapter.mjs';
 import {
@@ -32,6 +33,8 @@ import { readR2PrivateAuthorityPublisherDiagnostic } from './nelyon-private-auth
 const REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
 const WORKFLOW = '.github/workflows/nelyon-production-release.yml';
 const OWNER = 'andressan101989';
+const B2_PROJECT = 'aewwdlvbwpczqyvkwvvj';
+const OWNER_CONSENT_ENVIRONMENT = 'nelyon-release-owner-consent';
 const API_ORIGIN = 'https://api.github.com';
 const DESCRIPTOR_PATH = '.github/nelyon-web-control-centers-b2-release-descriptor.json';
 export const B2_AUTHORITY_INTEGRATION_BASE_SHA = '109395035d13ba3db8d338dc3b2524191defe873';
@@ -46,6 +49,7 @@ const OWNER_APPROVAL_READ_ATTEMPTS = 3;
 const OWNER_APPROVAL_READ_DELAY_MS = 250;
 const observationCapabilities = new WeakMap();
 const approvalCapabilities = new WeakMap();
+const persistentDecisionCapabilities = new WeakMap();
 const preparationCapabilities = new WeakMap();
 const issuanceCapabilities = new WeakMap();
 const issuanceDiagnostics = new WeakMap();
@@ -136,7 +140,7 @@ function uniqueJsonKeys(source) {
   if (stack.length !== 0) reject();
 }
 
-function parseJson(bytes) {
+function parseJson(bytes, array = false) {
   if (!Buffer.isBuffer(bytes) || bytes.length < 2 || bytes.length > MAX_JSON_BYTES) reject();
   let source;
   try { source = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { reject(); }
@@ -144,7 +148,7 @@ function parseJson(bytes) {
   uniqueJsonKeys(source);
   let value;
   try { value = JSON.parse(source); } catch { reject(); }
-  return plain(value);
+  return plain(value, array);
 }
 
 async function responseBytes(response, maximum) {
@@ -168,8 +172,8 @@ async function request(fetchImpl, token, url, maximum, accept) {
   return responseBytes(response, maximum);
 }
 
-async function jsonRequest(fetchImpl, token, url) {
-  return parseJson(await request(fetchImpl, token, url, MAX_JSON_BYTES, 'application/vnd.github+json'));
+async function jsonRequest(fetchImpl, token, url, array = false) {
+  return parseJson(await request(fetchImpl, token, url, MAX_JSON_BYTES, 'application/vnd.github+json'), array);
 }
 
 async function paginate({ fetchImpl, token, url, field }) {
@@ -313,6 +317,28 @@ export function computeB2AuthorityPreissuance(value) {
   return Object.freeze({ contract, preissuanceSha256: digest(canonicalBytes(contract)) });
 }
 
+/** Public identity of the reviewed material. It authenticates no owner decision
+ * and carries no provider or workflow evidence. Canonical bytes end in one LF. */
+export function computeB2ReleaseMaterialScope(value) {
+  exact(value, ['repository', 'workflowPath', 'environment', 'projectRef', 'reviewedSourceSha',
+    'reviewedSourceTreeSha', 'integrationBaseSha', 'baselineSha', 'publicContractSha256',
+    'manifestSha256', 'policySha256', 'runtimeClosureSha256']);
+  if (value.repository !== REPOSITORY || value.workflowPath !== WORKFLOW || value.environment !== 'production'
+    || value.projectRef !== B2_PROJECT || value.integrationBaseSha !== B2_AUTHORITY_INTEGRATION_BASE_SHA
+    || [value.reviewedSourceSha, value.reviewedSourceTreeSha, value.baselineSha]
+      .some(item => typeof item !== 'string' || !SHA40.test(item))
+    || [value.publicContractSha256, value.manifestSha256, value.policySha256, value.runtimeClosureSha256]
+      .some(item => typeof item !== 'string' || !HEX64.test(item))) reject();
+  const scope = Object.freeze({ schemaVersion: 2, kind: 'nelyon-b2-release-material',
+    owner: OWNER, branch: 'refs/heads/main', ...value,
+    operations: Object.freeze(['observe', 'issue-technical-authority', 'plan', 'gate',
+      'apply-reviewed-migration', 'deploy-reviewed-functions', 'verify-reviewed-cron',
+      'reconcile-and-resume', 'postcheck', 'promote-verified-baseline']),
+  });
+  const sha256 = digest(Buffer.from(canonicalJson(scope), 'utf8'));
+  return Object.freeze({ scope, sha256, releaseId: `nelyon-b2-v2-${sha256}` });
+}
+
 export function createB2AuthorityIssuanceGithubObserver(options) {
   exact(options, ['fetchImpl', 'githubToken', 'repository', 'workflowPath', 'apiOrigin']);
   if (typeof options.fetchImpl !== 'function' || types.isProxy(options.fetchImpl)
@@ -323,6 +349,79 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
   const fetchImpl = options.fetchImpl;
   const token = options.githubToken;
   return Object.freeze({
+    async authenticatePersistentOwnerDecision(input) {
+      exact(input, ['materialInput', 'runId', 'environmentId', 'decision']);
+      const { scope, releaseId, sha256 } = computeB2ReleaseMaterialScope(input.materialInput);
+      const runId = positiveIntegerString(input.runId);
+      const environmentId = positiveIntegerString(input.environmentId);
+      if (!['approve', 'revoke'].includes(input.decision)) reject();
+      const owner = plain((await jsonRequest(fetchImpl, token, base)).owner);
+      if (owner.login !== OWNER) reject();
+      const ownerId = positiveIntegerString(owner.id);
+      const environmentUrl = `${base}/environments/${OWNER_CONSENT_ENVIRONMENT}`;
+      const environment = plain(await jsonRequest(fetchImpl, token, environmentUrl));
+      const rules = plain(environment.protection_rules, true);
+      const reviewerRules = rules.filter(rule => rule?.type === 'required_reviewers');
+      const reviewerRule = reviewerRules[0];
+      if (positiveIntegerString(environment.id) !== environmentId || environment.name !== OWNER_CONSENT_ENVIRONMENT
+        || environment.can_admins_bypass !== false
+        || environment.deployment_branch_policy?.protected_branches !== false
+        || environment.deployment_branch_policy?.custom_branch_policies !== true
+        || reviewerRules.length !== 1 || reviewerRule.prevent_self_review !== true
+        || rules.some(rule => !['required_reviewers', 'branch_policy'].includes(rule?.type))
+        || !Array.isArray(reviewerRule.reviewers) || reviewerRule.reviewers.length !== 1
+        || reviewerRule.reviewers[0]?.type !== 'User'
+        || reviewerRule.reviewers[0]?.reviewer?.login !== OWNER
+        || positiveIntegerString(reviewerRule.reviewers[0]?.reviewer?.id) !== ownerId) reject();
+      const branches = await paginate({ fetchImpl, token, url: `${environmentUrl}/deployment-branch-policies`,
+        field: 'branch_policies' });
+      if (branches.length !== 1 || branches[0]?.type !== 'branch' || branches[0]?.name !== 'main') reject();
+
+      // Review history is addressed by run, so reruns cannot be used for registration.
+      const runUrl = `${base}/actions/runs/${runId}`;
+      const run = plain(await jsonRequest(fetchImpl, token, runUrl));
+      const actorId = positiveIntegerString(run.actor?.id);
+      const triggeringActorId = positiveIntegerString(run.triggering_actor?.id);
+      let decisionSourceSha = scope.reviewedSourceSha;
+      if (input.decision === 'revoke') {
+        const main = await jsonRequest(fetchImpl, token, `${base}/git/ref/heads/main`);
+        if (main.ref !== 'refs/heads/main' || main.object?.type !== 'commit'
+          || typeof main.object.sha !== 'string' || !SHA40.test(main.object.sha)
+          || typeof run.head_sha !== 'string' || !SHA40.test(run.head_sha)) reject();
+        decisionSourceSha = run.head_sha;
+        if (decisionSourceSha !== main.object.sha) {
+          const comparison = await jsonRequest(fetchImpl, token,
+            `${base}/compare/${decisionSourceSha}...${main.object.sha}`);
+          if (comparison.status !== 'ahead' || comparison.merge_base_commit?.sha !== decisionSourceSha) reject();
+        }
+      }
+      if (positiveIntegerString(run.id) !== runId || run.run_attempt !== 1 || run.event !== 'workflow_dispatch'
+        || run.head_branch !== 'main' || run.head_sha !== decisionSourceSha
+        || run.path !== WORKFLOW || run.repository?.full_name !== REPOSITORY
+        || actorId !== triggeringActorId || actorId === ownerId
+        || run.status !== 'completed' || run.conclusion !== 'success'
+        || run.display_title !== `Nelyon B2 consent | ${input.decision} | ${releaseId}`) reject();
+      const commit = await jsonRequest(fetchImpl, token, `${base}/git/commits/${scope.reviewedSourceSha}`);
+      if (commit.sha !== scope.reviewedSourceSha || commit.tree?.sha !== scope.reviewedSourceTreeSha) reject();
+      const jobs = await paginate({ fetchImpl, token, url: `${runUrl}/attempts/1/jobs`, field: 'jobs' });
+      const jobId = validateJob(jobs, { runId, name: 'Record persistent B2 owner consent',
+        approvedSha: decisionSourceSha, completed: true });
+      const reviews = await jsonRequest(fetchImpl, token, `${runUrl}/approvals`, true);
+      const record = reviews[0];
+      if (reviews.length !== 1 || record?.state !== 'approved'
+        || record?.comment !== `NELYON_RELEASE_V2_${input.decision.toUpperCase()} ${releaseId}`
+        || record?.user?.login !== OWNER || positiveIntegerString(record?.user?.id) !== ownerId
+        || !Array.isArray(record.environments) || record.environments.length !== 1
+        || record.environments[0]?.name !== OWNER_CONSENT_ENVIRONMENT
+        || positiveIntegerString(record.environments[0]?.id) !== environmentId) reject();
+      const decision = Object.freeze({ schemaVersion: 2, kind: 'nelyon-b2-persistent-owner-decision',
+        decision: input.decision, releaseId, materialSha256: sha256, environmentId, runId, runAttempt: 1, jobId,
+        decisionSourceSha, recordedAt: githubTime(run.updated_at), reviewer: Object.freeze({ login: OWNER, id: ownerId }) });
+      const capability = Object.freeze({ schemaVersion: 2, result: 'AUTHENTICATED_PERSISTENT_OWNER_DECISION' });
+      persistentDecisionCapabilities.set(capability, decision);
+      return capability;
+    },
+
     async authenticateObservation(input) {
       exact(input, ['runId', 'runAttempt', 'approvedSha', 'approvedTreeSha', 'expectedObservationSha256']);
       const runId = positiveIntegerString(input.runId);
@@ -433,6 +532,85 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
         releaseId: input.releaseId, preissuanceSha256: input.preissuanceSha256,
         observationCapability: input.observation }));
       return capability;
+    },
+  });
+}
+
+export function readTrustedB2PersistentOwnerDecision(capability) {
+  return capabilityState(persistentDecisionCapabilities, capability);
+}
+
+const MATERIAL_RELEASE_ID = /^nelyon-b2-v2-([0-9a-f]{64})$/u;
+
+function consentHeadState(snapshot) {
+  exact(snapshot, ['bytes', 'sha256', 'etag']);
+  if (!Buffer.isBuffer(snapshot.bytes) || typeof snapshot.sha256 !== 'string'
+    || digest(snapshot.bytes) !== snapshot.sha256 || typeof snapshot.etag !== 'string'
+    || !/^"[0-9a-f]{32}"$/u.test(snapshot.etag)) reject();
+  const state = parseJson(snapshot.bytes);
+  exact(state, ['schemaVersion', 'revision', 'consents']);
+  if (state.schemaVersion !== 2 || !Number.isSafeInteger(state.revision) || state.revision < 0
+    || !Array.isArray(state.consents) || (state.revision === 0) !== (state.consents.length === 0)
+    || state.consents.length > state.revision
+    || !Buffer.from(canonicalJson(state), 'utf8').equals(snapshot.bytes)) reject();
+  const ids = new Set();
+  let open = 0;
+  for (const row of state.consents) {
+    exact(row, ['releaseId', 'materialSha256', 'status', 'reviewerId', 'approvalSha256', 'revocationSha256']);
+    if (typeof row.releaseId !== 'string' || typeof row.materialSha256 !== 'string'
+      || !MATERIAL_RELEASE_ID.test(row.releaseId) || row.releaseId !== `nelyon-b2-v2-${row.materialSha256}`
+      || ids.has(row.releaseId) || typeof row.reviewerId !== 'string'
+      || positiveIntegerString(row.reviewerId) !== row.reviewerId
+      || (row.approvalSha256 !== null && (typeof row.approvalSha256 !== 'string' || !HEX64.test(row.approvalSha256)))) reject();
+    if (row.status === 'OPEN') {
+      if (row.approvalSha256 === null || row.revocationSha256 !== null || ++open !== 1) reject();
+    } else if (row.status !== 'REVOKED' || typeof row.revocationSha256 !== 'string'
+      || !HEX64.test(row.revocationSha256)) reject();
+    ids.add(row.releaseId);
+  }
+  return state;
+}
+
+/** Stores control decisions, never technical evidence or provider credentials. */
+export function createB2ReleaseConsentControl(store) {
+  exact(store, ['readHead', 'compareAndSwap']);
+  if ([store.readHead, store.compareAndSwap].some(value => typeof value !== 'function' || types.isProxy(value))) reject();
+  const { readHead, compareAndSwap } = store;
+  return Object.freeze({
+    async readActive(capability) {
+      const decision = readTrustedB2PersistentOwnerDecision(capability);
+      if (decision.decision !== 'approve') reject();
+      const state = consentHeadState(await readHead());
+      const row = state.consents.find(item => item.releaseId === decision.releaseId && item.status === 'OPEN');
+      if (!row || row.reviewerId !== decision.reviewer.id
+        || row.approvalSha256 !== digest(Buffer.from(canonicalJson(decision), 'utf8'))) reject();
+      return Object.freeze(row);
+    },
+    async record(capability) {
+      const decision = readTrustedB2PersistentOwnerDecision(capability);
+      const current = await readHead();
+      const state = consentHeadState(current);
+      const previous = state.consents.find(row => row.releaseId === decision.releaseId);
+      const decisionSha256 = digest(Buffer.from(canonicalJson(decision), 'utf8'));
+      const approval = decision.decision === 'approve';
+      if (previous && previous.reviewerId !== decision.reviewer.id) reject();
+      if (approval && previous?.status === 'OPEN' && previous.approvalSha256 === decisionSha256) {
+        return Object.freeze(previous);
+      }
+      if (!approval && previous?.status === 'REVOKED') return Object.freeze(previous);
+      if (approval && (previous || state.consents.some(row => row.status === 'OPEN'))) reject();
+      if (state.revision === Number.MAX_SAFE_INTEGER) reject();
+      const row = { releaseId: decision.releaseId, materialSha256: decision.materialSha256,
+        status: approval ? 'OPEN' : 'REVOKED', reviewerId: decision.reviewer.id,
+        approvalSha256: approval ? decisionSha256 : previous?.approvalSha256 ?? null,
+        revocationSha256: approval ? null : decisionSha256 };
+      const consents = previous ? state.consents.map(item => item === previous ? row : item) : [...state.consents, row];
+      const bytes = Buffer.from(canonicalJson({ schemaVersion: 2, revision: state.revision + 1, consents }), 'utf8');
+      const written = await compareAndSwap(current.etag, bytes);
+      if (written === null) reject();
+      consentHeadState(written);
+      if (!written.bytes.equals(bytes)) reject();
+      return Object.freeze(row);
     },
   });
 }
@@ -569,15 +747,12 @@ export function verifyB2ApprovedDescriptorRenewalBoundary(input) {
   return Object.freeze({ schemaVersion: 1, result: 'B2_AUTHORITY_RENEWAL_BOUNDARY_VERIFIED' });
 }
 
-/** Build the deterministic public half of an issuance from exact Git blobs and
- * a previously verified observation. This performs no provider write and no
- * private successor-catalog proof. */
-function buildB2AuthorityPublicPreparation(input, observation) {
+/** Resolve the reviewed contract and provider resource identities from Git. */
+function buildB2AuthorityMaterial(input, functionCount) {
   exact(input, ['repositoryRoot', 'approvedSha', 'approvedTreeSha', 'integrationBaseSha']);
   if (!SHA40.test(input.approvedSha) || !SHA40.test(input.approvedTreeSha)
     || input.integrationBaseSha !== B2_AUTHORITY_INTEGRATION_BASE_SHA
-    || observation.approvedSha !== input.approvedSha
-    || observation.approvedTreeSha !== input.approvedTreeSha) reject();
+    || !Number.isSafeInteger(functionCount) || functionCount < 1 || functionCount >= Number.MAX_SAFE_INTEGER) reject();
   let root;
   try { root = realpathSync(input.repositoryRoot); } catch { reject(); }
   if (gitText(root, ['rev-parse', 'HEAD']).trim() !== input.approvedSha
@@ -610,8 +785,7 @@ function buildB2AuthorityPublicPreparation(input, observation) {
     'scripts/nelyon-b2-authority-preparation.mjs'));
   contract.advisor_authorization_tests_sha256 = digest(gitBlob(root, reviewedSourceSha,
     'tests/nelyonB2AuthorityPreparation.test.mjs'));
-  contract.function_inventory = { before: observation.functionInventory.count,
-    after: observation.functionInventory.count + 1 };
+  contract.function_inventory = { before: functionCount, after: functionCount + 1 };
   const configAfter = parseFunctionConfig(gitBlob(root, reviewedSourceSha, 'supabase/config.toml').toString('utf8'));
   const configBefore = parseFunctionConfig(gitBlob(root, contract.baseline_sha, 'supabase/config.toml').toString('utf8'));
   const graph = buildFunctionGraph(reviewedFunctionFiles(root, reviewedSourceSha));
@@ -644,16 +818,46 @@ function buildB2AuthorityPublicPreparation(input, observation) {
       command: 'select public.wake_scheduled_publications_b2_v1()' },
   };
   const manifestSha256 = digest(Buffer.from(canonicalJson(resourceManifest), 'utf8'));
-  const preissuance = computeB2AuthorityPreissuance({ repository: REPOSITORY, workflowPath: WORKFLOW,
-    approvedSha: input.approvedSha, approvedTreeSha: input.approvedTreeSha, publicContractSha256,
-    manifestSha256, policySha256, baselineSha: contract.baseline_sha,
-    runtimeClosureSha256: closure.closure_sha256,
-    observationSha256: observation.observationSha256 });
-  const releaseId = `b2-authority-${preissuance.preissuanceSha256}`;
   return Object.freeze({ descriptor: { ...candidate, contract, public_contract_sha256: publicContractSha256 },
     descriptorInputSha256: digest(descriptorBytes), descriptorInputState: candidate.contract.state,
-    contract, publicContractSha256, functionInventory, preissuance, releaseId,
+    contract, publicContractSha256, functionInventory, resourceManifest,
     manifestSha256, policySha256, runtimeClosureSha256: closure.closure_sha256 });
+}
+
+/** Build the legacy issuance identity from independently authenticated evidence. */
+function buildB2AuthorityPublicPreparation(input, observation) {
+  if (observation.approvedSha !== input.approvedSha || observation.approvedTreeSha !== input.approvedTreeSha) reject();
+  const material = buildB2AuthorityMaterial(input, observation.functionInventory.count);
+  const preissuance = computeB2AuthorityPreissuance({ repository: REPOSITORY, workflowPath: WORKFLOW,
+    approvedSha: input.approvedSha, approvedTreeSha: input.approvedTreeSha,
+    publicContractSha256: material.publicContractSha256, manifestSha256: material.manifestSha256,
+    policySha256: material.policySha256, baselineSha: material.contract.baseline_sha,
+    runtimeClosureSha256: material.runtimeClosureSha256,
+    observationSha256: observation.observationSha256 });
+  const releaseId = `b2-authority-${preissuance.preissuanceSha256}`;
+  return Object.freeze({ ...material, preissuance, releaseId });
+}
+
+/** Prepare the public owner-review document without contacting providers. */
+export function prepareB2ReleaseMaterialScope(input) {
+  exact(input, ['repositoryRoot', 'approvedSha', 'approvedTreeSha', 'integrationBaseSha']);
+  if (typeof input.repositoryRoot !== 'string' || typeof input.approvedSha !== 'string'
+    || !SHA40.test(input.approvedSha)) reject();
+  const policy = parseJson(gitBlob(input.repositoryRoot, input.approvedSha, '.github/nelyon-production-release-policy.json'));
+  validatePolicy(policy);
+  if (policy.owner !== OWNER || policy.repository !== REPOSITORY || policy.supabase.project_ref !== B2_PROJECT) reject();
+  const material = buildB2AuthorityMaterial(input, policy.supabase.expected_remote_function_count);
+  const { contract, publicContractSha256, manifestSha256, policySha256, runtimeClosureSha256 } = material;
+  const identity = computeB2ReleaseMaterialScope({ repository: REPOSITORY, workflowPath: WORKFLOW,
+    environment: 'production', projectRef: B2_PROJECT, reviewedSourceSha: contract.reviewed_source_sha,
+    reviewedSourceTreeSha: contract.reviewed_source_tree_sha, integrationBaseSha: input.integrationBaseSha,
+    baselineSha: contract.baseline_sha, publicContractSha256, manifestSha256, policySha256, runtimeClosureSha256 });
+  const manifest = material.resourceManifest;
+  Object.freeze(manifest.migration);
+  manifest.functions.forEach(Object.freeze);
+  Object.freeze(manifest.functions);
+  Object.freeze(manifest.cron);
+  return Object.freeze({ ...identity, manifest: Object.freeze(manifest) });
 }
 
 /** Build the complete approved public contract and private inputs from exact

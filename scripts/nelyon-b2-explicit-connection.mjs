@@ -1111,6 +1111,7 @@ export async function executeB2FunctionDeploymentBatch({
       });
     }
     await recordAttempt(proof);
+    if (proof.in_flight !== null) functionDeploymentFail();
     const originalRows = proof.before;
     for (const contract of manifest.slice(proof.receipts.length)) {
       revalidate({ completedNames: proof.receipts.map(receipt => receipt.name), proof });

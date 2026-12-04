@@ -40,6 +40,150 @@ const DESCRIPTOR_PATH = '.github/nelyon-web-control-centers-b2-release-descripto
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const canonicalBytes = value => Buffer.from(`${canonicalJson(value)}\n`, 'utf8');
 
+test('reviewed material resolves before an observation and matches the material of two fresh observations', () => {
+  const repo = createCandidateRepositoryFixture();
+  try {
+    const input = { repositoryRoot: repo.repositoryRoot, approvedSha: repo.approvedSha,
+      approvedTreeSha: repo.approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA };
+    const material = issuerModule.prepareB2ReleaseMaterialScope(input);
+    const early = observation(input);
+    const { observationSha256: _originalDigest, ...renewedBody } = structuredClone(early);
+    renewedBody.backup.evidenceSha256 = 'b'.repeat(64);
+    const late = { ...renewedBody, observationSha256: hash(Buffer.from(canonicalJson(renewedBody))) };
+    const earlySummary = issuerModule.prepareB2AuthorityPreissuanceFromVerifiedObservation({ ...input, observation: early });
+    const lateSummary = issuerModule.prepareB2AuthorityPreissuanceFromVerifiedObservation({ ...input, observation: late });
+    assert.notEqual(earlySummary.releaseId, lateSummary.releaseId);
+    assert.equal(earlySummary.preissuance.contract.publicContractSha256, material.scope.publicContractSha256);
+    assert.equal(lateSummary.preissuance.contract.publicContractSha256, material.scope.publicContractSha256);
+    assert.equal(lateSummary.preissuance.contract.manifestSha256, material.scope.manifestSha256);
+    assert.deepEqual(earlySummary.functionInventory, { before: 34, after: 35 });
+    assert.equal(material.manifest.migration.path, 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql');
+    assert.deepEqual(material.manifest.cron, { name: 'process-scheduled-publications-b2', schedule: '* * * * *',
+      command: 'select public.wake_scheduled_publications_b2_v1()' });
+    assert.match(material.releaseId, /^nelyon-b2-v2-[0-9a-f]{64}$/u);
+    assert.equal(material.releaseId, issuerModule.prepareB2ReleaseMaterialScope(input).releaseId);
+    assert.throws(() => issuerModule.prepareB2ReleaseMaterialScope({ ...input, observation: late }));
+  } finally {
+    repo.cleanup();
+  }
+});
+
+function materialIdentityInput() {
+  return { repository: REPOSITORY, workflowPath: WORKFLOW, environment: 'production',
+    projectRef: 'aewwdlvbwpczqyvkwvvj', reviewedSourceSha: SHA, reviewedSourceTreeSha: TREE,
+    integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA, baselineSha: '3'.repeat(40),
+    publicContractSha256: '4'.repeat(64), manifestSha256: '5'.repeat(64), policySha256: '6'.repeat(64),
+    runtimeClosureSha256: '7'.repeat(64) };
+}
+
+test('material identity changes for every reviewed digest and rejects technical and wrong-target fields', () => {
+  const input = materialIdentityInput();
+  const compute = issuerModule.computeB2ReleaseMaterialScope;
+  const original = compute(input);
+  for (const name of ['reviewedSourceSha', 'reviewedSourceTreeSha', 'baselineSha', 'publicContractSha256',
+    'manifestSha256', 'policySha256', 'runtimeClosureSha256']) {
+    assert.notEqual(compute({ ...input, [name]: 'a'.repeat(input[name].length) }).releaseId, original.releaseId, name);
+  }
+  assert.equal(compute(Object.fromEntries(Object.entries(input).reverse())).releaseId, original.releaseId);
+  for (const extra of ['observationSha256', 'expiresAt', 'runId', 'credential']) {
+    assert.throws(() => compute({ ...input, [extra]: 'excluded' }), { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED' });
+  }
+  assert.throws(() => compute({ ...input, projectRef: 'bbbbbbbbbbbbbbbbbbbb' }));
+  assert.throws(() => compute({ ...input, environment: 'staging' }));
+});
+
+test('persistent consent requires the exact protected review and remains revocable across new runs', async t => {
+  const materialInput = materialIdentityInput();
+  const { releaseId } = issuerModule.computeB2ReleaseMaterialScope(materialInput);
+  const consentEnvironment = { name: 'nelyon-release-owner-consent', id: 713 };
+  const runId = '9020';
+  const approval = { state: 'approved', comment: `NELYON_RELEASE_V2_APPROVE ${releaseId}`,
+    user: { login: 'andressan101989', id: OWNER_ID }, environments: [consentEnvironment] };
+  function observer({ record = approval, attempt = 1, reviewSha = SHA, canBypass = false,
+    actorId = 913, decision = 'approve', currentMain = SHA, ancestor = true } = {}) {
+    const endpoints = new Map([
+      ['', { owner: { login: 'andressan101989', id: OWNER_ID } }],
+      [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: attempt, head_sha: reviewSha,
+        head_branch: 'main', path: WORKFLOW, event: 'workflow_dispatch', status: 'completed',
+        conclusion: 'success', display_title: `Nelyon B2 consent | ${decision} | ${releaseId}`,
+        actor: { id: actorId }, triggering_actor: { id: actorId },
+        repository: { full_name: REPOSITORY }, updated_at: '2026-11-22T11:32:00Z' }],
+      [`/actions/runs/${runId}/approvals`, [record]],
+      [`/actions/runs/${runId}/attempts/1/jobs`, { total_count: 1, jobs: [{
+        id: 9030, run_id: Number(runId), run_attempt: 1, head_sha: reviewSha, status: 'completed',
+        conclusion: 'success', name: 'Record persistent B2 owner consent',
+      }] }],
+      [`/git/commits/${SHA}`, { sha: SHA, tree: { sha: TREE } }],
+      ['/git/ref/heads/main', { ref: 'refs/heads/main', object: { type: 'commit', sha: currentMain } }],
+      [`/compare/${reviewSha}...${currentMain}`, { status: ancestor ? 'ahead' : 'diverged',
+        merge_base_commit: { sha: ancestor ? reviewSha : SHA } }],
+      [`/environments/${consentEnvironment.name}`, { ...consentEnvironment, can_admins_bypass: canBypass,
+        deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+        protection_rules: [{ type: 'required_reviewers', prevent_self_review: true,
+          reviewers: [{ type: 'User', reviewer: { login: 'andressan101989', id: OWNER_ID } }] }] }],
+      [`/environments/${consentEnvironment.name}/deployment-branch-policies`,
+        { total_count: 1, branch_policies: [{ name: 'main', type: 'branch' }] }],
+    ]);
+    return createB2AuthorityIssuanceGithubObserver({ githubToken: 'fixture-token', repository: REPOSITORY,
+      workflowPath: WORKFLOW, apiOrigin: 'https://api.github.com', fetchImpl: async (url, init) => {
+        assert.equal(init.method, 'GET');
+        const key = new URL(url).pathname.slice(`/repos/${REPOSITORY}`.length);
+        return endpoints.has(key) ? jsonResponse(endpoints.get(key)) : new Response(null, { status: 404 });
+      } });
+  }
+  const input = { materialInput, runId, environmentId: '713', decision: 'approve' };
+  const authenticated = await observer().authenticatePersistentOwnerDecision(input);
+  const grant = issuerModule.readTrustedB2PersistentOwnerDecision(authenticated);
+  assert.equal(grant.releaseId, releaseId);
+  assert.equal(grant.reviewer.id, String(OWNER_ID));
+  assert.equal(grant.runId, runId);
+  assert.equal(grant.decision, 'approve');
+  assert.equal(Object.hasOwn(grant, 'expiresAt'), false);
+  assert.throws(() => issuerModule.readTrustedB2PersistentOwnerDecision(structuredClone(authenticated)));
+  for (const options of [{ attempt: 2 }, { reviewSha: TREE }, { canBypass: true }, { actorId: OWNER_ID },
+    { record: { ...approval, comment: approval.comment.replace('APPROVE', 'REVOKE') } },
+    { record: { ...approval, user: { ...approval.user, id: OWNER_ID + 1 } } },
+    { record: { ...approval, environments: [{ ...consentEnvironment, id: 714 }] } }]) {
+    await assert.rejects(observer(options).authenticatePersistentOwnerDecision(input));
+  }
+  const revocation = { record: { ...approval, comment: `NELYON_RELEASE_V2_REVOKE ${releaseId}` },
+    decision: 'revoke', reviewSha: TREE, currentMain: '8'.repeat(40) };
+  const revoke = await observer(revocation)
+    .authenticatePersistentOwnerDecision({ ...input, decision: 'revoke' });
+  assert.equal(issuerModule.readTrustedB2PersistentOwnerDecision(revoke).decision, 'revoke');
+  await assert.rejects(observer({ ...revocation, ancestor: false })
+    .authenticatePersistentOwnerDecision({ ...input, decision: 'revoke' }));
+  const genesis = Buffer.from('{"consents":[],"revision":0,"schemaVersion":2}\n');
+  let head = { etag: `"${'f'.repeat(32)}"`, bytes: genesis, sha256: hash(genesis) };
+  let writes = 0;
+  const adapter = {
+    readHead: async () => head,
+    compareAndSwap: async (etag, bytes) => {
+      if (etag !== (head?.etag ?? null)) return null;
+      writes += 1;
+      head = { etag: `"${String(writes).padStart(32, '0')}"`, bytes: Buffer.from(bytes), sha256: hash(bytes) };
+      return head;
+    },
+  };
+  const control = issuerModule.createB2ReleaseConsentControl(adapter);
+  await assert.rejects(control.readActive(authenticated));
+  await control.record(authenticated);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-26T11:32:00Z') });
+  const restartedControl = issuerModule.createB2ReleaseConsentControl(adapter);
+  await assert.rejects(restartedControl.readActive(releaseId));
+  const reauthenticated = await observer().authenticatePersistentOwnerDecision(input);
+  assert.equal((await restartedControl.readActive(reauthenticated)).releaseId, releaseId);
+  await restartedControl.record(authenticated);
+  assert.equal(writes, 1, 'same authenticated review is registered once');
+  await restartedControl.record(revoke);
+  await assert.rejects(control.readActive(reauthenticated));
+  await assert.rejects(control.record(authenticated));
+  await assert.rejects(control.record(structuredClone(revoke)));
+  head = null;
+  await assert.rejects(control.record(authenticated), 'loss of ledger cannot reopen the old approval');
+  assert.equal(writes, 2);
+});
+
 function readCandidateDescriptorBytes(repositoryRoot = process.cwd()) {
   const liveBytes = readFileSync(path.join(repositoryRoot, DESCRIPTOR_PATH));
   const live = JSON.parse(liveBytes.toString('utf8'));

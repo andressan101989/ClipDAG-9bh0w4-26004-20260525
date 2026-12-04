@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { types } from 'node:util';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises';
@@ -166,6 +166,112 @@ function contentMetadata(response, digest) {
 // Cancellation must never wait for a remote error body or a misbehaving stream.
 function cancelBody(body) {
   try { Promise.resolve(body?.cancel()).catch(() => {}); } catch { /* sanitized by caller */ }
+}
+
+/** Project-scoped conditional journal head, separate from immutable authority objects. */
+export function createR2B2ReleaseJournalStore(options) {
+  try {
+    const { accountId, bucket, accessKeyId, secretAccessKey, fetch: transport, timeoutMs } = configuration(options);
+    const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto', retries: 0 });
+    const endpoint = `https://${accountId}.r2.cloudflarestorage.com/${bucket}/internal/release-journal/v2/aewwdlvbwpczqyvkwvvj/production/head.json`;
+    async function requestHead({ method, headers = {}, body }, accept) {
+      const abort = new AbortController();
+      const deadline = performance.now() + timeoutMs;
+      const checkDeadline = () => {
+        if (abort.signal.aborted || performance.now() >= deadline) throw UNAVAILABLE;
+      };
+      let timer;
+      try {
+        return await Promise.race([
+          (async () => {
+            const request = await signer.sign(endpoint, { method, headers: { 'accept-encoding': 'identity', ...headers },
+              body, signal: abort.signal, redirect: 'error', credentials: 'omit', aws: { allHeaders: true } });
+            checkDeadline();
+            const response = await transport(request);
+            try {
+              checkDeadline();
+              return await accept(response, checkDeadline);
+            } finally {
+              cancelBody(response?.body);
+            }
+          })(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => { abort.abort(); reject(UNAVAILABLE); }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        abort.abort();
+      }
+    }
+
+    async function readHead() {
+      return requestHead({ method: 'GET' }, async (response, checkDeadline) => {
+        if (response?.status === 404) return null;
+        if (response?.status !== 200) throw INVALID;
+        const length = contentLength(response);
+        const etag = contentEtag(response);
+        const reader = response.body?.getReader();
+        if (!reader) throw INVALID;
+        try {
+          const bytes = Buffer.alloc(length);
+          let offset = 0;
+          for (let chunks = 0; chunks < MAX_STREAM_CHUNKS; chunks += 1) {
+            const { done, value } = await reader.read();
+            checkDeadline();
+            if (done) {
+              if (offset !== length) throw INVALID;
+              const sha = sha256(bytes);
+              const writeId = response.headers.get('x-amz-meta-nelyon-write-id');
+              if (response.headers.get('content-type') !== 'application/json'
+                || response.headers.get('x-amz-meta-nelyon-content-sha256') !== sha
+                || typeof writeId !== 'string' || !HEX64.test(writeId)) throw INVALID;
+              return { snapshot: Object.freeze({ bytes, etag, sha256: sha }), writeId };
+            }
+            if (!types.isUint8Array(value) || value.byteLength > length - offset) throw INVALID;
+            bytes.set(value, offset);
+            offset += value.byteLength;
+          }
+          throw INVALID;
+        } finally {
+          cancelBody(reader);
+        }
+      });
+    }
+
+    return Object.freeze({
+      async readHead() {
+        try { return (await readHead())?.snapshot ?? null; } catch { throw failure(INVALID); }
+      },
+      async compareAndSwap(expectedEtag, value) {
+        try {
+          if (expectedEtag !== null && (typeof expectedEtag !== 'string' || !/^"[0-9a-f]{32}"$/u.test(expectedEtag))) {
+            throw INVALID;
+          }
+          const bytes = copyBytes(value);
+          const sha = sha256(bytes);
+          const writeId = randomBytes(32).toString('hex');
+          const condition = expectedEtag === null ? { 'if-none-match': '*' } : { 'if-match': expectedEtag };
+          const status = await requestHead({ method: 'PUT', body: bytes, headers: {
+            ...condition, 'content-type': 'application/json', 'content-length': String(bytes.length),
+            'x-amz-meta-nelyon-content-sha256': sha, 'x-amz-meta-nelyon-write-id': writeId,
+          } }, response => response?.status).catch(() => null);
+          if (status === 412) return null;
+          if (status !== null && status !== 200 && status !== 408 && status !== 429
+            && !(status >= 500 && status <= 599)) throw INVALID;
+          // A lost acknowledgement is reconciled by reading. Never repeat the PUT.
+          const verified = await readHead();
+          if (!verified || verified.writeId !== writeId || verified.snapshot.sha256 !== sha
+            || !verified.snapshot.bytes.equals(bytes)) throw INVALID;
+          return verified.snapshot;
+        } catch {
+          throw failure(INVALID);
+        }
+      },
+    });
+  } catch {
+    throw failure(INVALID);
+  }
 }
 
 /** Protected read-only credential probe. It signs exactly one S3 HeadBucket

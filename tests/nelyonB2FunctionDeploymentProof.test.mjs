@@ -513,6 +513,30 @@ test('promotes a changed final in-flight slug to FUNCTIONS_EXECUTED', () => {
   assert.equal(resumed.in_flight, null);
 });
 
+test('an unchanged Edge read after an ambiguous dispatch never admits a second deploy', async () => {
+  const first = names[0];
+  const started = createB2FunctionDeploymentAttempt({ manifest, manifestSha256, beforeRows, capturedAt: AT });
+  const intent = markB2FunctionDeploymentIntent({ proof: started, manifest, manifestSha256, beforeRows,
+    functionName: first, capturedAt: new Date(Date.parse(AT) + 1000).toISOString() });
+  const failedCommand = reconcileB2FunctionDeploymentTransition({ proof: intent, manifest, manifestSha256,
+    beforeRows, afterRows: beforeRows, functionName: first, commandSucceeded: false,
+    capturedAt: new Date(Date.parse(AT) + 2000).toISOString() });
+  for (const saved of [intent, failedCommand]) {
+    const capturedAt = new Date(Date.parse(AT) + 3000).toISOString();
+    const resumed = resumeB2FunctionDeploymentAttempt({ proof: saved, manifest, manifestSha256,
+      currentRows: beforeRows, capturedAt });
+    assert.deepEqual(resumed.in_flight, saved.in_flight);
+    let calls = 0;
+    await assert.rejects(executeB2FunctionDeploymentBatch({ manifest, manifestSha256,
+      now: () => capturedAt, initialProof: saved,
+      verifyFunction: name => ({ result: 'FUNCTION_CONTRACT_VERIFIED', functions: [{ name }] }),
+      deploy: async () => { calls += 1; return { exitCode: 0 }; },
+      readRows: async () => beforeRows, recordAttempt: async () => {}, revalidate: () => {},
+    }));
+    assert.equal(calls, 0);
+  }
+});
+
 test('advances proof timestamps monotonically when the protected wall clock is frozen', async () => {
   let currentRows = beforeRows;
   const checkpoints = [];

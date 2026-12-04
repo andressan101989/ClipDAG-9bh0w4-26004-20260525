@@ -1,0 +1,39 @@
+# Nelyon Release V2 Implementation Plan
+
+> **For agentic workers:** use superpowers:executing-plans and test-driven development. The owner assigned execution to Codex, with independent review before protected integration.
+
+**Goal:** Execute B2 under one owner decision, with renewable technical evidence and safe resumption.
+
+**Architecture:** Extend the existing authority issuer and protected deployment pipeline. Derive the release identity from reviewed material, persist ownership decisions and stage receipts, and require provider reconciliation across interruptions.
+
+**Tech stack:** Node 24.21.0, GitHub Actions, R2 S3 and Supabase.
+
+**Spec:** [Design](../specs/2026-12-04-nelyon-release-v2-design.md).
+
+## Global constraints
+
+- Preserve V1 immutable envelopes and historical proof verification. No V1 approval grants V2 rights.
+- Require physical COMPLETED backup up to 24 hours old, Vault/Edge MATCH up to two hours old, and actual PostgreSQL TTL.
+- Preserve branch protection, least privilege, RLS, financial state and exact B2 source parity. Keep production credentials out of PR CI.
+
+## Work
+
+1. **Material identity.** In `nelyon-private-authority-issuer.mjs`, split reviewed material preparation from proof generation. Test that `computeB2ReleaseMaterialScope(scope)` accepts only exact reviewed fields and rejects technical evidence, misplaced resources, and malformed input. Test that changing the SHA, tree, manifest, baseline, policy or runtime closure changes the identity. Derive `prepareB2ReleaseMaterialScope(input)` from exact Git blobs and expected inventory from the reviewed policy. Preserve the V1 canonical preissuance digest and observation contract.
+2. **Consent and durable admission.** Verify the owner's exact decision against the GitHub review API and canonical material identity. Extend the current R2 provider with conditional head transitions and immutable receipts. Test replay, stale leases, wrong owner/project/source, invalid conditional readback and concurrent admission. Ensure revocation and completion are terminal. Test using a controlled clock over hours and days.
+3. **Resumption and technical authority.** Integrate V2 in the canonical workflow and release CLI. Verify scope, current consent and live evidence before each admitted stage. Preserve V1 provenance readers. Bind fresh evidence/authority to stable scope and fenced intent. Reconcile migration and function suffixes from exact provider state. Test restart after intent, restart after effect, unresolved calls with unchanged readback, terminal conflicts, and evidence/TTL refresh under a new run.
+4. **Protected rollout.** Refresh runtime closure and fixtures. Run full focal suites, isolated renewal/recovery simulation, real Docker/PostgreSQL/pg_cron validation, and independent review. Integrate through protected PR with B2 still unapproved. Verify exact main SHA/tree and protected setup.
+5. **Production.** Present the exact authorized resources and material digest for a single owner decision. Verify freshness and execute through the protected workflow. Reconcile provider outcomes, verify finance/security, verify one active cron and an actual worker invocation, promote the protected baseline, confirm the final plan has no productive changes, and close consent.
+
+## Review focus
+
+- Decisions authenticated independently of the executor and rechecked at admission.
+- No material scope drift under inventory refresh or descriptor-only commit.
+- No second dispatch under ambiguous provider visibility or expired runner lease.
+- Closure/digests update from exact Git bytes and legacy paths stay fail-closed.
+- Promotion transition applies only to exact verified poststate of the approved release.
+
+## First checkpoint
+
+- Base `a4e7752ac0a191f97ac8228c9621fff5659f6a67`. The remote main was protected. Run `46934912777` failed in OWNER_APPROVAL before the parity expiration. B2 remained absent from the migration ledger, function inventory and cron.
+- Implemented public material identity, GitHub decision provenance, a conditional R2 head for persistent consent, and a conservative change to the existing Edge recovery path. V1 public issuance bytes and the protected workflow remain on their previous contract.
+- Pending before enabling V2: verify the dedicated review environment and independent dispatch principal, implement automatic consumption of the completed GitHub review, bind trustworthy technical checkpoints and provider mutation admissions to the same conditional head, reconcile exact late provider effects, and wire renewal and retirement through the canonical workflow. Reuse the same isolated branch. Do not consume V1 approval, change production pins or request owner consent for this checkpoint.

@@ -365,7 +365,8 @@ export function resumeB2FunctionDeploymentAttempt({
     if (!unchanged) reject();
   } else if (operation === null && !unchanged) reject();
 
-  if (operation === null) return { ...structuredClone(proof), in_flight: null };
+  // A read showing the old state cannot rule out an accepted request still in flight.
+  if (operation === null) return structuredClone(proof);
   const nextReceipts = [...validated.receipts, {
     name,
     operation,
