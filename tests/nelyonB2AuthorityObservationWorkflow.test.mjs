@@ -66,6 +66,21 @@ test('V2 owner review uses a dedicated environment and cannot enter the producti
   }
 });
 
+test('V2 registration authenticates an already completed review and cannot enter deployment', () => {
+  const registrar = job('release-v2-consent', 'release-v2-material');
+  assert.match(registrar, /inputs\.mode == 'release_v2_record'/u);
+  assert.match(registrar, /environment:\s*production/u);
+  assert.match(registrar, /actions:\s*read/u);
+  assert.match(registrar, /Authenticate and record completed B2 review/u);
+  assert.match(registrar, /authenticatePersistentOwnerDecision/u);
+  assert.match(registrar, /createR2B2ReleaseJournalStore/u);
+  assert.match(registrar, /prepareB2ReleaseMaterialScope/u);
+  assert.doesNotMatch(registrar, /SUPABASE_ACCESS_TOKEN|deployments:\s*write|id-token:\s*write|cancel-in-progress:\s*true|group:\s*nelyon-supabase-production/u);
+  assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY:'));
+  const plan = job('plan', 'private-authority-check');
+  assert.match(plan, /inputs\.mode != 'release_v2_record'/u);
+});
+
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {
   assert.match(workflow, /\n\s+- authority_issue\n/u);
   assert.match(workflow, /run-name:.*authority_issue.*inputs\.release_id/u);

@@ -25,6 +25,8 @@ const expectedPaths = [
   'tests/nelyonB2AuthorityEvidenceProof.test.mjs',
   'tests/nelyonB2AuthorityPreparation.test.mjs',
   'tests/nelyonB2AuthorityIssuer.test.mjs',
+    'tests/nelyonB2AuthorityObservation.test.mjs',
+    'tests/nelyonB2AuthorityObservationWorkflow.test.mjs',
   'tests/nelyonB2ConcreteAdapters.test.mjs',
   'tests/nelyonB2ExplicitConnection.test.mjs',
   'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',

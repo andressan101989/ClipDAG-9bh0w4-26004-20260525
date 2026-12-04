@@ -6481,13 +6481,17 @@ function nativeResponse(response) {
   }
   return response;
 }
-async function readJson(response, { expectedStatus, label, sensitive = false }) {
+function checkResponseStatus(response, expectedStatus, label) {
   const status = responseStatus.call(response);
   if (status !== expectedStatus) {
     if (status === 401 || status === 403) fail('REMOTE_READ_FAILED', `${label} HTTP ${status}`, 'TRANSPORT', 'ACCESS_DENIED');
     if (status === 429 || (status >= 500 && status <= 599)) fail('REMOTE_READ_FAILED', `${label} HTTP ${status}`, 'TRANSPORT', 'UNAVAILABLE');
     fail('REMOTE_READ_FAILED', `${label} HTTP ${status}`, 'RESPONSE_VALIDATION', 'INVALID');
   }
+}
+
+async function readJson(response, { expectedStatus, label, sensitive = false }) {
+  checkResponseStatus(response, expectedStatus, label);
   const headers = responseHeaders.call(response);
   const contentType = headerGet.call(headers, 'content-type') ?? '';
   if (!/^application\/json(?:;|$)/i.test(contentType)) fail('REMOTE_READ_FAILED', `${label} returned a non-JSON response`, 'RESPONSE_VALIDATION', 'INVALID');
@@ -6508,8 +6512,39 @@ async function readJson(response, { expectedStatus, label, sensitive = false }) 
   }
 }
 
+async function readEdgeSourceFiles(response) {
+  checkResponseStatus(response, 200, 'Edge function source');
+  const contentType = headerGet.call(responseHeaders.call(response), 'content-type');
+  if (!/^multipart\/form-data\s*;/iu.test(contentType ?? '') || !response.body) {
+    fail('INVALID_EDGE_SOURCE', 'Edge function source transport is invalid');
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_RESPONSE_BYTES || chunks.length >= 2048) {
+        fail('REMOTE_RESPONSE_TOO_LARGE', 'Edge function source exceeds the limit');
+      }
+      chunks.push(value);
+    }
+    const bytes = Buffer.concat(chunks, total);
+    try {
+      return await new Response(bytes, { headers: { 'content-type': contentType } }).formData();
+    } finally {
+      bytes.fill(0);
+    }
+  } finally {
+    for (const chunk of chunks) chunk.fill(0);
+    void reader.cancel().catch(() => {});
+  }
+}
+
 async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expectedStatus, timeoutMs, label,
-  sensitive = false }) {
+  sensitive = false, edgeSource = false }) {
   const url = new URL(path, API_ORIGIN);
   if (url.protocol !== 'https:' || url.hostname !== 'api.supabase.com' || url.origin !== API_ORIGIN) {
     fail('UNSAFE_REMOTE_ENDPOINT', 'remote endpoint is not the fixed Supabase Management API');
@@ -6522,13 +6557,14 @@ async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expe
       redirect: 'error',
       signal: controller.signal,
       headers: {
-        Accept: 'application/json',
+        Accept: edgeSource ? 'multipart/form-data' : 'application/json',
         Authorization: `Bearer ${token}`,
         ...(body ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
     }));
     if (responseRedirected.call(response)) fail('UNSAFE_REMOTE_REDIRECT', `${label} redirected unexpectedly`, 'RESPONSE_VALIDATION', 'INVALID');
+    if (edgeSource) return { body: await readEdgeSourceFiles(response) };
     const parsed = await readJson(response, { expectedStatus, label, sensitive });
     return sensitive ? { body: parsed.body } : {
       body: parsed.body,
@@ -6541,6 +6577,64 @@ async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expe
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/** Read a candidate recovery effect without invoking a function or returning its source. */
+export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow }) {
+  const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function readback differs from the reviewed deployment');
+  const { name, entrypoint, import_map, source_files, source_sha256, verify_jwt } = contract;
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function'
+    || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '') || typeof verify_jwt !== 'boolean'
+    || !Array.isArray(source_files) || source_files.length < 1 || source_files.length > 256
+    || sha256(canonicalJson({ entrypoint, import_map, source_files })) !== source_sha256) reject();
+  const inventory = normalizeFunctions([inventoryRow]).items[0];
+  if (inventory.slug !== name || inventory.verify_jwt !== verify_jwt) reject();
+  const path = `/v1/projects/${PRODUCTION_PROJECT_REF}/functions/${name}`;
+  const read = (suffix, edgeSource = false) => fixedRequest({ fetchImpl, token, path: `${path}${suffix}`,
+    label: 'Edge function readback', expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, edgeSource, sensitive: true });
+
+  function checkedMetadata(row) {
+    if (!row || typeof row.id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(row.id)
+      || canonicalJson(normalizeFunctions([row]).items[0]) !== canonicalJson(inventory)) reject();
+    const prefix = `/tmp/user_fn_${PRODUCTION_PROJECT_REF}_${row.id}_${row.version}/`;
+    function sourcePath(value, requireDeploymentPrefix = false) {
+      if (typeof value !== 'string' || value.length > 1024 || /[\\%?#]/u.test(value)
+        || value.split('/').some(segment => segment === '.' || segment === '..')) reject();
+      let path = value;
+      if (path.startsWith('file://')) {
+        try { path = fileURLToPath(path, { windows: false }); } catch { reject(); }
+      }
+      if (path.startsWith(prefix)) path = path.slice(prefix.length);
+      else if (requireDeploymentPrefix) reject();
+      if (path.startsWith('source/')) path = path.slice(7);
+      if (path.startsWith('functions/')) path = `supabase/${path}`;
+      if (!/^supabase\/functions\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+$/u.test(path)
+        || path.split('/').some(segment => segment === '.' || segment === '..')) reject();
+      return path;
+    }
+    if (sourcePath(row.entrypoint_path) !== entrypoint || row.import_map !== (import_map !== null)
+      || (import_map === null ? (row.import_map_path ?? null) !== null : sourcePath(row.import_map_path) !== import_map)) reject();
+    return { id: row.id, sourcePath };
+  }
+
+  const before = checkedMetadata((await read('')).body);
+  const expected = new Map(source_files.map(file => [file.path, file.sha256]));
+  if (expected.size !== source_files.length || !expected.has(entrypoint)
+    || (import_map !== null && !expected.has(import_map))) reject();
+  for (const file of (await read('/body', true)).body.values()) {
+    if (!(file instanceof File)) reject();
+    const path = before.sourcePath(file.name, true);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    try {
+      if (expected.get(path) !== sha256(bytes)) reject();
+      expected.delete(path);
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  if (expected.size !== 0 || checkedMetadata((await read('')).body).id !== before.id) reject();
+  return Object.freeze({ name, version: inventory.version, verifyJwt: verify_jwt, sourceSha256: source_sha256,
+    providerPackageSha256: inventory.ezbr_sha256 });
 }
 
 function singleSnapshot(body, validator, label) {
@@ -6828,7 +6922,7 @@ async function authorityObservationStage(stage, operation) {
   }
 }
 
-export async function captureB2AuthorityObservation(options) {
+async function captureB2BackupAndParity(options, captureInventory) {
   const { approvedSha, approvedTreeSha, backupPolicy, fetchImpl, repository, token } = options ?? {};
   const now = options?.now ?? (() => new Date().toISOString());
   const randomBytesImpl = options?.randomBytesImpl ?? randomBytes;
@@ -6852,15 +6946,7 @@ export async function captureB2AuthorityObservation(options) {
   try {
     const backupResponse = await authorityObservationStage('BACKUP_READ', () => fixedRequest({ fetchImpl, token,
       path: `${base}/database/backups`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'database backups' }));
-    const functionsResponse = await authorityObservationStage('FUNCTION_READ', () => fixedRequest({ fetchImpl, token,
-      path: `${base}/functions`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'Edge function inventory' }));
-    const advisorsResponse = await authorityObservationStage('ADVISOR_READ', () => fixedRequest({ fetchImpl, token,
-      path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
-      label: 'Security Advisor inventory' }));
-    const functionInventory = await authorityObservationStage('FUNCTION_NORMALIZE',
-      () => normalizeB2AuthorityFunctionInventory(functionsResponse.body));
-    const securityAdvisor = await authorityObservationStage('ADVISOR_NORMALIZE',
-      () => normalizeB2AuthoritySecurityAdvisor(advisorsResponse.body));
+    const inventory = captureInventory ? await captureInventory({ base, fetchImpl, token }) : {};
     const beforeResponse = await authorityObservationStage('EDGE_SECRET_PRE_READ', () => fixedRequest({ fetchImpl, token,
       path: `${base}/secrets`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
       label: 'Edge secret inventory', sensitive: true }));
@@ -6924,12 +7010,12 @@ export async function captureB2AuthorityObservation(options) {
     const observationId = sha256(canonicalJson({
       schemaVersion: 1, projectRef: PRODUCTION_PROJECT_REF, repository, approvedSha, approvedTreeSha,
       startedAt, completedObservedAt, backupEvidenceSha256,
-      functionInventorySha256: functionInventory.sha256,
-      securityAdvisorSha256: securityAdvisor.baselineSha256,
+      ...(captureInventory ? {
+        functionInventorySha256: inventory.functionInventory.sha256,
+        securityAdvisorSha256: inventory.securityAdvisor.baselineSha256,
+      } : { releaseId: options.releaseId }),
     }));
     const unsigned = {
-      schemaVersion: 1,
-      kind: AUTHORITY_OBSERVATION_KIND,
       projectRef: PRODUCTION_PROJECT_REF,
       repository,
       approvedSha,
@@ -6947,8 +7033,7 @@ export async function captureB2AuthorityObservation(options) {
         completedObservedAt,
         expiresAt: backupExpiresAt,
       },
-      functionInventory,
-      securityAdvisor,
+      ...inventory,
       vaultEdgeParity: {
         schemaVersion: 2,
         projectRef: PRODUCTION_PROJECT_REF,
@@ -6962,8 +7047,7 @@ export async function captureB2AuthorityObservation(options) {
         expiresAt: new Date(completedMillis + VAULT_EDGE_PARITY_MAX_AGE_MS).toISOString(),
       },
     };
-    const observation = { ...unsigned, observationSha256: sha256(canonicalJson(unsigned)) };
-    return await authorityObservationStage('OBSERVATION_VERIFY', () => verifyB2AuthorityObservation(observation));
+    return unsigned;
   } finally {
     nonce?.fill(0);
     expectedTag?.fill(0);
@@ -6971,6 +7055,87 @@ export async function captureB2AuthorityObservation(options) {
     before?.dispose();
     after?.dispose();
   }
+}
+
+export async function captureB2AuthorityObservation(options) {
+  const observed = await captureB2BackupAndParity(options, async ({ base, fetchImpl, token }) => {
+    const functionsResponse = await authorityObservationStage('FUNCTION_READ', () => fixedRequest({ fetchImpl, token,
+      path: `${base}/functions`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'Edge function inventory' }));
+    const advisorsResponse = await authorityObservationStage('ADVISOR_READ', () => fixedRequest({ fetchImpl, token,
+      path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
+      label: 'Security Advisor inventory' }));
+    const functionInventory = await authorityObservationStage('FUNCTION_NORMALIZE',
+      () => normalizeB2AuthorityFunctionInventory(functionsResponse.body));
+    const securityAdvisor = await authorityObservationStage('ADVISOR_NORMALIZE',
+      () => normalizeB2AuthoritySecurityAdvisor(advisorsResponse.body));
+    return { functionInventory, securityAdvisor };
+  });
+  const unsigned = { schemaVersion: 1, kind: AUTHORITY_OBSERVATION_KIND, ...observed };
+  const observation = { ...unsigned, observationSha256: sha256(canonicalJson(unsigned)) };
+  return authorityObservationStage('OBSERVATION_VERIFY', () => verifyB2AuthorityObservation(observation));
+}
+
+const b2TechnicalEvidence = new WeakSet();
+
+export function verifyFreshB2ReleaseEvidence(evidence, { releaseId, approvedSha, approvedTreeSha,
+  requestedAt, minimumValidityMs }) {
+  const now = canonicalObservationTimestamp(requestedAt);
+  if (!b2TechnicalEvidence.has(evidence) || evidence.releaseId !== releaseId
+    || evidence.approvedSha !== approvedSha || evidence.approvedTreeSha !== approvedTreeSha
+    || !Number.isSafeInteger(minimumValidityMs) || minimumValidityMs < 0
+    || now < Date.parse(evidence.completedObservedAt) || Date.parse(evidence.validUntil) - now <= minimumValidityMs) {
+    fail('STALE_B2_RELEASE_EVIDENCE', 'B2 release evidence cannot cover the requested operation');
+  }
+  return evidence;
+}
+
+/** Technical freshness is independent of product state. Reconciliation must
+ * separately prove the exact migration, cron and Edge state before admission. */
+export function createB2ReleaseEvidenceRenewal({ releaseId, approvedSha, approvedTreeSha,
+  backupPolicy, token, repository, fetchImpl, randomBytesImpl, now = () => new Date().toISOString() }) {
+  if (typeof releaseId !== 'string' || !/^nelyon-b2-v2-[0-9a-f]{64}$/u.test(releaseId)) {
+    fail('INVALID_AUTHORITY_OBSERVATION', 'B2 release identity is invalid');
+  }
+  let highWater = -Infinity;
+  let currentEvidence;
+  let inFlight;
+  function clock() {
+    const timestamp = now();
+    const millis = canonicalObservationTimestamp(timestamp);
+    if (millis < highWater) fail('INVALID_AUTHORITY_OBSERVATION', 'B2 evidence clock went backwards');
+    highWater = millis;
+    return timestamp;
+  }
+  return Object.freeze({
+    async current(minimumValidityMs) {
+      if (!Number.isSafeInteger(minimumValidityMs) || minimumValidityMs < 0
+        || minimumValidityMs >= VAULT_EDGE_PARITY_MAX_AGE_MS) {
+        fail('INVALID_AUTHORITY_OBSERVATION', 'B2 evidence minimum window is invalid');
+      }
+      const requestedAt = clock();
+      if (currentEvidence && Date.parse(currentEvidence.validUntil) - Date.parse(requestedAt) > minimumValidityMs) {
+        return currentEvidence;
+      }
+      inFlight ??= (async () => {
+        currentEvidence = undefined;
+        const observed = await captureB2BackupAndParity({ releaseId, approvedSha, approvedTreeSha,
+          backupPolicy, token, repository, fetchImpl, randomBytesImpl, now: clock });
+        if (Date.parse(observed.backup.insertedAt) > Date.parse(observed.completedObservedAt)) {
+          fail('INVALID_BACKUP', 'B2 backup is dated after the observation');
+        }
+        const unsigned = { schemaVersion: 2, kind: 'nelyon-b2-release-technical-evidence', releaseId, ...observed,
+          backup: Object.freeze(observed.backup), vaultEdgeParity: Object.freeze({ ...observed.vaultEdgeParity,
+            vault: Object.freeze(observed.vaultEdgeParity.vault), edge: Object.freeze(observed.vaultEdgeParity.edge) }),
+          validUntil: new Date(Math.min(Date.parse(observed.backup.expiresAt),
+            Date.parse(observed.vaultEdgeParity.expiresAt))).toISOString() };
+        currentEvidence = Object.freeze({ ...unsigned, evidenceSha256: sha256(canonicalJson(unsigned)) });
+        b2TechnicalEvidence.add(currentEvidence);
+        return currentEvidence;
+      })().finally(() => { inFlight = undefined; });
+      return verifyFreshB2ReleaseEvidence(await inFlight, { releaseId, approvedSha, approvedTreeSha,
+        requestedAt: clock(), minimumValidityMs });
+    },
+  });
 }
 
 function stableAdvisorMetadata(value) {

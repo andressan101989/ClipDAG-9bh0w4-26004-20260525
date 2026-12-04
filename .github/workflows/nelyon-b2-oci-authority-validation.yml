@@ -26,6 +26,8 @@ on:
       - tests/nelyonB2AuthorityEvidenceProof.test.mjs
       - tests/nelyonB2AuthorityPreparation.test.mjs
       - tests/nelyonB2AuthorityIssuer.test.mjs
+      - tests/nelyonB2AuthorityObservation.test.mjs
+      - tests/nelyonB2AuthorityObservationWorkflow.test.mjs
       - tests/nelyonB2ConcreteAdapters.test.mjs
       - tests/nelyonB2ExplicitConnection.test.mjs
       - tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json
@@ -85,6 +87,9 @@ jobs:
       - name: Install exact dependencies without scripts
         shell: bash
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify V2 owner review, renewal and Edge source readback
+        shell: bash
+        run: node --test tests/nelyonB2AuthorityObservation.test.mjs tests/nelyonB2AuthorityObservationWorkflow.test.mjs
       - name: Run bounded snapshot health regressions
         shell: bash
         run: node --test --test-name-pattern="health|B2 pre capture" tests/nelyonProductionSnapshotAdapter.test.mjs

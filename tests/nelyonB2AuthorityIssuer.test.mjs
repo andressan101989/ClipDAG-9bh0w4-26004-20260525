@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -24,6 +24,7 @@ import {
 } from '../scripts/nelyon-private-authority-issuer.mjs';
 import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
 import { createR2PrivateAuthorityPublisher } from '../scripts/nelyon-private-authority-provider.mjs';
+import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
 
 const REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
 const WORKFLOW = '.github/workflows/nelyon-production-release.yml';
@@ -156,12 +157,14 @@ test('persistent consent requires the exact protected review and remains revocab
   const genesis = Buffer.from('{"consents":[],"revision":0,"schemaVersion":2}\n');
   let head = { etag: `"${'f'.repeat(32)}"`, bytes: genesis, sha256: hash(genesis) };
   let writes = 0;
+  let afterWrite = () => {};
   const adapter = {
     readHead: async () => head,
     compareAndSwap: async (etag, bytes) => {
       if (etag !== (head?.etag ?? null)) return null;
       writes += 1;
       head = { etag: `"${String(writes).padStart(32, '0')}"`, bytes: Buffer.from(bytes), sha256: hash(bytes) };
+      afterWrite();
       return head;
     },
   };
@@ -171,17 +174,96 @@ test('persistent consent requires the exact protected review and remains revocab
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-26T11:32:00Z') });
   const restartedControl = issuerModule.createB2ReleaseConsentControl(adapter);
   await assert.rejects(restartedControl.readActive(releaseId));
-  const reauthenticated = await observer().authenticatePersistentOwnerDecision(input);
+  const reference = await restartedControl.readApprovalReference(materialInput);
+  assert.deepEqual(reference, { runId, environmentId: '713', decision: 'approve' });
+  const reauthenticated = await observer().authenticatePersistentOwnerDecision({ materialInput, ...reference });
   assert.equal((await restartedControl.readActive(reauthenticated)).releaseId, releaseId);
   await restartedControl.record(authenticated);
   assert.equal(writes, 1, 'same authenticated review is registered once');
+
+  const captures = createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: SHA, approvedTreeSha: TREE,
+    repository: REPOSITORY, token: 'synthetic',
+    backupPolicy: { required_status: 'COMPLETED', require_physical: true, max_age_seconds: 86_400 },
+    fetchImpl: async (url, init) => {
+      const secretDigest = 'c'.repeat(64);
+      if (url.pathname.endsWith('/database/backups')) return jsonResponse({ backups: [{ id: 'fixture',
+        inserted_at: new Date(Date.now() - 60_000).toISOString(), status: 'COMPLETED', is_physical_backup: true }] });
+      if (url.pathname.endsWith('/secrets')) return jsonResponse([{ name: 'CALL_DISPATCH_SECRET', value: secretDigest }]);
+      assert.ok(url.pathname.endsWith('/database/query'));
+      const nonce = Buffer.from(JSON.parse(init.body).parameters[0], 'hex');
+      return new Response(JSON.stringify([{ snapshot: { schema_version: 1, complete: true,
+        hmac_tag: createHmac('sha256', Buffer.from(secretDigest, 'hex')).update(nonce).digest('hex') } }]),
+      { status: 201, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const evidence = await captures.current(10_000);
+  let observedEffect = null;
+  let effectReads = 0;
+  const verifyEffect = async intent => {
+    effectReads += 1;
+    assert.equal(intent.releaseId, releaseId);
+    return observedEffect;
+  };
+  const executor = issuerModule.createB2ReleaseConsentControl(adapter, { verifyEffect });
+  const baseIntent = { stage: 'plan', runId: '9901', runAttempt: 1,
+    minimumValidityMs: 10_000, expectedPostStateSha256: 'e'.repeat(64), evidence };
+  await assert.rejects(executor.admit(reauthenticated, { ...baseIntent, evidence: structuredClone(evidence) }));
+  await assert.rejects(executor.admit(reauthenticated, { ...baseIntent, stage: 'migrations' }));
+  const racers = await Promise.allSettled([executor.admit(reauthenticated, baseIntent),
+    executor.admit(reauthenticated, { ...baseIntent, runId: '9902' })]);
+  assert.equal(racers.filter(result => result.status === 'fulfilled').length, 1);
+  const { fence } = racers.find(result => result.status === 'fulfilled').value;
+  const resumed = issuerModule.createB2ReleaseConsentControl(adapter, { verifyEffect });
+  assert.equal((await resumed.reconcile(reauthenticated)).status, 'PENDING');
+  await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, runId: '9903' }));
+  observedEffect = 'f'.repeat(64);
+  await assert.rejects(resumed.reconcile(reauthenticated));
+  observedEffect = baseIntent.expectedPostStateSha256;
+  const recovered = await resumed.reconcile(reauthenticated);
+  assert.equal(recovered.status, 'VERIFIED');
+  assert.equal(recovered.fence, fence);
+  assert.equal(effectReads, 3);
+  t.mock.timers.setTime(Date.now() + 3 * 3_600_000);
+  await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, stage: 'gate', runId: '9903' }));
+  const renewed = await captures.current(10_000);
+  const timeBeforeExpiredAdmission = Date.now();
+  afterWrite = () => {
+    t.mock.timers.setTime(Date.parse(renewed.validUntil));
+    afterWrite = () => {};
+  };
+  await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, stage: 'gate', evidence: renewed }));
+  // No permit was returned, so this attempt can never have reached a provider.
+  assert.equal((await resumed.reconcile(reauthenticated)).stage, 'plan');
+  t.mock.timers.setTime(timeBeforeExpiredAdmission);
+  const next = await resumed.admit(reauthenticated, { ...baseIntent, stage: 'gate', runId: '9903', evidence: renewed });
+  assert.ok(next.fence > fence);
+  await resumed.reconcile(reauthenticated);
+  const migration = await resumed.admit(reauthenticated, { ...baseIntent, stage: 'migrations',
+    expectedPostStateSha256: 'a'.repeat(64), runId: '9903', evidence: renewed });
+  observedEffect = migration.expectedPostStateSha256;
+  assert.equal((await resumed.reconcile(reauthenticated)).stage, 'migrations');
+  const edge = await resumed.admit(reauthenticated, { ...baseIntent, stage: 'function:ai-handoff',
+    expectedPostStateSha256: 'b'.repeat(64), runId: '9904', evidence: renewed });
+  // The executor times out after sending the request. The old Edge state says nothing about dispatch.
+  observedEffect = null;
+  const afterTimeout = issuerModule.createB2ReleaseConsentControl(adapter, { verifyEffect });
+  assert.equal((await afterTimeout.reconcile(reauthenticated)).status, 'PENDING');
+  await assert.rejects(afterTimeout.admit(reauthenticated, { ...baseIntent, stage: edge.stage, evidence: renewed }));
+
   await restartedControl.record(revoke);
+  const recoveryReference = await resumed.readReconciliationReference(materialInput);
+  const recoveryApproval = await observer().authenticatePersistentOwnerDecision({ materialInput, ...recoveryReference });
+  observedEffect = edge.expectedPostStateSha256;
+  assert.equal((await afterTimeout.reconcile(recoveryApproval)).status, 'VERIFIED', 'an admitted effect can be reconciled after revocation');
+  await assert.rejects(resumed.readReconciliationReference(materialInput));
+  await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, stage: 'function:cleanup-stale-media-uploads', evidence: renewed }));
+  await assert.rejects(restartedControl.readApprovalReference(materialInput));
   await assert.rejects(control.readActive(reauthenticated));
   await assert.rejects(control.record(authenticated));
   await assert.rejects(control.record(structuredClone(revoke)));
   head = null;
   await assert.rejects(control.record(authenticated), 'loss of ledger cannot reopen the old approval');
-  assert.equal(writes, 2);
+  assert.equal(writes, 12);
 });
 
 function readCandidateDescriptorBytes(repositoryRoot = process.cwd()) {

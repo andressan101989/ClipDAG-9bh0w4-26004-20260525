@@ -24,6 +24,7 @@ on:
           - release_v2_material
           - release_v2_approve
           - release_v2_revoke
+          - release_v2_record
           - r2_access_probe
           - authority_observe
           - authority_issue
@@ -53,6 +54,14 @@ on:
         description: Exact reviewed B2 integration-base SHA, only for authority_observe or authority_issue
         required: false
         type: string
+      consent_review_run_id:
+        description: Completed native owner review run, only for release_v2_record
+        required: false
+        type: string
+      consent_material_sha:
+        description: Reviewed source SHA of the material release, only for release_v2_record
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -64,6 +73,103 @@ env:
   NELYON_WRANGLER: apps/admin-web/node_modules/.bin/wrangler
 
 jobs:
+  release-v2-consent:
+    name: Register protected B2 owner decision
+    if: ${{ inputs.mode == 'release_v2_record' && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout protected workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up pinned Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+      - name: Verify exact protected runtime
+        shell: bash
+        env:
+          INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
+          INPUT_PREFLIGHT_ONLY: ${{ toJSON(inputs.preflight_only) }}
+          INPUT_RECOVERY_RUN: ${{ inputs.recovery_source_run_id }}
+          INPUT_OBSERVATION_RUN: ${{ inputs.authority_observation_run_id }}
+          INPUT_OBSERVATION_SHA: ${{ inputs.authority_observation_sha256 }}
+          INPUT_INTEGRATION_BASE: ${{ inputs.authority_integration_base_sha }}
+          PROTECTED_CLOSURE: ${{ vars.NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$INPUT_APPROVED_SHA" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$INPUT_PREFLIGHT_ONLY" == false && -z "$INPUT_RECOVERY_RUN$INPUT_OBSERVATION_RUN$INPUT_OBSERVATION_SHA$INPUT_INTEGRATION_BASE" ]]
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          const verifier = './scripts/nelyon-private-runtime-closure.mjs';
+          if (process.versions.node !== '24.21.0' || createHash('sha256').update(readFileSync(verifier)).digest('hex')
+            !== '31ffce3e846fe3fb65fb69e685ed3205299a85b634b5c867e670452d023185b7') {
+            throw new Error('Protected B2 closure verifier does not match its pin');
+          }
+          const { buildPrivateRuntimeClosure } = await import(verifier);
+          const closure = buildPrivateRuntimeClosure({ repositoryRoot: process.cwd(), readFile: readFileSync });
+          if (closure.closure_sha256 !== process.env.PROTECTED_CLOSURE) {
+            throw new Error('Protected B2 runtime does not match its pin');
+          }
+          NODE
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Authenticate and record completed B2 review
+        shell: bash
+        env:
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_REVIEW_RUN: ${{ inputs.consent_review_run_id }}
+          INPUT_MATERIAL_SHA: ${{ inputs.consent_material_sha }}
+          INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
+          OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_BUCKET: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_BUCKET }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { B2_AUTHORITY_INTEGRATION_BASE_SHA, createB2ReleaseConsentControl,
+            createB2AuthorityIssuanceGithubObserver, prepareB2ReleaseMaterialScope } from './scripts/nelyon-private-authority-issuer.mjs';
+          import { createR2B2ReleaseJournalStore } from './scripts/nelyon-private-authority-provider.mjs';
+          const env = process.env;
+          const decision = new Map([['RELEASE_V2_RECORD_APPROVAL', 'approve'], ['RELEASE_V2_RECORD_REVOCATION', 'revoke']])
+            .get(env.INPUT_CONFIRMATION);
+          const approvedSha = env.INPUT_MATERIAL_SHA;
+          const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+          if (!decision || !/^[a-f0-9]{40}$/.test(approvedSha ?? '') || !/^[1-9][0-9]*$/.test(env.INPUT_REVIEW_RUN ?? '')
+            || env.NELYON_PRIVATE_AUTHORITY_R2_BUCKET !== 'nelyon-b2-release-authority-prod'
+            || (decision === 'approve' && approvedSha !== env.GITHUB_SHA)) {
+            throw new Error('B2 owner review registration inputs are invalid');
+          }
+          git('merge-base', '--is-ancestor', approvedSha, env.GITHUB_SHA);
+          const material = prepareB2ReleaseMaterialScope({ repositoryRoot: process.cwd(), approvedSha,
+            approvedTreeSha: git('rev-parse', `${approvedSha}^{tree}`), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+          if (material.releaseId !== env.INPUT_RELEASE_ID) throw new Error('B2 owner review material differs');
+          const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
+          const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl: fetch, githubToken: env.GITHUB_TOKEN,
+            repository: env.GITHUB_REPOSITORY, workflowPath: material.scope.workflowPath, apiOrigin: 'https://api.github.com' });
+          const review = await observer.authenticatePersistentOwnerDecision({ materialInput,
+            runId: env.INPUT_REVIEW_RUN, environmentId: env.OWNER_CONSENT_ENVIRONMENT_ID, decision });
+          const control = createB2ReleaseConsentControl(createR2B2ReleaseJournalStore({ fetch,
+            accountId: env.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID, bucket: env.NELYON_PRIVATE_AUTHORITY_R2_BUCKET,
+            accessKeyId: env.NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID,
+            secretAccessKey: env.NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY, timeoutMs: 10_000 }));
+          const row = await control.record(review);
+          console.log(JSON.stringify({ releaseId: row.releaseId, status: row.status }));
+          NODE
+
   release-v2-material:
     name: Prepare reviewed B2 V2 material
     if: ${{ inputs.mode == 'release_v2_material' || inputs.mode == 'release_v2_approve' || inputs.mode == 'release_v2_revoke' }}
@@ -798,7 +904,7 @@ jobs:
 
   plan:
     name: Build immutable release plan
-    if: ${{ inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

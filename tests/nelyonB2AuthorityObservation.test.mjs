@@ -6,11 +6,14 @@ import {
   B2_VAULT_EDGE_PARITY_SQL,
   assertReadOnlySql,
   captureB2AuthorityObservation,
+  captureReviewedB2FunctionReadback,
+  createB2ReleaseEvidenceRenewal,
   normalizeB2EdgeSecretDigestInventory,
   readSnapshotDiagnostic,
   selectRecentCompletedBackup,
   verifyB2AuthorityObservation,
 } from '../scripts/nelyon-production-snapshot-adapter.mjs';
+import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
 
 const PROJECT_REF = 'aewwdlvbwpczqyvkwvvj';
 const REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
@@ -185,6 +188,91 @@ test('authority observation captures strict Advisor facts and current Edge inven
   for (const forbidden of ['synthetic-token', EDGE_DIGEST, TAG, NONCE.toString('hex'), 'hmac_tag', 'response_sha256', 'latest']) {
     assert.equal(serialized.includes(forbidden), false, forbidden);
   }
+});
+
+test('V2 renews only technical evidence on the same material release after parity and backup expire', async () => {
+  let time = Date.parse(COMPLETED);
+  let backups = backupRows();
+  const releaseId = `nelyon-b2-v2-${'a'.repeat(64)}`;
+  const fixture = captureOptions();
+  const { calls, ...options } = fixture;
+  const renewal = createB2ReleaseEvidenceRenewal({ ...options, releaseId,
+    now: () => new Date(time).toISOString(),
+    fetchImpl: (url, init) => url.pathname.endsWith('/database/backups')
+      ? response(backups) : options.fetchImpl(url, init),
+  });
+  const first = await renewal.current(10_000);
+  assert.equal(first.releaseId, releaseId);
+  assert.equal(first.vaultEdgeParity.result, 'MATCH');
+  assert.equal(first.backup.status, 'COMPLETED');
+  assert.equal(first.validUntil, '2026-11-22T11:00:02.000Z');
+  time = Date.parse(first.validUntil) - 3_000;
+  assert.strictEqual(await renewal.current(2_000), first);
+  const [second, concurrent] = await Promise.all([renewal.current(4_000), renewal.current(4_000)]);
+  assert.strictEqual(concurrent, second);
+  assert.equal(second.releaseId, first.releaseId);
+  assert.equal(second.backup.evidenceSha256, first.backup.evidenceSha256);
+  assert.notEqual(second.evidenceSha256, first.evidenceSha256);
+  assert.equal(calls.length, 6);
+  assert.ok(calls.every(({ path }) => /\/(secrets|database\/query)$/u.test(path)));
+
+  time += 2 * 86_400_000;
+  await assert.rejects(renewal.current(0));
+  backups = { backups: [{ id: 'renewed', inserted_at: new Date(time - 100_000).toISOString(),
+    is_physical_backup: true, status: 'COMPLETED' }] };
+  const third = await renewal.current(0);
+  assert.notEqual(third.backup.evidenceSha256, first.backup.evidenceSha256);
+  assert.equal(third.releaseId, first.releaseId);
+  assert.equal(third.approvedSha, SHA);
+  assert.equal(third.approvedTreeSha, TREE);
+  const encoded = JSON.stringify(third);
+  assert.ok([EDGE_DIGEST, TAG, NONCE.toString('hex'), 'synthetic-token'].every(value => !encoded.includes(value)));
+
+  time -= 1;
+  await assert.rejects(renewal.current(0));
+});
+
+test('V2 recovery verifies real Edge source bytes and metadata rather than trusting a version change', async () => {
+  const name = 'process-scheduled-publications';
+  const entrypoint = `supabase/functions/${name}/index.ts`;
+  const shared = 'supabase/functions/_shared/r2.ts';
+  const files = [[entrypoint, 'import "../_shared/r2.ts";\n'], [shared, 'export const fixture = 1;\n']];
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const scope = { entrypoint, import_map: null, source_files: files.map(([path, bytes]) => ({ path, sha256: sha(bytes) }))
+    .sort((a, b) => a.path.localeCompare(b.path)) };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha(canonicalJson(scope)) };
+  const metadata = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE',
+    version: 1, verify_jwt: false, import_map: false, ezbr_sha256: 'a'.repeat(64) };
+  const prefix = `/tmp/user_fn_${PROJECT_REF}_${metadata.id}_${metadata.version}/source/`;
+  metadata.entrypoint_path = `${prefix}${entrypoint}`;
+  function transport({ source = files, ending = metadata } = {}) {
+    let calls = 0;
+    return async (url, init) => {
+      assert.equal(url.origin, 'https://api.supabase.com');
+      assert.equal(init.method, 'GET');
+      if (url.pathname === `/v1/projects/${PROJECT_REF}/functions/${name}/body`) {
+        assert.equal(init.headers.Accept, 'multipart/form-data');
+        const form = new FormData();
+        for (const [path, bytes] of source) form.append('file', new Blob([bytes]), `${prefix}${path}`);
+        return new Response(form);
+      }
+      assert.equal(url.pathname, `/v1/projects/${PROJECT_REF}/functions/${name}`);
+      return response(calls++ === 0 ? metadata : ending);
+    };
+  }
+  const read = (fetchImpl, reviewed = contract) => captureReviewedB2FunctionReadback({ token: 'synthetic-only',
+    fetchImpl, contract: reviewed, inventoryRow: metadata });
+  const verified = await read(transport());
+  assert.equal(verified.sourceSha256, contract.source_sha256);
+  assert.equal(verified.providerPackageSha256, metadata.ezbr_sha256);
+  assert.equal(verified.version, 1);
+  assert.doesNotMatch(JSON.stringify(verified), /fixture = 1|synthetic-only/u);
+  for (const source of [files.slice(0, 1), [...files, files[0]], [...files, ['supabase/functions/unreviewed.ts', '1']],
+    [files[0], [shared, 'export const fixture = 2;\n']], [files[0], ['../' + shared, files[1][1]]]]) {
+    await assert.rejects(read(transport({ source })));
+  }
+  await assert.rejects(read(transport({ ending: { ...metadata, ezbr_sha256: 'b'.repeat(64) } })));
+  await assert.rejects(read(transport(), { ...contract, source_sha256: 'c'.repeat(64) }));
 });
 
 test('authority observation ignores unrelated secret rotation and zeroes an injected nonce buffer', async () => {
