@@ -30,6 +30,7 @@ const expectedPaths = [
   'tests/nelyonB2ConcreteAdapters.test.mjs',
   'tests/nelyonB2ExplicitConnection.test.mjs',
   'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
+    'tests/fixtures/nelyonB2V2DisposableRecovery.mjs',
   'tests/nelyonB2HermeticWorkspace.test.mjs',
   'tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs',
   'tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs',
@@ -117,6 +118,8 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
   });
   assert.match(proof.run, /set -euo pipefail/u);
   assert.match(proof.run, /node scripts\/prove-web-control-centers-b2-disposable\.mjs --authority-evidence/u);
+  assert.match(proof.run, /--authority-evidence --release-v2-recovery-proof/u);
+  assert.match(proof.run, /B2_V2_DISPOSABLE_RECOVERY/u);
   assert.match(proof.run, /B2_POSTGRES_CATALOG_CAPABILITY/u);
   assert.match(proof.run, /grep -Fq/u);
   assert.match(proof.run, /\btee\b/u);

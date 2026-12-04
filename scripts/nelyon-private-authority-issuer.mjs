@@ -561,7 +561,7 @@ function validateReleaseCheckpoints(row, revision, fences) {
   let priorVerifiedAt = null;
   for (const [index, entry] of row.checkpoints.entries()) {
     exact(entry, ['stage', 'fence', 'status', 'runId', 'runAttempt', 'enteredAt', 'verifiedAt',
-      'intentId', 'evidenceSha256', 'expectedPostStateSha256']);
+      'dispatchedAt', 'intentId', 'evidenceSha256', 'expectedPostStateSha256']);
     if (entry.stage !== B2_RELEASE_STAGES[index] || !Number.isSafeInteger(entry.fence)
       || entry.fence <= priorFence || entry.fence > revision || fences.has(entry.fence)
       || positiveIntegerString(entry.runId) !== entry.runId || entry.runAttempt !== 1
@@ -569,10 +569,12 @@ function validateReleaseCheckpoints(row, revision, fences) {
         .some(value => typeof value !== 'string' || !HEX64.test(value))) reject();
     const enteredAt = githubTime(entry.enteredAt);
     if (enteredAt !== entry.enteredAt || (priorVerifiedAt !== null && enteredAt < priorVerifiedAt)) reject();
+    if (entry.dispatchedAt !== null
+      && (githubTime(entry.dispatchedAt) !== entry.dispatchedAt || entry.dispatchedAt < enteredAt)) reject();
     if (entry.status === 'PENDING') {
       if (index !== row.checkpoints.length - 1 || entry.verifiedAt !== null || row.status === 'COMPLETED') reject();
-    } else if (entry.status !== 'VERIFIED' || githubTime(entry.verifiedAt) !== entry.verifiedAt
-      || entry.verifiedAt < enteredAt) reject();
+    } else if (entry.status !== 'VERIFIED' || entry.dispatchedAt === null
+      || githubTime(entry.verifiedAt) !== entry.verifiedAt || entry.verifiedAt < entry.dispatchedAt) reject();
     priorFence = entry.fence;
     priorVerifiedAt = entry.verifiedAt;
     fences.add(entry.fence);
@@ -635,6 +637,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
   if ([store.readHead, store.compareAndSwap, now, ...(verifyEffect === undefined ? [] : [verifyEffect])]
     .some(value => typeof value !== 'function' || types.isProxy(value))) reject();
   const { readHead, compareAndSwap } = store;
+  const permits = new WeakMap();
   async function writeRow(current, state, row) {
     if (state.revision === Number.MAX_SAFE_INTEGER) reject();
     const consents = state.consents.filter(item => item.releaseId !== row.releaseId).concat(row);
@@ -680,7 +683,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       }
     }
   }
-  return Object.freeze({
+  const control = Object.freeze({
     readApprovalReference(materialInput) {
       return readReference(materialInput, row => row.status === 'OPEN');
     },
@@ -706,7 +709,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       if (enteredAt < (row.checkpoints.at(-1)?.verifiedAt ?? enteredAt)) reject();
       const intentId = randomBytes(32).toString('hex');
       const entry = { stage, fence: state.revision + 1, status: 'PENDING', runId, runAttempt, enteredAt, intentId,
-        verifiedAt: null, evidenceSha256: evidence.evidenceSha256, expectedPostStateSha256 };
+        dispatchedAt: null, verifiedAt: null, evidenceSha256: evidence.evidenceSha256, expectedPostStateSha256 };
       try {
         await writeRow(current, state, { ...row, checkpoints: [...row.checkpoints, entry] });
         verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: now() });
@@ -715,7 +718,62 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         await discardUndispatched(capability, intentId, current.etag);
         throw error;
       }
-      return Object.freeze({ releaseId: row.releaseId, ...entry });
+      const permit = Object.freeze({ releaseId: row.releaseId, ...entry });
+      permits.set(permit, { capability, evidence, window });
+      return permit;
+    },
+    async dispatch(permit, effect) {
+      const admission = permits.get(permit);
+      if (!admission || typeof effect !== 'function' || types.isProxy(effect)) reject();
+      permits.delete(permit);
+      const { capability, evidence, window } = admission;
+      let dispatchEtag;
+      try {
+        const { current, state, row } = await readApproval(capability, ['OPEN']);
+        const pending = row.checkpoints.at(-1);
+        if (pending?.intentId !== permit.intentId || pending.fence !== permit.fence || pending.dispatchedAt !== null) reject();
+        const dispatchedAt = now();
+        if (dispatchedAt < pending.enteredAt) reject();
+        verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: dispatchedAt });
+        dispatchEtag = current.etag;
+        await writeRow(current, state, { ...row,
+          checkpoints: [...row.checkpoints.slice(0, -1), { ...pending, dispatchedAt }] });
+        verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: now() });
+      } catch (error) {
+        await discardUndispatched(capability, permit.intentId, dispatchEtag);
+        throw error;
+      }
+      // A lost outcome after the conditional claim can only be reconciled from provider state.
+      return effect(permit);
+    },
+    async releaseReservation(capability) {
+      const { current, state, row } = await readApproval(capability, ['OPEN', 'REVOKED']);
+      const pending = row.checkpoints.at(-1);
+      if (pending?.status !== 'PENDING' || pending.dispatchedAt !== null) return false;
+      await writeRow(current, state, { ...row, checkpoints: row.checkpoints.slice(0, -1) });
+      return true;
+    },
+    async executeStage(capability, input, renewal, effect) {
+      exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256']);
+      if (!verifyEffect || typeof renewal?.current !== 'function' || typeof effect !== 'function'
+        || types.isProxy(effect)) reject();
+      const { row, scope } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
+      const checkpoint = row.checkpoints.find(item => item.stage === input.stage);
+      if (checkpoint) {
+        if (checkpoint.expectedPostStateSha256 !== input.expectedPostStateSha256) reject();
+        if (checkpoint.status === 'VERIFIED') {
+          const verified = Object.freeze({ releaseId: row.releaseId, ...checkpoint });
+          if (await verifyEffect(verified, scope) !== checkpoint.expectedPostStateSha256) reject();
+          return verified;
+        }
+        if (checkpoint.dispatchedAt !== null) return control.reconcile(capability);
+        await control.releaseReservation(capability);
+      }
+      if (row.status !== 'OPEN') reject();
+      const evidence = await renewal.current(input.minimumValidityMs);
+      const permit = await control.admit(capability, { ...input, evidence });
+      await control.dispatch(permit, effect);
+      return control.reconcile(capability);
     },
     async reconcile(capability) {
       if (!verifyEffect) reject();
@@ -724,11 +782,12 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       if (!last) return null;
       const entry = Object.freeze({ releaseId: row.releaseId, ...last });
       if (last.status === 'VERIFIED') return entry;
+      if (last.dispatchedAt === null) return entry;
       const observed = await verifyEffect(entry, scope);
       if (observed === null) return entry;
       if (observed !== last.expectedPostStateSha256) reject();
       const verifiedAt = now();
-      if (githubTime(verifiedAt) !== verifiedAt || verifiedAt < last.enteredAt) reject();
+      if (githubTime(verifiedAt) !== verifiedAt || verifiedAt < last.dispatchedAt) reject();
       const verified = { ...last, status: 'VERIFIED', verifiedAt };
       const status = row.status === 'OPEN' && last.stage === B2_RELEASE_STAGES.at(-1) ? 'COMPLETED' : row.status;
       await writeRow(current, state, { ...row, status, checkpoints: [...row.checkpoints.slice(0, -1), verified] });
@@ -757,6 +816,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       return writeRow(current, state, row);
     },
   });
+  return control;
 }
 
 export function readTrustedB2AuthorityObservation(capability) {

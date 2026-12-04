@@ -53,7 +53,7 @@
       },
       {
         "path": "scripts/nelyon-private-authority-issuer.mjs",
-        "sha256": "7a65589e12b6c82255ae4ebc14cb9adc5adf7f1797056068defacaff26ac65e7"
+        "sha256": "6db4f6885343b1a90465539a0c1438242a375e5bead69202bf363d03ab1492ca"
       },
       {
         "path": "scripts/nelyon-private-authority-provider.mjs",
@@ -85,7 +85,7 @@
       },
       {
         "path": "scripts/prove-web-control-centers-b2-disposable.mjs",
-        "sha256": "079bcb59eb1e2e8882c3be85e177cb7b6deae600b41fed0e565eb493f413dea4"
+        "sha256": "163a2cccd0db47073fc416d6bc3f429452d94e580f65f23d4d972660ceb04df9"
       },
       {
         "path": "scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "edfd9239112c7cafd64b79d5ed756d8c391ec324d5ea601753c700beef4bec0b"
+    "closure_sha256": "f456b865c7d3ceaa82cf107cc0c353fb9adc409467cbb5ba5d50941028dfa770"
   },
   "proposed_members": [
     {

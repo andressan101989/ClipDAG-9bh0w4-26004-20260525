@@ -31,6 +31,7 @@ on:
       - tests/nelyonB2ConcreteAdapters.test.mjs
       - tests/nelyonB2ExplicitConnection.test.mjs
       - tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json
+      - tests/fixtures/nelyonB2V2DisposableRecovery.mjs
       - tests/nelyonB2HermeticWorkspace.test.mjs
       - tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs
       - tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs
@@ -107,7 +108,8 @@ jobs:
           set -euo pipefail
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
-          node scripts/prove-web-control-centers-b2-disposable.mjs --authority-evidence 2>&1 | tee "$log"
+          node scripts/prove-web-control-centers-b2-disposable.mjs --authority-evidence --release-v2-recovery-proof 2>&1 | tee "$log"
+          grep -Fq 'B2_V2_DISPOSABLE_RECOVERY' "$log"
           grep -Fq 'B2_POSTGRES_CATALOG_CAPABILITY' "$log"
       - name: Run fail-closed identity regressions
         shell: bash
