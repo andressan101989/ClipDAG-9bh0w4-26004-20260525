@@ -36,20 +36,27 @@ function compilePackage({ read, docker, scratch }) {
   const recoveredEszip = brotliDecompressSync(readback.subarray(4));
   assert.ok(recoveredEszip.equals(eszip));
   writeFileSync(join(outputRoot, 'recovered.eszip'), recoveredEszip);
-  // Match the CLI layout. The unpacking root contains the function directory
-  // and its sibling shared modules.
-  docker([...command, '--network=none', runtime, 'unbundle', '--eszip', '/proof/recovered.eszip',
-    '--output', '/proof/unpacked/ai-handoff']);
-  const unpacked = join(outputRoot, 'unpacked');
+  // The runtime extracts emitted JavaScript. Compare it with a second build
+  // from immutable Git inputs and retain the original TypeScript separately.
+  docker([...command, runtime, 'bundle', '--entrypoint', '/reviewed/ai-handoff/index.ts', '--output', '/proof/reference.eszip']);
+  for (const build of ['recovered', 'reference']) {
+    // Match the CLI layout so shared modules go alongside the function.
+    docker([...command, '--network=none', runtime, 'unbundle', '--eszip', `/proof/${build}.eszip`,
+      '--output', `/proof/${build}-source/ai-handoff`]);
+  }
+  const unpacked = join(outputRoot, 'recovered-source');
   const extracted = readdirSync(unpacked, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile()).map(entry => relative(unpacked, join(entry.parentPath, entry.name)));
   const files = paths.map(path => {
     const matches = extracted.filter(file => file === path);
     assert.equal(matches.length, 1,
       'real ESZIP must contain exactly one reviewed ' + path + ' (reported paths: ' + extracted.slice(0, 12).join(', ') + ')');
-    const bytes = readFileSync(join(unpacked, matches[0]));
-    assert.equal(sha256(bytes), sha256(read('supabase/functions/' + path)));
-    return { path: 'supabase/functions/' + path, bytes };
+    const emitted = readFileSync(join(unpacked, matches[0]));
+    assert.ok(emitted.length > 0);
+    assert.equal(sha256(emitted), sha256(readFileSync(join(outputRoot, 'reference-source', path))),
+      'recovered module differs from the independently compiled Git source: ' + path);
+    const sourcePath = 'supabase/functions/' + path;
+    return { path: sourcePath, bytes: read(sourcePath) };
   });
   return { packageBytes: readback, files };
 }

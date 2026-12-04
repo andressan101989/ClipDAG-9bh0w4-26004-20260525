@@ -76,7 +76,7 @@ env:
 jobs:
   release-v2-consent:
     name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || 'Register protected B2 owner decision' }}
-    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
+    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: production
@@ -280,7 +280,7 @@ jobs:
 
   release-v2-owner-review:
     name: Record persistent B2 owner consent
-    if: ${{ (inputs.mode == 'release_v2_approve' || inputs.mode == 'release_v2_revoke') && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
+    if: ${{ (inputs.mode == 'release_v2_approve' || inputs.mode == 'release_v2_revoke') && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     needs: release-v2-material
     runs-on: ubuntu-24.04
     timeout-minutes: 5
