@@ -300,8 +300,9 @@ test('PG17 catalog predecessor replays the exact hosted ACLs retained by B2', ()
   assert.match(catalogProof, /sql\(productionEquivalentPredecessorAcl\)/u,
     'the production-equivalent DCL must execute before successor evidence is captured');
   assert.ok(catalogProof.indexOf('sql(productionEquivalentPredecessorAcl)')
-    < catalogProof.indexOf("sql(read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql'))"),
+    < catalogProof.indexOf("const b2Migration = read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql')"),
   'the hosted predecessor ACL must be installed before the B2 migration and successor catalog capture');
+  assert.match(catalogProof, /sql\(b2Migration\)/u);
   assert.match(catalogProof, /inherited create RPC ACL exactly matches production predecessor/u,
     'the real PostgreSQL proof must assert the inherited RPC ACL and effective execution matrix');
   assert.match(catalogProof, /public media relation ACL exactly matches production predecessor/u,

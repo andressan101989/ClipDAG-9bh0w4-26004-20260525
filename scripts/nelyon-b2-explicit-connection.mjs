@@ -1065,10 +1065,12 @@ export async function executeB2FunctionDeploymentBatch({
   recordAttempt,
   revalidate,
   initialProof = null,
+  verifyRecoveredFunction,
 }) {
   if (!Array.isArray(manifest) || typeof manifestSha256 !== 'string'
     || (beforeRows !== undefined && !Array.isArray(beforeRows)) || typeof now !== 'function'
-    || ![verifyFunction, deploy, readRows, recordAttempt, revalidate].every(value => typeof value === 'function')) {
+    || ![verifyFunction, deploy, readRows, recordAttempt, revalidate].every(value => typeof value === 'function')
+    || (verifyRecoveredFunction !== undefined && typeof verifyRecoveredFunction !== 'function')) {
     functionDeploymentFail();
   }
   let proof;
@@ -1101,6 +1103,7 @@ export async function executeB2FunctionDeploymentBatch({
       });
     } else {
       latestRows = await readRows();
+      const previousReceiptCount = proof.receipts.length;
       proof = resumeB2FunctionDeploymentAttempt({
         proof,
         manifest,
@@ -1109,8 +1112,15 @@ export async function executeB2FunctionDeploymentBatch({
         currentRows: latestRows,
         capturedAt: proofNow(),
       });
+      if (proof.receipts.length > previousReceiptCount) {
+        if (!verifyRecoveredFunction) functionDeploymentFail();
+        const recovered = proof.receipts.at(-1);
+        const inventoryRow = latestRows.find(row => (row.slug ?? row.name) === recovered.name);
+        await verifyRecoveredFunction(recovered, inventoryRow);
+      }
     }
     await recordAttempt(proof);
+    if (proof.in_flight !== null) functionDeploymentFail();
     const originalRows = proof.before;
     for (const contract of manifest.slice(proof.receipts.length)) {
       revalidate({ completedNames: proof.receipts.map(receipt => receipt.name), proof });
@@ -1182,6 +1192,7 @@ export async function runB2ProtectedFunctions({operation,connection,now=()=>new 
   await executeB2ProtectedMutation({...operation,requestedAt:now(),stage:'functions',mutate:async()=>{
     result=await executeB2FunctionDeploymentBatch({manifest:contracts,manifestSha256,
       now,verifyFunction:connection.verifyFunction,initialProof:preparedProof,
+      verifyRecoveredFunction:connection.verifyRecoveredFunction,
       readRows:connection.readFunctionRows,recordAttempt:connection.recordFunctionAttempt,
       revalidate:()=>revalidate(),deploy:functionName=>connection.execute({executable:connection.binaryPath,cwd:connection.repositoryRoot,
         args:['functions','deploy',functionName,'--project-ref',PROJECT,'--use-api'],

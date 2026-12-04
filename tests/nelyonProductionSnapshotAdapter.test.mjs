@@ -2847,6 +2847,24 @@ test('B2 cron postcheck accepts only the exact scheduled-publication wake delta'
   ), /REMOTE_POSTCHECK_FAILED|INVALID_SNAPSHOT/);
 });
 
+test('protected B2 plan rejects drift in earlier migration names with the same count and latest row', async () => {
+  const adapter = await loadAdapter();
+  const rows = [{ version: '20261102000000', name: 'earlier' }, { version: '20261107053930', name: 'baseline' }];
+  const names = rows.map(row => row.version + '_' + row.name);
+  const baseline = { migration_count: rows.length, latest_migration: names.at(-1), evidence_digests: {
+    migrations: createHash('sha256').update(JSON.stringify(names) + '\n').digest('hex'),
+  } };
+  const capture = remoteRows => adapter.captureB2ReleaseMigrationLedger({ baseline, token: 'fixture-secret',
+    fetchImpl: async (url, init) => {
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/migrations');
+      assert.equal(init.method, 'GET');
+      return Response.json(remoteRows);
+    } });
+  assert.deepEqual((await capture(rows)).items, rows);
+  await assert.rejects(capture([{ ...rows[0], name: 'divergent' }, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
+  await assert.rejects(capture([...rows, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
+});
+
 test('F5 post-release facts forbid retroactive enrollment and any release-window financial delta', async () => {
   const adapter = await loadAdapter();
   const pre = {

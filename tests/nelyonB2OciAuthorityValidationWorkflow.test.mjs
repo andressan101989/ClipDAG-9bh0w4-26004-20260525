@@ -15,6 +15,7 @@ const expectedPaths = [
   'scripts/nelyon-b2-authority-preparation.mjs',
   'scripts/nelyon-b2-explicit-connection.mjs',
   'scripts/nelyon-b2-hermetic-workspace.mjs',
+    'scripts/nelyon-b2-readonly-migration-plan.mjs',
   'scripts/nelyon-private-authority-cli.mjs',
   'scripts/nelyon-private-authority-issuer.mjs',
   'scripts/nelyon-private-authority-provider.mjs',
@@ -25,12 +26,17 @@ const expectedPaths = [
   'tests/nelyonB2AuthorityEvidenceProof.test.mjs',
   'tests/nelyonB2AuthorityPreparation.test.mjs',
   'tests/nelyonB2AuthorityIssuer.test.mjs',
+    'tests/nelyonB2AuthorityObservation.test.mjs',
+    'tests/nelyonB2AuthorityObservationWorkflow.test.mjs',
   'tests/nelyonB2ConcreteAdapters.test.mjs',
   'tests/nelyonB2ExplicitConnection.test.mjs',
+    'tests/nelyonB2FunctionDeploymentProof.test.mjs',
   'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
+    'tests/fixtures/nelyonB2V2DisposableRecovery.mjs',
   'tests/nelyonB2HermeticWorkspace.test.mjs',
   'tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs',
   'tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs',
+    'tests/nelyonB2ReadOnlyMigrationPlan.test.mjs',
   'tests/nelyonB2R2AccessProbeWorkflow.test.mjs',
   'tests/nelyonB2SnapshotRecovery.test.mjs',
   'tests/nelyonSnapshotDiagnostics.test.mjs',
@@ -115,6 +121,8 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
   });
   assert.match(proof.run, /set -euo pipefail/u);
   assert.match(proof.run, /node scripts\/prove-web-control-centers-b2-disposable\.mjs --authority-evidence/u);
+  assert.match(proof.run, /--authority-evidence --release-v2-recovery-proof/u);
+  assert.match(proof.run, /B2_V2_DISPOSABLE_RECOVERY/u);
   assert.match(proof.run, /B2_POSTGRES_CATALOG_CAPABILITY/u);
   assert.match(proof.run, /grep -Fq/u);
   assert.match(proof.run, /\btee\b/u);
@@ -134,7 +142,9 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
   assert.ok(job.steps.indexOf(install) < job.steps.indexOf(pooler));
   assert.ok(job.steps.indexOf(install) < job.steps.indexOf(health));
   assert.equal(health.run,
-    'node --test --test-name-pattern="health|B2 pre capture" tests/nelyonProductionSnapshotAdapter.test.mjs');
+    'node --test --test-name-pattern="health|B2 pre capture|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs');
+  assert.equal(step(job, 'Run read-only migration plan contracts').run,
+    'node --test tests/nelyonB2ReadOnlyMigrationPlan.test.mjs');
   assert.ok(job.steps.indexOf(pooler) < job.steps.indexOf(transport));
   assert.ok(job.steps.indexOf(transport) < job.steps.indexOf(issuance));
   assert.deepEqual(transport.env, {

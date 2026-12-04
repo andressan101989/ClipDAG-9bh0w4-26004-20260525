@@ -38,6 +38,62 @@ test('authority observation is a separate terminal workflow mode and skips the n
   assert.doesNotMatch(observer, /needs:\s*\[?plan/u);
 });
 
+test('V2 material preparation is a terminal read-only path in the canonical release workflow', () => {
+  assert.match(workflow, /\n\s+- release_v2_material\n/u);
+  const material = job('release-v2-material', 'release-v2-owner-review');
+  assert.match(material, /if:\s*\$\{\{ inputs\.mode == 'release_v2_material'/u);
+  assert.match(material, /prepareB2ReleaseMaterialScope/u);
+  assert.match(material, /GITHUB_SHA/u);
+  assert.match(material, /persist-credentials:\s*false/u);
+  assert.match(material, /node-version:\s*'24\.21\.0'/u);
+  assert.match(material, /name:\s*nelyon-b2-release-material-/u);
+  assert.doesNotMatch(material, /environment:|secrets\.|actions:\s*write|deployments:\s*write|\bauthority-issue\b/u);
+  const plan = job('plan', 'private-authority-check');
+  assert.match(plan, /inputs\.mode != 'release_v2_material'/u);
+});
+
+test('V2 owner review uses a dedicated environment and cannot enter the production plan plane', () => {
+  const review = job('release-v2-owner-review', 'r2-runtime-access-probe');
+  assert.match(review, /environment:\s*nelyon-release-owner-consent/u);
+  assert.match(review, /name:\s*Record persistent B2 owner consent/u);
+  assert.match(review, /inputs\.mode == 'release_v2_approve'/u);
+  assert.match(review, /inputs\.mode == 'release_v2_revoke'/u);
+  assert.match(review, /needs:\s*release-v2-material/u);
+  assert.match(review, /github\.actor_id == vars\.NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.doesNotMatch(review, /secrets\.|:\s*write\b|env:\s*production/u);
+  const plan = job('plan', 'private-authority-check');
+  for (const mode of ['release_v2_approve', 'release_v2_revoke']) {
+    assert.ok(plan.includes(`inputs.mode != '${mode}'`), `${mode} must skip production`);
+  }
+});
+
+test('V2 registration authenticates an already completed review and cannot enter deployment', () => {
+  const registrar = job('release-v2-consent', 'release-v2-material');
+  assert.match(registrar, /inputs\.mode == 'release_v2_record'/u);
+  assert.match(registrar, /environment:\s*production/u);
+  assert.match(registrar, /actions:\s*read/u);
+  assert.match(registrar, /Authenticate and record completed B2 review/u);
+  assert.match(registrar, /authenticatePersistentOwnerDecision/u);
+  assert.match(registrar, /dispatcherId:\s*env\.NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.match(registrar, /createR2B2ReleaseJournalStore/u);
+  assert.match(registrar, /prepareB2ReleaseMaterialScope/u);
+  const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');
+  assert.ok(planBoundary > 0);
+  assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
+  assert.doesNotMatch(registrar, /deployments:\s*write|id-token:\s*write|cancel-in-progress:\s*true|group:\s*nelyon-supabase-production/u);
+  const controlledPlan = registrar.slice(planBoundary);
+  assert.match(controlledPlan, /inputs\.mode == 'release_v2_plan'/u);
+  assert.match(controlledPlan, /executeProtectedB2PersistentPlan/u);
+  assert.match(controlledPlan, /NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.doesNotMatch(controlledPlan, /db push|functions deploy|authority-issue/u);
+  assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY:'));
+  const plan = job('plan', 'private-authority-check');
+  assert.match(plan, /inputs\.mode != 'release_v2_record'/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_plan'/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_gate'/u);
+  assert.match(controlledPlan, /executeProtectedB2PersistentGate/u);
+});
+
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {
   assert.match(workflow, /\n\s+- authority_issue\n/u);
   assert.match(workflow, /run-name:.*authority_issue.*inputs\.release_id/u);

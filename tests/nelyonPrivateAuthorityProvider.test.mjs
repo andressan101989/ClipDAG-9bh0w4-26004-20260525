@@ -66,6 +66,59 @@ const publisherHead = (etag = ETAG) => new Response(null, {
 const publisherGet = (bytes = BYTES, etag = ETAG) => new Response(bytes, {
   headers: { ...publisherHeaders(etag), 'content-length': String(bytes.length) },
 });
+
+test('release journal CAS uses exact readback and never repeats an ambiguous conditional write', async () => {
+  const next = Buffer.from('{"admission":"run-9011","revision":1}');
+  const requests = [];
+  let visible = null;
+  let writeId = null;
+  const store = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    requests.push([request.method, request.headers.get('if-none-match'), request.headers.get('if-match')]);
+    assert.equal(new URL(request.url).pathname,
+      '/synthetic-authority/internal/release-journal/v2/aewwdlvbwpczqyvkwvvj/production/head.json');
+    if (request.method === 'PUT') {
+      visible = Buffer.from(await request.arrayBuffer());
+      writeId = request.headers.get('x-amz-meta-nelyon-write-id');
+      throw new Error('provider committed but caller lost the response');
+    }
+    if (!visible) return new Response(null, { status: 404 });
+    return new Response(visible, { headers: { 'content-length': String(visible.length), 'content-type': 'application/json',
+      etag: ETAG, 'x-amz-meta-nelyon-content-sha256': digest(visible), 'x-amz-meta-nelyon-write-id': writeId } });
+  }));
+  assert.equal(await store.readHead(), null);
+  const created = await store.compareAndSwap(null, next);
+  assert.deepEqual(created.bytes, next);
+  assert.deepEqual(requests, [['GET', null, null], ['PUT', '*', null], ['GET', null, null]]);
+  const replacement = Buffer.from('{"admission":"run-9012","revision":2}');
+  const replaced = await store.compareAndSwap(created.etag, replacement);
+  assert.deepEqual(replaced.bytes, replacement);
+  assert.deepEqual(requests.slice(-2), [['PUT', null, ETAG], ['GET', null, null]]);
+});
+
+test('release journal cannot admit from a stale comparator or an unconfirmed write', async () => {
+  let puts = 0;
+  const conflict = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    assert.equal(request.method, 'PUT');
+    puts += 1;
+    return new Response(null, { status: 412 });
+  }));
+  assert.equal(await conflict.compareAndSwap(ETAG, BYTES), null);
+  assert.equal(puts, 1);
+  const unknown = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    if (request.method === 'PUT') { puts += 1; return new Response(null, { status: 504 }); }
+    return new Response(null, { status: 404 });
+  }));
+  await rejected(unknown.compareAndSwap(null, BYTES));
+  assert.equal(puts, 2);
+  const sameBytesDifferentWriter = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    if (request.method === 'PUT') {
+      assert.notEqual(request.headers.get('x-amz-meta-nelyon-write-id'), SHA);
+      throw new Error('lost acknowledgement');
+    }
+    return publisherGet();
+  }));
+  await rejected(sameBytesDifferentWriter.compareAndSwap(null, BYTES));
+});
 function fakeReader(overrides = {}) {
   const calls = [];
   return { calls, fetch: async request => {

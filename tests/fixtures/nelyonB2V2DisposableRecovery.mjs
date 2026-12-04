@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { createHash, createHmac } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
+import { createB2AuthorityIssuanceGithubObserver, createB2ReleaseConsentControl } from '../../scripts/nelyon-private-authority-issuer.mjs';
+import { captureReviewedB2FunctionReadback, createB2ReleaseEvidenceRenewal } from '../../scripts/nelyon-production-snapshot-adapter.mjs';
+import { canonicalJson } from '../../scripts/nelyon-production-release.mjs';
+
+const runtime = 'supabase/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e';
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function compilePackage({ read, docker, scratch }) {
+  const sourceRoot = join(scratch, 'v2-edge-source');
+  const outputRoot = join(scratch, 'v2-edge-output');
+  const paths = ['ai-handoff/index.ts', 'ai-handoff/core.ts', '_shared/r2.ts'];
+  for (const path of paths) {
+    const directory = path.slice(0, path.lastIndexOf('/'));
+    mkdirSync(join(sourceRoot, directory), { recursive: true });
+    writeFileSync(join(sourceRoot, path), read('supabase/functions/' + path));
+  }
+  mkdirSync(outputRoot);
+  const command = ['run', '--rm', '--platform=linux/amd64', '--workdir', '/reviewed',
+    '--user', `${process.getuid()}:${process.getgid()}`, '--env', 'HOME=/proof', '--env', 'DENO_DIR=/proof/deno-cache',
+    '--mount', `type=bind,src=${sourceRoot},dst=/reviewed,readonly`,
+    '--mount', `type=bind,src=${outputRoot},dst=/proof`];
+  docker([...command, runtime, 'bundle', '--entrypoint', '/reviewed/ai-handoff/index.ts', '--output', '/proof/edge.eszip']);
+  const eszip = readFileSync(join(outputRoot, 'edge.eszip'));
+  assert.match(eszip.subarray(0, 8).toString(), /^ESZIP2/u);
+  const packageBytes = Buffer.concat([Buffer.from('EZBR'), brotliCompressSync(eszip,
+    { params: { [constants.BROTLI_PARAM_QUALITY]: 6 } })]);
+  writeFileSync(join(outputRoot, 'deployed.ezbr'), packageBytes);
+  const readback = readFileSync(join(outputRoot, 'deployed.ezbr'));
+  assert.equal(sha256(readback), sha256(packageBytes));
+  const recoveredEszip = brotliDecompressSync(readback.subarray(4));
+  assert.ok(recoveredEszip.equals(eszip));
+  writeFileSync(join(outputRoot, 'recovered.eszip'), recoveredEszip);
+  // The runtime extracts emitted JavaScript. Compare it with a second build
+  // from immutable Git inputs and retain the original TypeScript separately.
+  docker([...command, runtime, 'bundle', '--entrypoint', '/reviewed/ai-handoff/index.ts', '--output', '/proof/reference.eszip']);
+  for (const build of ['recovered', 'reference']) {
+    // Match the CLI layout so shared modules go alongside the function.
+    docker([...command, '--network=none', runtime, 'unbundle', '--eszip', `/proof/${build}.eszip`,
+      '--output', `/proof/${build}-source/ai-handoff`]);
+  }
+  const unpacked = join(outputRoot, 'recovered-source');
+  const extracted = readdirSync(unpacked, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile()).map(entry => relative(unpacked, join(entry.parentPath, entry.name)));
+  const files = paths.map(path => {
+    const matches = extracted.filter(file => file === path);
+    assert.equal(matches.length, 1,
+      'real ESZIP must contain exactly one reviewed ' + path + ' (reported paths: ' + extracted.slice(0, 12).join(', ') + ')');
+    const emitted = readFileSync(join(unpacked, matches[0]));
+    assert.ok(emitted.length > 0);
+    assert.equal(sha256(emitted), sha256(readFileSync(join(outputRoot, 'reference-source', path))),
+      'recovered module differs from the independently compiled Git source: ' + path);
+    const sourcePath = 'supabase/functions/' + path;
+    return { path: sourcePath, bytes: read(sourcePath) };
+  });
+  return { packageBytes: readback, files };
+}
+
+/** Approvals, provider identity and control-plane transport are fixtures. The
+ * migration/queries and ESZIP creation/extraction run on real isolated engines. */
+export async function proveB2V2DisposableRecovery({ material, applyMigration, readMigration, read, docker, scratch }) {
+  const { scope, releaseId } = material;
+  const { schemaVersion, kind, owner, branch, operations, ...materialInput } = scope;
+  const reviewRun = '99901';
+  const environmentId = '99902';
+  const reviewer = { login: owner, id: 99903 };
+  const environment = { name: 'nelyon-release-owner-consent', id: Number(environmentId) };
+  const completed = { status: 'completed', conclusion: 'success', head_sha: scope.reviewedSourceSha, run_attempt: 1 };
+  const apiResponses = new Map([
+    ['', { owner: reviewer }],
+    ['/environments/' + environment.name, { ...environment, can_admins_bypass: false,
+      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+      protection_rules: [{ type: 'required_reviewers', prevent_self_review: true, reviewers: [{ type: 'User', reviewer }] }] }],
+    ['/environments/' + environment.name + '/deployment-branch-policies',
+      { total_count: 1, branch_policies: [{ name: 'main', type: 'branch' }] }],
+    ['/actions/runs/' + reviewRun, { ...completed, id: Number(reviewRun), event: 'workflow_dispatch', head_branch: 'main',
+      path: scope.workflowPath, repository: { full_name: scope.repository }, actor: { id: 99904 }, triggering_actor: { id: 99904 },
+      display_title: 'Nelyon B2 consent | approve | ' + releaseId, updated_at: '2026-12-01T04:00:00Z' }],
+    ['/actions/runs/' + reviewRun + '/attempts/1/jobs', { total_count: 1, jobs: [
+      { ...completed, id: 99905, run_id: Number(reviewRun), name: 'Record persistent B2 owner consent' }] }],
+    ['/actions/runs/' + reviewRun + '/approvals', [{ user: reviewer, state: 'approved', environments: [environment],
+      comment: 'NELYON_RELEASE_V2_APPROVE ' + releaseId }]],
+    ['/git/commits/' + scope.reviewedSourceSha, { sha: scope.reviewedSourceSha, tree: { sha: scope.reviewedSourceTreeSha } }],
+  ]);
+  const observer = createB2AuthorityIssuanceGithubObserver({ repository: scope.repository, workflowPath: scope.workflowPath,
+    apiOrigin: 'https://api.github.com', githubToken: 'disposable-only', fetchImpl: async (url, init) => {
+      assert.equal(init.method, 'GET');
+      const value = apiResponses.get(new URL(url).pathname.slice(('/repos/' + scope.repository).length));
+      return value === undefined ? new Response(null, { status: 404 }) : Response.json(value);
+    } });
+  const approval = await observer.authenticatePersistentOwnerDecision({ materialInput, runId: reviewRun,
+    environmentId, decision: 'approve' }).catch(error => { throw new Error('Disposable owner review rejected', { cause: error }); });
+  let time = Date.parse('2026-12-01T08:00:00.000Z');
+  const now = () => new Date(time).toISOString();
+  let revision = 0;
+  const body = Buffer.from('{"consents":[],"revision":0,"schemaVersion":2}\n');
+  const entry = (bytes, etag) => ({ bytes, etag, sha256: sha256(bytes) });
+  let head = entry(body, '"' + '0'.repeat(32) + '"');
+  const store = { readHead: async () => head, compareAndSwap: async (etag, bytes) => {
+    if (etag !== head.etag) return null;
+    head = entry(bytes, '"' + (++revision).toString(16).padStart(32, '0') + '"');
+    return head;
+  } };
+  let freshBackupReads = 0;
+  const renewalConfig = { releaseId, approvedSha: scope.reviewedSourceSha, approvedTreeSha: scope.reviewedSourceTreeSha,
+    repository: scope.repository, token: 'disposable-only', now,
+    backupPolicy: { required_status: 'COMPLETED', require_physical: true, max_age_seconds: 86_400 },
+    fetchImpl: async (url, init) => {
+      const key = 'a'.repeat(64);
+      if (url.pathname.endsWith('/database/backups')) {
+        freshBackupReads++;
+        return Response.json({ backups: [{ id: 'disposable-backup',
+          inserted_at: new Date(time - 30_000).toISOString(), status: 'COMPLETED', is_physical_backup: true }] });
+      }
+      if (url.pathname.endsWith('/secrets')) return Response.json([{ name: 'CALL_DISPATCH_SECRET', value: key }]);
+      assert.ok(url.pathname.endsWith('/database/query'));
+      const nonce = Buffer.from(JSON.parse(init.body).parameters[0], 'hex');
+      const hmac_tag = createHmac('sha256', Buffer.from(key, 'hex')).update(nonce).digest('hex');
+      return Response.json([{ snapshot: { schema_version: 1, complete: true, hmac_tag } }], { status: 201 });
+    } };
+  const hashes = new Map();
+  const migrationSha = sha256(canonicalJson({ migration: material.manifest.migration, installed: true }));
+  const deployedPackage = join(scratch, 'deployed-version-1.ezbr');
+  let packagedEdge;
+  const verifyEffect = async ({ stage }) => {
+    if (stage === 'migrations') return readMigration() ? migrationSha : null;
+    if (stage !== 'function:ai-handoff') return hashes.get(stage) ?? null;
+    if (!existsSync(deployedPackage)) return null;
+    const digest = sha256(readFileSync(deployedPackage));
+    const name = 'ai-handoff';
+    const id = '01010101-0202-0303-0404-050505050505';
+    const version = 1;
+    const prefix = `/tmp/user_fn_${scope.projectRef}_${id}_${version}/source/`;
+    const entrypoint = 'supabase/functions/ai-handoff/index.ts';
+    const source_files = packagedEdge.files.map(({ path, bytes }) => ({ path, sha256: sha256(bytes) }))
+      .sort((left, right) => left.path.localeCompare(right.path));
+    const source = { entrypoint, import_map: null, source_files };
+    const contract = { ...source, name, verify_jwt: false, source_sha256: sha256(canonicalJson(source)) };
+    const reviewedFunction = material.manifest.functions.find(item => item.name === name);
+    assert.equal(contract.source_sha256, reviewedFunction.source_sha256);
+    const inventoryRow = { id, slug: name, version, status: 'ACTIVE', ezbr_sha256: digest,
+      verify_jwt: false, import_map: false, entrypoint_path: prefix + entrypoint };
+    const output = await captureReviewedB2FunctionReadback({ contract, inventoryRow, token: 'disposable-only',
+      expectedVersion: version,
+      readArchive: async () => ({ bytes: readFileSync(deployedPackage), encoding: 'identity' }),
+      fetchImpl: async url => {
+        if (!url.pathname.endsWith('/body')) return Response.json(inventoryRow);
+        const form = new FormData();
+        for (const { path, bytes } of packagedEdge.files) {
+          form.append('file', new Blob([bytes]), prefix + path);
+        }
+        return new Response(form);
+      } });
+    assert.equal(output.version, version);
+    return output.providerPackageSha256;
+  };
+  const open = () => createB2ReleaseConsentControl(store, { now, verifyEffect });
+  const first = open();
+  await first.record(approval).catch(error => { throw new Error('Disposable journal registration rejected', { cause: error }); });
+  let applies = 0;
+  const input = (stage, expectedPostStateSha256, runId = '99906') =>
+    ({ stage, runId, runAttempt: 1, minimumValidityMs: 30_000, expectedPostStateSha256 });
+  const renewal = createB2ReleaseEvidenceRenewal(renewalConfig);
+  for (const stage of ['plan', 'gate']) {
+    const digest = sha256(stage + releaseId);
+    const checkpoint = await first.executeStage(approval, input(stage, digest), renewal,
+      () => hashes.set(stage, digest)).catch(error => { throw new Error('Disposable ' + stage + ' rejected', { cause: error }); });
+    assert.equal(checkpoint.status, 'VERIFIED');
+  }
+  await assert.rejects(first.executeStage(approval, input('migrations', migrationSha), renewal, () => {
+    applies++;
+    applyMigration();
+    throw new Error('disposable runner interrupted after PostgreSQL effect');
+  }), /runner interrupted/u);
+  time += 3 * 3_600_000;
+  const next = open();
+  const reference = await next.readApprovalReference(materialInput);
+  const verifiedApproval = await observer.authenticatePersistentOwnerDecision({ materialInput, ...reference });
+  const restartedRenewal = createB2ReleaseEvidenceRenewal(renewalConfig);
+  assert.equal((await next.executeStage(verifiedApproval, input('migrations', migrationSha, '99907'),
+    restartedRenewal, () => assert.fail('the physical migration must not be replayed'))).status, 'VERIFIED');
+  assert.equal(applies, 1);
+  packagedEdge = compilePackage({ read, docker, scratch });
+  const packageSha256 = sha256(packagedEdge.packageBytes);
+  const edge = input('function:ai-handoff', packageSha256, '99907');
+  await assert.rejects(next.executeStage(verifiedApproval, edge, restartedRenewal, () => {
+    writeFileSync(deployedPackage, packagedEdge.packageBytes, { flag: 'wx' });
+    throw new Error('disposable Edge acknowledgment lost');
+  }), /Edge acknowledgment lost/u);
+  assert.equal((await open().executeStage(verifiedApproval, { ...edge, runId: '99908' }, restartedRenewal,
+    () => assert.fail('the Edge package must not be written twice'))).status, 'VERIFIED');
+  assert.equal(freshBackupReads, 2, 'expired evidence was renewed without another review');
+  return { releaseId, applies, approvals: 1, freshBackupReads, packageSha256,
+    hostedVersionObserved: false };
+}
