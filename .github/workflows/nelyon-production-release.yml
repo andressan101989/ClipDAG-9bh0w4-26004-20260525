@@ -114,7 +114,7 @@ jobs:
           import { readFileSync } from 'node:fs';
           const verifier = './scripts/nelyon-private-runtime-closure.mjs';
           if (process.versions.node !== '24.21.0' || createHash('sha256').update(readFileSync(verifier)).digest('hex')
-            !== '232a784c9e0444406a90036ee1940508646fef32c3b311bf17444f86d17f1717') {
+            !== '31ffce3e846fe3fb65fb69e685ed3205299a85b634b5c867e670452d023185b7') {
             throw new Error('Protected B2 closure verifier does not match its pin');
           }
           const { buildPrivateRuntimeClosure } = await import(verifier);
@@ -527,7 +527,6 @@ jobs:
             'scripts/nelyon-b2-explicit-connection.mjs',
             'scripts/nelyon-b2-function-deployment-proof.mjs',
             'scripts/nelyon-b2-hermetic-workspace.mjs',
-            'scripts/nelyon-b2-readonly-migration-plan.mjs',
             'scripts/nelyon-b2-recovery-provenance.mjs',
             'scripts/nelyon-b2-source-parity.mjs',
             'scripts/nelyon-private-authority-cli.mjs',
@@ -777,7 +776,6 @@ jobs:
             'scripts/nelyon-b2-explicit-connection.mjs',
             'scripts/nelyon-b2-function-deployment-proof.mjs',
             'scripts/nelyon-b2-hermetic-workspace.mjs',
-            'scripts/nelyon-b2-readonly-migration-plan.mjs',
             'scripts/nelyon-b2-recovery-provenance.mjs',
             'scripts/nelyon-b2-source-parity.mjs',
             'scripts/nelyon-private-authority-cli.mjs',
@@ -1291,7 +1289,6 @@ jobs:
             'scripts/nelyon-b2-explicit-connection.mjs',
             'scripts/nelyon-b2-function-deployment-proof.mjs',
             'scripts/nelyon-b2-hermetic-workspace.mjs',
-            'scripts/nelyon-b2-readonly-migration-plan.mjs',
             'scripts/nelyon-b2-recovery-provenance.mjs',
             'scripts/nelyon-b2-source-parity.mjs',
             'scripts/nelyon-private-authority-cli.mjs',

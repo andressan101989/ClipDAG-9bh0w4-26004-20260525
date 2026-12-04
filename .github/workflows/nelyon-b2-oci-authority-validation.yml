@@ -16,6 +16,7 @@ on:
       - scripts/nelyon-b2-authority-preparation.mjs
       - scripts/nelyon-b2-explicit-connection.mjs
       - scripts/nelyon-b2-hermetic-workspace.mjs
+      - scripts/nelyon-b2-readonly-migration-plan.mjs
       - scripts/nelyon-private-authority-cli.mjs
       - scripts/nelyon-private-authority-issuer.mjs
       - scripts/nelyon-private-authority-provider.mjs
@@ -35,6 +36,7 @@ on:
       - tests/nelyonB2HermeticWorkspace.test.mjs
       - tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs
       - tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs
+      - tests/nelyonB2ReadOnlyMigrationPlan.test.mjs
       - tests/nelyonB2R2AccessProbeWorkflow.test.mjs
       - tests/nelyonB2SnapshotRecovery.test.mjs
       - tests/nelyonSnapshotDiagnostics.test.mjs
@@ -93,7 +95,10 @@ jobs:
         run: node --test tests/nelyonB2AuthorityObservation.test.mjs tests/nelyonB2AuthorityObservationWorkflow.test.mjs
       - name: Run bounded snapshot health regressions
         shell: bash
-        run: node --test --test-name-pattern="health|B2 pre capture" tests/nelyonProductionSnapshotAdapter.test.mjs
+        run: node --test --test-name-pattern="health|B2 pre capture|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs
+      - name: Run read-only migration plan contracts
+        shell: bash
+        run: node --test tests/nelyonB2ReadOnlyMigrationPlan.test.mjs
       - name: Run protected pooler fallback regressions
         shell: bash
         run: node --test --test-concurrency=1 tests/nelyonB2ConcreteAdapters.test.mjs tests/nelyonB2ExplicitConnection.test.mjs tests/nelyonB2HermeticWorkspace.test.mjs tests/nelyonB2MigrationProofRetention.test.mjs tests/nelyonB2RecoveryProvenanceLoader.test.mjs tests/nelyonB2SnapshotRecovery.test.mjs tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs tests/nelyonSnapshotDiagnostics.test.mjs

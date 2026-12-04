@@ -5504,6 +5504,12 @@ function baselineMigrationName(item) {
   return `${item.version}_${item.name}`;
 }
 
+function hasExactBaselineMigrationPrefix(baseline, items) {
+  const names = items.slice(0, baseline.migration_count).map(baselineMigrationName);
+  return names.length === baseline.migration_count
+    && sha256(canonicalJson(names)) === baseline.evidence_digests?.migrations;
+}
+
 function hasExactBaselineMigrationAppend(policy, migrations, expectedLatestMigration, expectedAppendCount = 1) {
   const baseline = policy?.baseline;
   const baselineCount = baseline?.migration_count;
@@ -5514,8 +5520,7 @@ function hasExactBaselineMigrationAppend(policy, migrations, expectedLatestMigra
     || !Array.isArray(migrations.items) || migrations.items.length !== migrations.count
     || `${migrations.latest?.version}_${migrations.latest?.name}` !== expectedLatestMigration
     || canonicalJson(migrations.latest) !== canonicalJson(migrations.items.at(-1) ?? null)) return false;
-  const baselineNames = migrations.items.slice(0, baselineCount).map(baselineMigrationName);
-  return sha256(canonicalJson(baselineNames)) === baseline.evidence_digests.migrations;
+  return hasExactBaselineMigrationPrefix(baseline, migrations.items);
 }
 
 export function verifyRecoveryInfrastructureBaseline({
@@ -6672,8 +6677,69 @@ function normalizeMigrations(body) {
   return { complete: true, count: items.length, latest: items.at(-1) ?? null, items, sha256: sha256(canonicalJson(items)) };
 }
 
+// Read-only planning produces no CLI-shaped evidence or release authority.
+// Reconciliation semantics: supabase/cli v2.120.0 migration-pending.ts,
+// default path only (no include-all, roles, seeds, vault or disabled migrations).
+const VERSION = /^20[0-9]{12}$/;
+const PATH = /^supabase\/migrations\/(20[0-9]{12})_[A-Za-z0-9][A-Za-z0-9_-]*\.sql$/;
+const reject = code => { throw new Error(code); };
+function canonical(value) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && Object.getPrototypeOf(value) === Object.prototype) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
+  }
+  reject('INVALID_JSON');
+}
+
+export function planReadOnlyMigrations({ projectRef, sourceSha, migrationsEnabled, localFiles, remoteRows, manifest }) {
+  if (projectRef !== PRODUCTION_PROJECT_REF) reject('PROJECT_MISMATCH');
+  if (typeof sourceSha !== 'string' || !/^[a-f0-9]{40}$/.test(sourceSha)) reject('SOURCE_SHA_INVALID');
+  if (migrationsEnabled !== true) reject('MIGRATIONS_DISABLED_OR_UNKNOWN');
+  if (!Array.isArray(localFiles)) reject('LOCAL_INVENTORY_INVALID');
+  const local = localFiles.map(file => {
+    const match = typeof file?.path === 'string' && file.path.match(PATH);
+    if (!match || !(typeof file.content === 'string' || Buffer.isBuffer(file.content))) reject('LOCAL_INVENTORY_INVALID');
+    return { path: file.path, version: match[1], sha256: sha256(file.content) };
+  }).sort((a,b) => a.version < b.version ? -1 : a.version > b.version ? 1 : 0);
+  if (new Set(local.map(f=>f.version)).size !== local.length) reject('LOCAL_INVENTORY_DUPLICATE');
+  if (!Array.isArray(remoteRows)) reject('REMOTE_LEDGER_INVALID');
+  const remote = remoteRows.map(row => {
+    if (!row || Object.keys(row).length !== 1 || typeof row.version !== 'string' || !VERSION.test(row.version)) reject('REMOTE_LEDGER_INVALID');
+    return row.version;
+  });
+  if (remote.some((version,i)=>i > 0 && remote[i-1] >= version)) reject('REMOTE_LEDGER_UNSORTED_OR_DUPLICATE');
+  let i=0, j=0;
+  const missing=[], unapplied=[];
+  while (i < remote.length && j < local.length) {
+    if (remote[i] === local[j].version) { i++; j++; }
+    else if (remote[i] < local[j].version) missing.push(remote[i++]);
+    else unapplied.push(local[j++].path);
+  }
+  if (j === local.length) missing.push(...remote.slice(i));
+  if (missing.length) reject('MISSING_LOCAL');
+  if (unapplied.length) reject('MISSING_REMOTE');
+  const pending=local.slice(remote.length);
+  if (manifest?.identity?.approved_sha !== sourceSha) reject('MANIFEST_SOURCE_SHA_MISMATCH');
+  const declared=manifest?.resources?.migrations;
+  if (!Array.isArray(declared) || declared.length !== pending.length) reject('MANIFEST_MISMATCH');
+  const expected=[...declared].sort((a,b)=>String(a?.version).localeCompare(String(b?.version)));
+  if (expected.some((item,index)=>item?.path !== pending[index].path || item?.version !== pending[index].version || item?.sha256 !== pending[index].sha256)) reject('MANIFEST_MISMATCH');
+  return {
+    source:'supabase-management-read-only-ledger-plan/v1',
+    cli_version_semantics:'2.120.0',
+    project_ref:projectRef, source_sha:sourceSha,
+    deployment_authorized:false,
+    pending_versions:pending.map(f=>f.version), pending_files:pending.map(f=>f.path),
+    local_inventory_sha256:sha256(canonical(local)),
+    remote_ledger_sha256:sha256(canonical(remote)),
+    manifest_sha256:sha256(canonical(manifest)),
+  };
+}
+
 /** The ledger reader used for the V2 plan never mints a PostgreSQL role. */
-export async function captureB2ReleaseMigrationLedger({ token, fetchImpl }) {
+export async function captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline }) {
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function') {
     fail('INVALID_REMOTE_INVENTORY', 'B2 ledger capture input is invalid');
   }
@@ -6681,6 +6747,11 @@ export async function captureB2ReleaseMigrationLedger({ token, fetchImpl }) {
     expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'migration inventory' });
   const ledger = normalizeMigrations(remote.body);
   validateNormalizedMigrations(ledger);
+  if (!ledger.latest || ledger.count !== baseline?.migration_count
+    || baselineMigrationName(ledger.latest) !== baseline.latest_migration
+    || !hasExactBaselineMigrationPrefix(baseline, ledger.items)) {
+    fail('INVALID_REMOTE_INVENTORY', 'B2 migration history differs from the reviewed baseline');
+  }
   return ledger;
 }
 

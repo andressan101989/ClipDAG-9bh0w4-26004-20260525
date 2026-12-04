@@ -22,7 +22,6 @@ import {
   createTrustedB2ReviewedTree,
 } from './nelyon-b2-source-parity.mjs';
 import { createHermeticMigrationWorkspace, readApprovedMigrationFiles } from './nelyon-b2-hermetic-workspace.mjs';
-import { planReadOnlyMigrations } from './nelyon-b2-readonly-migration-plan.mjs';
 import { createB2Executor, createB2HttpAdapter, runB2ProtectedDryRun, runB2ProtectedFunctions, runB2ProtectedMigration } from './nelyon-b2-explicit-connection.mjs';
 import { canonicalB2FunctionDeploymentProof } from './nelyon-b2-function-deployment-proof.mjs';
 import {
@@ -49,6 +48,7 @@ import {
 import {
   captureB2AuthorityObservation,
   captureB2ReleaseMigrationLedger,
+  planReadOnlyMigrations,
   captureProductionSnapshot,
   createB2ReleaseEvidenceRenewal,
   readSnapshotDiagnostic,
@@ -1433,11 +1433,10 @@ export async function executeProtectedB2PersistentPlan({ environment, repository
     { path: migration.path, version: migration.path.split('/').at(-1).slice(0, 14), sha256: migration.sha256 },
   ] } };
   async function capturePlan() {
-    const ledger = await captureB2ReleaseMigrationLedger({ token, fetchImpl });
-    if (ledger.count !== policy.baseline.migration_count
-      || ledger.latest?.version + '_' + ledger.latest?.name !== policy.baseline.latest_migration) throw new Error('blocked');
-    return planReadOnlyMigrations({ projectRef: material.scope.projectRef, sourceSha: sha,
+    const ledger = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline: policy.baseline });
+    const plan = planReadOnlyMigrations({ projectRef: material.scope.projectRef, sourceSha: sha,
       migrationsEnabled: true, localFiles, remoteRows: ledger.items.map(({ version }) => ({ version })), manifest });
+    return Object.freeze({ ...plan, remote_migration_inventory_sha256: ledger.sha256 });
   }
   const planDigest = plan => sha256Hex(canonicalJson({ releaseId, materialSha256: material.sha256, plan }));
   const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent =>
