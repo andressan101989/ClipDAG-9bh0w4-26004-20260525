@@ -158,14 +158,24 @@ test('persistent consent requires the exact protected review and remains revocab
   let head = { etag: `"${'f'.repeat(32)}"`, bytes: genesis, sha256: hash(genesis) };
   let writes = 0;
   let afterWrite = () => {};
+  let delayNextWrite = false;
+  let delayedWrite;
+  function writeHead(etag, bytes) {
+    if (etag !== (head?.etag ?? null)) return null;
+    writes += 1;
+    head = { etag: `"${String(writes).padStart(32, '0')}"`, bytes: Buffer.from(bytes), sha256: hash(bytes) };
+    afterWrite();
+    return head;
+  }
   const adapter = {
     readHead: async () => head,
     compareAndSwap: async (etag, bytes) => {
-      if (etag !== (head?.etag ?? null)) return null;
-      writes += 1;
-      head = { etag: `"${String(writes).padStart(32, '0')}"`, bytes: Buffer.from(bytes), sha256: hash(bytes) };
-      afterWrite();
-      return head;
+      if (delayNextWrite) {
+        delayNextWrite = false;
+        delayedWrite = () => writeHead(etag, bytes);
+        throw new Error('timed out before the provider evaluated its precondition');
+      }
+      return writeHead(etag, bytes);
     },
   };
   const control = issuerModule.createB2ReleaseConsentControl(adapter);
@@ -242,6 +252,10 @@ test('persistent consent requires the exact protected review and remains revocab
     expectedPostStateSha256: 'a'.repeat(64), runId: '9903', evidence: renewed });
   observedEffect = migration.expectedPostStateSha256;
   assert.equal((await resumed.reconcile(reauthenticated)).stage, 'migrations');
+  delayNextWrite = true;
+  await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, stage: 'function:ai-handoff',
+    runId: '9904', evidence: renewed }));
+  assert.equal(delayedWrite(), null, 'a late journal write must lose after a known non-dispatch');
   const edge = await resumed.admit(reauthenticated, { ...baseIntent, stage: 'function:ai-handoff',
     expectedPostStateSha256: 'b'.repeat(64), runId: '9904', evidence: renewed });
   // The executor times out after sending the request. The old Edge state says nothing about dispatch.
@@ -263,7 +277,7 @@ test('persistent consent requires the exact protected review and remains revocab
   await assert.rejects(control.record(structuredClone(revoke)));
   head = null;
   await assert.rejects(control.record(authenticated), 'loss of ledger cannot reopen the old approval');
-  assert.equal(writes, 12);
+  assert.equal(writes, 13);
 });
 
 function readCandidateDescriptorBytes(repositoryRoot = process.cwd()) {

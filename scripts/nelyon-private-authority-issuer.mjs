@@ -663,13 +663,17 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     if (!row?.approvalReference) reject();
     return Object.freeze({ ...row.approvalReference, decision: 'approve' });
   }
-  async function discardUndispatched(capability, intentId) {
+  async function discardUndispatched(capability, intentId, originalEtag) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const latest = await readApproval(capability, ['OPEN', 'REVOKED']);
       const pending = latest.row.checkpoints.at(-1);
-      if (pending?.intentId !== intentId || pending.status !== 'PENDING') return;
+      const ours = pending?.intentId === intentId && pending.status === 'PENDING';
+      if (!ours && latest.current.etag !== originalEtag) return;
+      // Either retire our positive readback or invalidate the original PUT's
+      // precondition before a delayed provider commit can reserve the stage.
+      const row = ours ? { ...latest.row, checkpoints: latest.row.checkpoints.slice(0, -1) } : latest.row;
       try {
-        await writeRow(latest.current, latest.state, { ...latest.row, checkpoints: latest.row.checkpoints.slice(0, -1) });
+        await writeRow(latest.current, latest.state, row);
         return;
       } catch (error) {
         if (attempt === 1) throw error;
@@ -708,7 +712,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: now() });
       } catch (error) {
         // Only this pre-return path proves no caller could have dispatched the intent.
-        await discardUndispatched(capability, intentId);
+        await discardUndispatched(capability, intentId, current.etag);
         throw error;
       }
       return Object.freeze({ releaseId: row.releaseId, ...entry });
