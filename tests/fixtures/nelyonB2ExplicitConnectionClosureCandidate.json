@@ -9,7 +9,7 @@
     "files": [
       {
         "path": ".github/workflows/nelyon-production-release.yml",
-        "sha256": "186dc6810ac2068efc3e35d2dc6d8bc8d5d9efbcc78122d12145e8aa692fe5b5"
+        "sha256": "84977d2b3640dae5a6053d1ed3ca186e889ff380a1634e95a9929ccd44989f79"
       },
       {
         "path": "package-lock.json",
@@ -112,12 +112,12 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "36d5b038540142db2b964c551fc2440abdd2f5d7a95df26056d26f5c460c1cf0"
+    "closure_sha256": "c41cbd912fed81b45ea5906302a67634c6e2744711aabbe845c6a54897958e7d"
   },
   "proposed_members": [
     {
       "path": ".github/workflows/nelyon-production-release.yml",
-      "sha256": "186dc6810ac2068efc3e35d2dc6d8bc8d5d9efbcc78122d12145e8aa692fe5b5"
+      "sha256": "84977d2b3640dae5a6053d1ed3ca186e889ff380a1634e95a9929ccd44989f79"
     },
     {
       "path": "scripts/nelyon-b2-explicit-connection.mjs",

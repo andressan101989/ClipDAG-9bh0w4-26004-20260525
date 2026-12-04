@@ -35,5 +35,6 @@
 ## First checkpoint
 
 - Base `a4e7752ac0a191f97ac8228c9621fff5659f6a67`. The remote main was protected. Run `46934912777` failed in OWNER_APPROVAL before the parity expiration. B2 remained absent from the migration ledger, function inventory and cron.
-- Implemented public material identity, GitHub decision provenance, a conditional R2 head for persistent consent, and a conservative change to the existing Edge recovery path. V1 public issuance bytes and the protected workflow remain on their previous contract.
+- Implemented public material identity, GitHub decision provenance, a conditional R2 head for persistent consent, and a conservative change to the existing Edge recovery path. V1 public issuance bytes remain on their previous contract.
+- The follow-up adds terminal material preparation and review-only modes to the canonical workflow. They cannot enter the plan/deploy jobs. GitHub Environments showed only `production` with a branch rule. The dedicated owner review environment and separate dispatch identity still need protected validation.
 - Pending before enabling V2: verify the dedicated review environment and independent dispatch principal, implement automatic consumption of the completed GitHub review, bind trustworthy technical checkpoints and provider mutation admissions to the same conditional head, reconcile exact late provider effects, and wire renewal and retirement through the canonical workflow. Reuse the same isolated branch. Do not consume V1 approval, change production pins or request owner consent for this checkpoint.

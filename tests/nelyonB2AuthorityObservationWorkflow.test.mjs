@@ -38,6 +38,34 @@ test('authority observation is a separate terminal workflow mode and skips the n
   assert.doesNotMatch(observer, /needs:\s*\[?plan/u);
 });
 
+test('V2 material preparation is a terminal read-only path in the canonical release workflow', () => {
+  assert.match(workflow, /\n\s+- release_v2_material\n/u);
+  const material = job('release-v2-material', 'release-v2-owner-review');
+  assert.match(material, /if:\s*\$\{\{ inputs\.mode == 'release_v2_material'/u);
+  assert.match(material, /prepareB2ReleaseMaterialScope/u);
+  assert.match(material, /GITHUB_SHA/u);
+  assert.match(material, /persist-credentials:\s*false/u);
+  assert.match(material, /node-version:\s*'24\.21\.0'/u);
+  assert.match(material, /name:\s*nelyon-b2-release-material-/u);
+  assert.doesNotMatch(material, /environment:|secrets\.|actions:\s*write|deployments:\s*write|\bauthority-issue\b/u);
+  const plan = job('plan', 'private-authority-check');
+  assert.match(plan, /inputs\.mode != 'release_v2_material'/u);
+});
+
+test('V2 owner review uses a dedicated environment and cannot enter the production plan plane', () => {
+  const review = job('release-v2-owner-review', 'r2-runtime-access-probe');
+  assert.match(review, /environment:\s*nelyon-release-owner-consent/u);
+  assert.match(review, /name:\s*Record persistent B2 owner consent/u);
+  assert.match(review, /inputs\.mode == 'release_v2_approve'/u);
+  assert.match(review, /inputs\.mode == 'release_v2_revoke'/u);
+  assert.match(review, /needs:\s*release-v2-material/u);
+  assert.doesNotMatch(review, /secrets\.|:\s*write\b|env:\s*production/u);
+  const plan = job('plan', 'private-authority-check');
+  for (const mode of ['release_v2_approve', 'release_v2_revoke']) {
+    assert.ok(plan.includes(`inputs.mode != '${mode}'`), `${mode} must skip production`);
+  }
+});
+
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {
   assert.match(workflow, /\n\s+- authority_issue\n/u);
   assert.match(workflow, /run-name:.*authority_issue.*inputs\.release_id/u);
