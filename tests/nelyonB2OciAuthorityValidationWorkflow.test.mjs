@@ -143,7 +143,7 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
   assert.ok(job.steps.indexOf(install) < job.steps.indexOf(pooler));
   assert.ok(job.steps.indexOf(install) < job.steps.indexOf(health));
   assert.equal(health.run,
-    'node --test --test-name-pattern="health|B2 pre capture|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs');
+    'node --test --test-name-pattern="health|B2 pre capture|B2 cron postcheck accepts|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs');
   assert.equal(step(job, 'Run read-only migration plan contracts').run,
     'node --test tests/nelyonB2ReadOnlyMigrationPlan.test.mjs');
   assert.ok(job.steps.indexOf(pooler) < job.steps.indexOf(transport));

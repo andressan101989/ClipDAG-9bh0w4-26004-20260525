@@ -52,6 +52,7 @@ import {
 import {
   captureB2AuthorityObservation,
   captureB2ReleaseMigrationLedger,
+  captureB2ReleaseMigrationPrestate,
   captureReviewedB2FunctionReadback,
   planReadOnlyMigrations,
   captureProductionSnapshot,
@@ -1561,12 +1562,17 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
     repositoryRoot: root, approvedSha: sha, approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA,
   } });
   return executeB2PersistentAuthorityCheckpoint({ ...options, prepareAuthority: async ({ gate }) => {
-    const prepared = prepare(await captureB2AuthorityObservation({ approvedSha: sha, approvedTreeSha,
-      backupPolicy: policy.supabase.backup, token, fetchImpl, repository }));
-    const freshPlanBytes = b2ReadinessCheckpointBytes(material, 'plan', await capturePlan());
+    const observation = await captureB2AuthorityObservation({ approvedSha: sha, approvedTreeSha,
+      backupPolicy: policy.supabase.backup, token, fetchImpl, repository });
+    const prepared = prepare(observation);
+    const migrationPrestate = await captureB2ReleaseMigrationPrestate({ token, fetchImpl, policy,
+      advisorBaselineItems: observation.securityAdvisor.baselineItems });
+    const freshPlan = await capturePlan();
+    if (freshPlan.remote_migration_inventory_sha256 !== migrationPrestate.ledgerSha256) throw new Error('blocked');
+    const freshPlanBytes = b2ReadinessCheckpointBytes(material, 'plan', freshPlan);
     if (canonicalJson(gate) !== canonicalJson({ ...await inspectGatePolicy(),
       planSha256: sha256Hex(freshPlanBytes) })) throw new Error('blocked');
-    return prepared;
+    return { ...prepared, migrationPrestate };
   } });
 }
 

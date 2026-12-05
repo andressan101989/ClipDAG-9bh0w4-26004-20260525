@@ -2830,6 +2830,62 @@ test('B2 cron postcheck accepts only the exact scheduled-publication wake delta'
   const pre = snapshot([existing]);
   const post = snapshot([existing, added]);
   assert.equal(adapter.verifyCronSnapshotTransition(pre, post, transition), true);
+  const earlier = { version: '20260107053930', name: 'baseline' };
+  const deployed = { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' };
+  const beforeItems = [{ fingerprint: 'a'.repeat(64), level: 'WARN', resource_kind: 'auth' }];
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const baseline = { migration_count: 1, latest_migration: earlier.version + '_' + earlier.name,
+    evidence_digests: {
+      migrations: hash(JSON.stringify([earlier.version + '_' + earlier.name]) + '\n'),
+      cron_security: hash(canonicalJson({ complete: true, cron: adapter.projectCronBaselineItems(pre.items, true),
+        security_findings: beforeItems })),
+    } };
+  const capture = (rows, cron, predecessors = beforeItems) => ({
+    policy: { baseline, security_advisor: { exceptions: [] } }, token: 'fixture-secret', advisorBaselineItems: predecessors,
+    fetchImpl: async (url, init) => {
+      if (url.pathname.endsWith('/database/migrations')) {
+        assert.equal(init.method, 'GET');
+        return Response.json(rows);
+      }
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      assert.equal(init.method, 'POST');
+      assert.deepEqual(JSON.parse(init.body), { query: adapter.CRON_SNAPSHOT_SQL });
+      return Response.json([{ snapshot: cron }], { status: 201 });
+    },
+  });
+  const predecessor = await adapter.captureB2ReleaseMigrationPrestate(capture([earlier], pre));
+  assert.deepEqual(predecessor.cron, pre);
+  const excludedFinding = { fingerprint: 'b'.repeat(64), level: 'WARN', resource_kind: 'function' };
+  const rpcObject = { schema: 'public', name: 'fixture_reviewed_rpc', argument_types: [], identity_arguments: '' };
+  const rpcDefinition = 'CREATE FUNCTION public.fixture_reviewed_rpc() RETURNS int LANGUAGE sql AS $$select 1$$';
+  const rpcAttestation = { acl: [{ grantee: 'postgres', privilege_type: 'EXECUTE', is_grantable: false }],
+    execute: { public: false, anon: false, authenticated: true, service_role: false },
+    owner: 'postgres', search_path: ['search_path=""'], security_definer: true };
+  const exception = { advisor_fingerprint: excludedFinding.fingerprint, object: rpcObject,
+    attestation: { ...rpcAttestation, definition_sha256: hash(rpcDefinition) } };
+  const historic = capture([earlier], pre, [...beforeItems, excludedFinding]);
+  historic.policy.security_advisor.exceptions = [exception];
+  const fetchBase = historic.fetchImpl;
+  let reportedDefinition = rpcDefinition;
+  historic.fetchImpl = async (url, init) => {
+    if (init.body && JSON.parse(init.body).query === adapter.RPC_SECURITY_ATTESTATION_SQL) {
+      assert.deepEqual(JSON.parse(init.body).parameters, [JSON.stringify([{ schema: 'public',
+        name: 'fixture_reviewed_rpc', argument_types: [] }])]);
+      return Response.json([{ ...rpcObject, ...rpcAttestation, definition: reportedDefinition }], { status: 201 });
+    }
+    return fetchBase(url, init);
+  };
+  assert.deepEqual(await adapter.captureB2ReleaseMigrationPrestate(historic), predecessor);
+  reportedDefinition = 'different reviewed definition';
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(historic), /RPC_SECURITY_ATTESTATION_FAILED/u);
+  assert.equal((await adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier], pre), predecessor })).state, 'UNCHANGED');
+  assert.equal((await adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], post),
+    predecessor })).state, 'LEDGER_AND_CRON_OBSERVED');
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], post)));
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], pre, [])));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], pre), predecessor }));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier], post), predecessor }));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, { ...deployed, name: 'other' }], post), predecessor }));
   const mutations = [
     items => items.filter(item => item.jobid !== existing.jobid),
     items => [...items, { ...added, jobid: '20' }],

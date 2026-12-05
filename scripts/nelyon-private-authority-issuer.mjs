@@ -691,6 +691,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     .some(value => typeof value !== 'function' || types.isProxy(value))) reject();
   const { readHead, compareAndSwap } = store;
   const permits = new WeakMap();
+  const activeDispatches = new WeakMap();
   async function writeRow(current, state, row) {
     if (state.revision === Number.MAX_SAFE_INTEGER) reject();
     const consents = state.consents.filter(item => item.releaseId !== row.releaseId).concat(row);
@@ -775,17 +776,39 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       permits.set(permit, { capability, evidence, window });
       return permit;
     },
+    async verifyActiveDispatch(permit, renewal, minimumValidityMs) {
+      const dispatch = activeDispatches.get(permit);
+      if (!dispatch || typeof renewal?.current !== 'function') reject();
+      const minimum = minimumValidityMs ?? dispatch.window.minimumValidityMs;
+      if (!Number.isSafeInteger(minimum) || minimum < dispatch.window.minimumValidityMs) reject();
+      function checkedTime() {
+        const current = now();
+        if (githubTime(current) !== current || current < dispatch.checkedAt) reject();
+        dispatch.checkedAt = current;
+        return current;
+      }
+      checkedTime();
+      const evidence = await renewal.current(minimum);
+      const { row } = await readApproval(dispatch.capability, ['OPEN']);
+      const pending = row.checkpoints.at(-1);
+      if (activeDispatches.get(permit) !== dispatch || pending?.status !== 'PENDING'
+        || pending.intentId !== permit.intentId || pending.fence !== permit.fence
+        || pending.stage !== permit.stage || pending.dispatchedAt !== dispatch.dispatchedAt
+        || pending.expectedPostStateSha256 !== permit.expectedPostStateSha256) reject();
+      verifyFreshB2ReleaseEvidence(evidence, { ...dispatch.window, minimumValidityMs: minimum, requestedAt: checkedTime() });
+    },
     async dispatch(permit, effect) {
       const admission = permits.get(permit);
       if (!admission || typeof effect !== 'function' || types.isProxy(effect)) reject();
       permits.delete(permit);
       const { capability, evidence, window } = admission;
       let dispatchEtag;
+      let dispatchedAt;
       try {
         const { current, state, row } = await readApproval(capability, ['OPEN']);
         const pending = row.checkpoints.at(-1);
         if (pending?.intentId !== permit.intentId || pending.fence !== permit.fence || pending.dispatchedAt !== null) reject();
-        const dispatchedAt = now();
+        dispatchedAt = now();
         if (dispatchedAt < pending.enteredAt) reject();
         verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: dispatchedAt });
         dispatchEtag = current.etag;
@@ -797,7 +820,12 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         throw error;
       }
       // A lost outcome after the conditional claim can only be reconciled from provider state.
-      return effect(permit);
+      activeDispatches.set(permit, { capability, dispatchedAt, window, checkedAt: dispatchedAt });
+      try {
+        return await effect(permit);
+      } finally {
+        activeDispatches.delete(permit);
+      }
     },
     async releaseReservation(capability, checkpoint) {
       const { current, state, row } = await readApproval(capability, ['OPEN', 'REVOKED']);

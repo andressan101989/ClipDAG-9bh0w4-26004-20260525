@@ -172,7 +172,8 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
       () => hashes.set(stage, digest)).catch(error => { throw new Error('Disposable ' + stage + ' rejected', { cause: error }); });
     assert.equal(checkpoint.status, 'VERIFIED');
   }
-  await assert.rejects(first.executeStage(approval, input('migrations', migrationSha), renewal, () => {
+  await assert.rejects(first.executeStage(approval, input('migrations', migrationSha), renewal, async permit => {
+    await first.verifyActiveDispatch(permit, renewal, 125_000);
     applies++;
     applyMigration();
     throw new Error('disposable runner interrupted after PostgreSQL effect');
@@ -188,7 +189,8 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
   packagedEdge = compilePackage({ read, docker, scratch });
   const packageSha256 = sha256(packagedEdge.packageBytes);
   const edge = input('function:ai-handoff', packageSha256, '99907');
-  await assert.rejects(next.executeStage(verifiedApproval, edge, restartedRenewal, () => {
+  await assert.rejects(next.executeStage(verifiedApproval, edge, restartedRenewal, async permit => {
+    await next.verifyActiveDispatch(permit, restartedRenewal);
     writeFileSync(deployedPackage, packagedEdge.packageBytes, { flag: 'wx' });
     throw new Error('disposable Edge acknowledgment lost');
   }), /Edge acknowledgment lost/u);

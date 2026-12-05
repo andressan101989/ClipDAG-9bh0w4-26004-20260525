@@ -350,6 +350,7 @@ test('persistent consent requires the exact protected review and remains revocab
   await assert.rejects(executor.dispatch(permit, () => { dispatches += 1; }));
   assert.equal(dispatches, 1);
   const resumed = issuerModule.createB2ReleaseConsentControl(adapter, { verifyEffect });
+  await assert.rejects(resumed.verifyActiveDispatch(permit, captures));
   assert.equal((await resumed.reconcile(reauthenticated)).status, 'PENDING');
   await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, runId: '9903' }));
   observedEffect = 'f'.repeat(64);
@@ -382,7 +383,18 @@ test('persistent consent requires the exact protected review and remains revocab
     observedEffect = migration.expectedPostStateSha256;
   });
   let applies = 0;
-  await assert.rejects(resumed.executeStage(reauthenticated, migration, captures, () => {
+  await assert.rejects(resumed.executeStage(reauthenticated, migration, captures, async active => {
+    await assert.rejects(resumed.verifyActiveDispatch(structuredClone(active), captures));
+    t.mock.timers.setTime(Date.now() + 3 * 3_600_000);
+    await resumed.verifyActiveDispatch(active, captures, 125_000);
+    const checkedAt = Date.now();
+    const secondBefore = await captures.current(125_000);
+    t.mock.timers.setTime(checkedAt + 1_000);
+    await assert.rejects(resumed.verifyActiveDispatch(active, { current() {
+      t.mock.timers.setTime(checkedAt);
+      return secondBefore;
+    } }, 125_000));
+    t.mock.timers.setTime(checkedAt + 1_000);
     applies += 1;
     throw new Error('migration acknowledgment lost');
   }), /migration acknowledgment lost/u);
@@ -392,20 +404,25 @@ test('persistent consent requires the exact protected review and remains revocab
     captures, () => { applies += 1; })).status, 'VERIFIED');
   assert.equal(applies, 1);
   assert.equal((await resumed.reconcile(reauthenticated)).stage, 'migrations');
+  const edgeEvidence = await captures.current(10_000);
   delayNextWrite = true;
   await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, stage: 'function:ai-handoff',
-    runId: '9904', evidence: renewed }));
+    runId: '9904', evidence: edgeEvidence }));
   assert.equal(delayedWrite(), null, 'a late journal write must lose after a known non-dispatch');
   const edge = await resumed.admit(reauthenticated, { ...baseIntent, stage: 'function:ai-handoff',
-    expectedPostStateSha256: 'b'.repeat(64), runId: '9904', evidence: renewed });
-  await assert.rejects(resumed.dispatch(edge, () => { throw new Error('runner interrupted'); }), /runner interrupted/u);
+    expectedPostStateSha256: 'b'.repeat(64), runId: '9904', evidence: edgeEvidence });
+  await assert.rejects(resumed.dispatch(edge, async active => {
+    await resumed.verifyActiveDispatch(active, captures);
+    await restartedControl.record(revoke);
+    await assert.rejects(resumed.verifyActiveDispatch(active, captures));
+    throw new Error('runner interrupted');
+  }), /runner interrupted/u);
   // The executor times out after sending the request. The old Edge state says nothing about dispatch.
   observedEffect = null;
   const afterTimeout = issuerModule.createB2ReleaseConsentControl(adapter, { verifyEffect });
   assert.equal((await afterTimeout.reconcile(reauthenticated)).status, 'PENDING');
-  await assert.rejects(afterTimeout.admit(reauthenticated, { ...baseIntent, stage: edge.stage, evidence: renewed }));
+  await assert.rejects(afterTimeout.admit(reauthenticated, { ...baseIntent, stage: edge.stage, evidence: edgeEvidence }));
 
-  await restartedControl.record(revoke);
   const recoveryReference = await resumed.readReconciliationReference(materialInput);
   const recoveryApproval = await observer().authenticatePersistentOwnerDecision({ materialInput, ...recoveryReference });
   observedEffect = edge.expectedPostStateSha256;

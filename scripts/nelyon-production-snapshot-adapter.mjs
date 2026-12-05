@@ -5524,6 +5524,28 @@ function hasExactBaselineMigrationAppend(policy, migrations, expectedLatestMigra
   return hasExactBaselineMigrationPrefix(baseline, migrations.items);
 }
 
+function projectProductionBaselineCronSecurity({ cron, advisorItems, attestedRpcIdentities, effectiveExceptions, removedFindings }) {
+  const deployedExceptionFingerprints = new Set(effectiveExceptions
+    .filter(exception => !Array.isArray(exception?.object?.argument_types)
+      || attestedRpcIdentities.has(rpcIdentity(exception.object)))
+    .map(exception => exception.advisor_fingerprint));
+  let historicalAdvisorItems = advisorItems.filter(item => !deployedExceptionFingerprints.has(item.fingerprint));
+  if (removedFindings) {
+    const removed = removedFindings.map(item => ({
+      fingerprint: item?.fingerprint, level: item?.level, resource_kind: item?.resource_kind,
+    }));
+    if (removed.some(item => !HASH_PATTERN.test(item.fingerprint ?? '')
+      || typeof item.level !== 'string' || typeof item.resource_kind !== 'string')
+      || new Set(removed.map(item => item.fingerprint)).size !== removed.length
+      || removed.some(item => advisorItems.some(current => current.fingerprint === item.fingerprint))) {
+      fail('REMOTE_BASELINE_MISMATCH', 'Stories B1 removed Advisor evidence is invalid or still present');
+    }
+    historicalAdvisorItems = [...historicalAdvisorItems, ...removed]
+      .sort((left, right) => left.fingerprint.localeCompare(right.fingerprint));
+  }
+  return { complete: true, cron: projectCronBaselineItems(cron.items, true), security_findings: historicalAdvisorItems };
+}
+
 export function verifyRecoveryInfrastructureBaseline({
   policy,
   migrations,
@@ -5805,39 +5827,11 @@ function calculateProductionBaselineDigests({ evidence, policy, managedFunctions
   const effectiveExceptions = advisorExceptionsForPhase(policy, null, 'post', {
     migrations: evidence.migrations,
   });
-  const deployedExceptionFingerprints = new Set(effectiveExceptions
-    .filter(exception => !Array.isArray(exception?.object?.argument_types)
-      || attestedRpcIdentities.has(rpcIdentity(exception.object)))
-    .map(exception => exception.advisor_fingerprint));
-  let historicalAdvisorItems = evidence.cron_security.advisors.items
-    .filter(item => !deployedExceptionFingerprints.has(item.fingerprint));
-  if (storiesB1Installed) {
-    const removedFindings = storiesAdvisor.removed_findings.map(item => ({
-      fingerprint: item?.fingerprint,
-      level: item?.level,
-      resource_kind: item?.resource_kind,
-    }));
-    if (removedFindings.some(item => !HASH_PATTERN.test(item.fingerprint ?? '')
-      || typeof item.level !== 'string' || typeof item.resource_kind !== 'string')
-      || new Set(removedFindings.map(item => item.fingerprint)).size !== removedFindings.length
-      || removedFindings.some(item => evidence.cron_security.advisors.items
-        .some(current => current.fingerprint === item.fingerprint))) {
-      fail('REMOTE_BASELINE_MISMATCH', 'Stories B1 removed Advisor evidence is invalid or still present');
-    }
-    historicalAdvisorItems = [...historicalAdvisorItems, ...removedFindings]
-      .sort((left, right) => left.fingerprint.localeCompare(right.fingerprint));
-  }
   // Production baselines are signed over the exact cron command bytes. Keep
   // the legacy normalized identity only for validating the F5 cron contract.
-  const baselineCronItems = projectCronBaselineItems(
-    evidence.cron_security.cron.items,
-    true,
-  );
-  const cronSecurity = {
-    complete: true,
-    cron: baselineCronItems,
-    security_findings: historicalAdvisorItems,
-  };
+  const cronSecurity = projectProductionBaselineCronSecurity({ cron: evidence.cron_security.cron,
+    advisorItems: evidence.cron_security.advisors.items, attestedRpcIdentities, effectiveExceptions,
+    removedFindings: storiesB1Installed ? storiesAdvisor.removed_findings : null });
   const f4GeneralBaseline = policy?.baseline?.latest_migration
     >= '20261026030000_creator_premium_f4_general_bdag_activation';
   if (f4GeneralBaseline && RECONCILIATION_KEYS.some(key => evidence.finance.reconciliation[key] !== 0)) {
@@ -6789,8 +6783,7 @@ export function planReadOnlyMigrations({ projectRef, sourceSha, migrationsEnable
   };
 }
 
-/** The ledger reader used for the V2 plan never mints a PostgreSQL role. */
-export async function captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline }) {
+async function readB2ReleaseMigrationLedger({ token, fetchImpl }) {
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function') {
     fail('INVALID_REMOTE_INVENTORY', 'B2 ledger capture input is invalid');
   }
@@ -6798,12 +6791,89 @@ export async function captureB2ReleaseMigrationLedger({ token, fetchImpl, baseli
     expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'migration inventory' });
   const ledger = normalizeMigrations(remote.body);
   validateNormalizedMigrations(ledger);
-  if (!ledger.latest || ledger.count !== baseline?.migration_count
-    || baselineMigrationName(ledger.latest) !== baseline.latest_migration
-    || !hasExactBaselineMigrationPrefix(baseline, ledger.items)) {
+  return ledger;
+}
+
+function isB2MigrationBaseline(ledger, baseline) {
+  return ledger.latest && ledger.count === baseline?.migration_count
+    && baselineMigrationName(ledger.latest) === baseline.latest_migration
+    && hasExactBaselineMigrationPrefix(baseline, ledger.items);
+}
+
+/** The ledger reader used for the V2 plan never mints a PostgreSQL role. */
+export async function captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline }) {
+  const ledger = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  if (!isB2MigrationBaseline(ledger, baseline)) {
     fail('INVALID_REMOTE_INVENTORY', 'B2 migration history differs from the reviewed baseline');
   }
   return ledger;
+}
+
+async function readB2ReleaseCron({ token, fetchImpl }) {
+  assertReadOnlySql(CRON_SNAPSHOT_SQL);
+  const result = await fixedRequest({ fetchImpl, token, path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
+    method: 'POST', body: { query: CRON_SNAPSHOT_SQL }, expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 cron state' });
+  return singleSnapshot(result.body, validateCronSnapshot, 'B2 cron state');
+}
+
+function verifyB2ReleaseCronBaseline(cron, baseline, advisorBaselineItems) {
+  validateCronSnapshot(cron);
+  const jobname = B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job.jobname;
+  const cronSecurity = { complete: true, cron: projectCronBaselineItems(cron.items, true),
+    security_findings: advisorBaselineItems };
+  if (!Array.isArray(advisorBaselineItems) || cron.items.some(item => item.jobname === jobname)
+    || sha256(canonicalJson(cronSecurity)) !== baseline?.evidence_digests?.cron_security) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 cron and Security Advisor history must match the reviewed baseline');
+  }
+}
+
+/** Record the reviewed predecessor before the migration can create its cron job. */
+export async function captureB2ReleaseMigrationPrestate({ token, fetchImpl, policy, advisorBaselineItems }) {
+  const { baseline } = policy;
+  const ledger = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline });
+  const cron = await readB2ReleaseCron({ token, fetchImpl });
+  const effectiveExceptions = advisorExceptionsForPhase(policy, null, 'post', { migrations: ledger });
+  const identities = rpcIdentitiesFromExceptions(effectiveExceptions);
+  const attestedRpcIdentities = new Set();
+  if (identities.length > 0) {
+    assertReadOnlySql(RPC_SECURITY_ATTESTATION_SQL);
+    const { body } = await fixedRequest({ fetchImpl, token,
+      path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
+      method: 'POST', body: { query: RPC_SECURITY_ATTESTATION_SQL, parameters: [JSON.stringify(identities)] },
+      expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 predecessor RPC authority' });
+    const attestation = normalizeRpcSecurityAttestations(body);
+    validateRpcSecurityAttestations(attestation, effectiveExceptions);
+    for (const item of attestation.items) attestedRpcIdentities.add(rpcIdentity(item));
+  }
+  const storiesInstalled = ledger.items.some(item => baselineMigrationName(item) === STORIES_B1_MIGRATION);
+  const removedFindings = storiesInstalled ? policy.stories_b1_transition?.security_advisor?.removed_findings : null;
+  if (storiesInstalled && (!Array.isArray(removedFindings) || removedFindings.length !== 2)) {
+    fail('REMOTE_BASELINE_MISMATCH', 'Stories B1 removed Advisor evidence is unavailable');
+  }
+  const cronSecurity = projectProductionBaselineCronSecurity({ cron, advisorItems: advisorBaselineItems,
+    attestedRpcIdentities, effectiveExceptions, removedFindings });
+  const historicalAdvisorItems = cronSecurity.security_findings;
+  verifyB2ReleaseCronBaseline(cron, baseline, historicalAdvisorItems);
+  return Object.freeze({ ledgerSha256: ledger.sha256, cron, historicalAdvisorItems });
+}
+
+/** This read reports ledger and cron progress. Catalog verification is required
+ * before completing the migration checkpoint, and an unchanged state cannot
+ * authorize a retry of an ambiguous dispatch. */
+export async function captureB2ReleaseMigrationProgress({ token, fetchImpl, policy: { baseline }, predecessor }) {
+  verifyB2ReleaseCronBaseline(predecessor.cron, baseline, predecessor.historicalAdvisorItems);
+  const ledger = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  const cron = await readB2ReleaseCron({ token, fetchImpl });
+  if (isB2MigrationBaseline(ledger, baseline) && ledger.sha256 === predecessor.ledgerSha256) {
+    verifyCronSnapshotTransition(predecessor.cron, cron);
+    return Object.freeze({ state: 'UNCHANGED', ledgerSha256: ledger.sha256, cron });
+  }
+  if (!hasExactBaselineMigrationAppend({ baseline }, ledger, '20261108061946_web_control_centers_b2_scheduled_publishing')
+    || sha256(canonicalJson(ledger.items.slice(0, -1))) !== predecessor.ledgerSha256) {
+    fail('INVALID_REMOTE_INVENTORY', 'B2 migration history differs from the reviewed transition');
+  }
+  verifyCronSnapshotTransition(predecessor.cron, cron, B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION);
+  return Object.freeze({ state: 'LEDGER_AND_CRON_OBSERVED', ledgerSha256: ledger.sha256, cron });
 }
 
 function normalizeFunctions(body) {
