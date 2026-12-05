@@ -27,6 +27,7 @@ on:
           - release_v2_record
           - release_v2_plan
           - release_v2_gate
+          - release_v2_authority
           - r2_access_probe
           - authority_observe
           - authority_issue
@@ -76,11 +77,15 @@ env:
 
 jobs:
   release-v2-consent:
-    name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || 'Register protected B2 owner decision' }}
-    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
+    name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || inputs.mode == 'release_v2_authority' && 'Prepare B2 technical authority with persistent consent' || 'Register protected B2 owner decision' }}
+    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: ${{ inputs.mode == 'release_v2_authority' && 25 || 10 }}
     environment: production
+    concurrency:
+      group: ${{ inputs.mode == 'release_v2_record' && format('nelyon-owner-decision-{0}', github.run_id) || 'nelyon-supabase-production' }}
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -176,7 +181,7 @@ jobs:
           NODE
 
       - name: Verify exact B2 migration plan with persistent consent
-        if: ${{ inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' }}
+        if: ${{ inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' }}
         shell: bash
         env:
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
@@ -194,12 +199,14 @@ jobs:
           NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID }}
           NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          NELYON_B2_DOCKER_BIN: /usr/bin/docker
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
-          import { executeProtectedB2PersistentPlan, executeProtectedB2PersistentGate } from './scripts/nelyon-private-authority-cli.mjs';
+          import { executeProtectedB2PersistentPlan, executeProtectedB2PersistentGate, executeProtectedB2PersistentAuthority } from './scripts/nelyon-private-authority-cli.mjs';
           const execute = new Map([['release_v2_plan', executeProtectedB2PersistentPlan],
-            ['release_v2_gate', executeProtectedB2PersistentGate]]).get(process.env.INPUT_MODE);
+            ['release_v2_gate', executeProtectedB2PersistentGate],
+            ['release_v2_authority', executeProtectedB2PersistentAuthority]]).get(process.env.INPUT_MODE);
           if (!execute) throw new Error('B2 readiness mode rejected');
           const result = await execute({ environment: process.env, repositoryRoot: process.cwd() });
           console.log(JSON.stringify({ releaseId: result.releaseId, fence: result.checkpoint.fence,
@@ -311,6 +318,7 @@ jobs:
       contents: read
     concurrency:
       group: nelyon-supabase-production
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Checkout exact approved SHA
@@ -448,6 +456,7 @@ jobs:
       contents: read
     concurrency:
       group: nelyon-supabase-production
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Checkout exact approved SHA
@@ -690,6 +699,7 @@ jobs:
       actions: read
     concurrency:
       group: nelyon-supabase-production
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Checkout exact approved SHA
@@ -940,7 +950,7 @@ jobs:
 
   plan:
     name: Build immutable release plan
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && inputs.mode != 'release_v2_authority' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -1624,6 +1634,7 @@ jobs:
     environment: production
     concurrency:
       group: nelyon-supabase-production
+      queue: max
       cancel-in-progress: false
     permissions:
       contents: read
@@ -4905,6 +4916,7 @@ jobs:
     environment: production
     concurrency:
       group: nelyon-supabase-production
+      queue: max
       cancel-in-progress: false
     permissions:
       contents: read

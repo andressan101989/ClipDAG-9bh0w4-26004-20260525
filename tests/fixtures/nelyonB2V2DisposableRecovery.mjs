@@ -166,7 +166,7 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
   const input = (stage, expectedPostStateSha256, runId = '99906') =>
     ({ stage, runId, runAttempt: 1, minimumValidityMs: 30_000, expectedPostStateSha256 });
   const renewal = createB2ReleaseEvidenceRenewal(renewalConfig);
-  for (const stage of ['plan', 'gate']) {
+  for (const stage of ['plan', 'gate', 'authority']) {
     const digest = sha256(stage + releaseId);
     const checkpoint = await first.executeStage(approval, input(stage, digest), renewal,
       () => hashes.set(stage, digest)).catch(error => { throw new Error('Disposable ' + stage + ' rejected', { cause: error }); });

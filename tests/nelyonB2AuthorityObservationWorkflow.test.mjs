@@ -80,7 +80,12 @@ test('V2 registration authenticates an already completed review and cannot enter
   const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');
   assert.ok(planBoundary > 0);
   assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
-  assert.doesNotMatch(registrar, /deployments:\s*write|id-token:\s*write|cancel-in-progress:\s*true|group:\s*nelyon-supabase-production/u);
+  assert.doesNotMatch(registrar, /deployments:\s*write|id-token:\s*write|cancel-in-progress:\s*true/u);
+  assert.match(registrar, /group:.*release_v2_record.*nelyon-owner-decision.*\|\| 'nelyon-supabase-production'/u);
+  assert.match(registrar, /queue:\s*max/u);
+  for (const group of workflow.matchAll(/group: nelyon-supabase-production\n([^\n]+)/gu)) {
+    assert.match(group[1], /queue:\s*max/u);
+  }
   const controlledPlan = registrar.slice(planBoundary);
   assert.match(controlledPlan, /inputs\.mode == 'release_v2_plan'/u);
   assert.match(controlledPlan, /executeProtectedB2PersistentPlan/u);
@@ -92,6 +97,11 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(plan, /inputs\.mode != 'release_v2_plan'/u);
   assert.match(plan, /inputs\.mode != 'release_v2_gate'/u);
   assert.match(controlledPlan, /executeProtectedB2PersistentGate/u);
+  assert.match(workflow, /\n\s+- release_v2_authority\n/u);
+  assert.match(controlledPlan, /inputs\.mode == 'release_v2_authority'/u);
+  assert.match(controlledPlan, /executeProtectedB2PersistentAuthority/u);
+  assert.match(controlledPlan, /NELYON_B2_DOCKER_BIN: \/usr\/bin\/docker/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_authority'/u);
 });
 
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {

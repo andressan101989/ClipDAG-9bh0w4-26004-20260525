@@ -66,6 +66,7 @@ import {
 import {
   B2_AUTHORITY_INTEGRATION_BASE_SHA,
   createB2AuthorityIssuanceGithubObserver,
+  createB2PersistentAuthorityPreparation,
   createB2ReleaseConsentControl,
   issueB2PrivateAuthority,
   prepareB2AuthorityIssuance,
@@ -1405,13 +1406,17 @@ export async function executeR2AccessProbe({ invocation, environment, fetchImpl,
   return SUCCESS;
 }
 
-/** Archive the exact pre-migration plan before recording a verified result.
- * A resumed run reads the admitted plan even if a later stage changed the ledger. */
+function b2ReadinessCheckpointBytes({ releaseId, sha256: materialSha256 }, stage, value) {
+  return Buffer.from(canonicalJson({
+    schemaVersion: 2, kind: `nelyon-b2-${stage}-checkpoint`, releaseId, materialSha256, [stage]: value,
+  }));
+}
+
+/** Archive exact readiness evidence before recording a verified result.
+ * A resumed run reads the admitted evidence even if a later stage changed production. */
 async function executeB2PersistentCheckpoint({ stage, material, capture, store, archive, approval, execution, renewal }) {
   const { releaseId, sha256: materialSha256 } = material;
-  const checkpointBytes = (kind, value) => Buffer.from(canonicalJson({
-    schemaVersion: 2, kind: `nelyon-b2-${kind}-checkpoint`, releaseId, materialSha256, [kind]: value,
-  }));
+  const checkpointBytes = (kind, value) => b2ReadinessCheckpointBytes(material, kind, value);
   async function readEvidence(kind, sha256) {
     const bytes = await archive.getBySha256(sha256);
     if (!Buffer.isBuffer(bytes) || sha256Hex(bytes) !== sha256) throw new Error('blocked');
@@ -1426,12 +1431,13 @@ async function executeB2PersistentCheckpoint({ stage, material, capture, store, 
   } });
   const active = await control.readActive(approval);
   if (active.releaseId !== releaseId || active.materialSha256 !== materialSha256) throw new Error('blocked');
-  const planProof = active.checkpoints.find(item => item.stage === 'plan' && item.status === 'VERIFIED');
+  const previousStage = new Map([['gate', 'plan'], ['authority', 'gate']]).get(stage);
   let input;
-  if (stage === 'gate') {
-    if (!planProof) throw new Error('blocked');
-    input = Object.freeze({ plan: await readEvidence('plan', planProof.expectedPostStateSha256),
-      planSha256: planProof.expectedPostStateSha256 });
+  if (previousStage) {
+    const proof = active.checkpoints.find(item => item.stage === previousStage && item.status === 'VERIFIED');
+    if (!proof) throw new Error('blocked');
+    input = Object.freeze({ [previousStage]: await readEvidence(previousStage, proof.expectedPostStateSha256),
+      [`${previousStage}Sha256`]: proof.expectedPostStateSha256 });
   }
   const prior = active.checkpoints.find(item => item.stage === stage);
   let archived = null;
@@ -1467,6 +1473,11 @@ export function executeB2PersistentGateCheckpoint({ inspectGate, ...options }) {
     ({ ...await inspectGate(input), planSha256: input.planSha256 }) });
 }
 
+export function executeB2PersistentAuthorityCheckpoint({ prepareAuthority, ...options }) {
+  return executeB2PersistentCheckpoint({ ...options, stage: 'authority', capture: async input =>
+    ({ ...await prepareAuthority(input), gateSha256: input.gateSha256 }) });
+}
+
 /** These modes record separate protected checkpoints and cannot call deploy. */
 async function executeProtectedB2PersistentReadiness({ environment, repositoryRoot, fetchImpl = fetch }, stage) {
   const env = (name, pattern) => environmentText(environment, name, pattern);
@@ -1482,7 +1493,7 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
     || env('GITHUB_REF', /^refs\/heads\/main$/u) !== 'refs/heads/main'
     || env('GITHUB_WORKFLOW_REF', /^.{1,1024}$/u) !== repository + '/' + workflowPath + '@refs/heads/main'
     || env('INPUT_APPROVED_SHA', shaPattern) !== sha || git('rev-parse', 'HEAD') !== sha
-    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE)_ONLY$/u) !== `RELEASE_V2_${stage.toUpperCase()}_ONLY`) throw new Error('blocked');
+    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE|AUTHORITY)_ONLY$/u) !== `RELEASE_V2_${stage.toUpperCase()}_ONLY`) throw new Error('blocked');
   const material = prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: sha,
     approvedTreeSha: git('rev-parse', 'HEAD^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
   if (material.releaseId !== releaseId || material.scope.runtimeClosureSha256
@@ -1495,8 +1506,9 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
   validatePolicy(policy);
   const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl, repository, workflowPath,
     githubToken: env('GITHUB_TOKEN', /^[\x21-\x7e]{1,2048}$/u), apiOrigin: 'https://api.github.com' });
-  const execution = await observer.verifyPersistentExecutionRun({ materialInput, stage,
-    runId: env('GITHUB_RUN_ID', /^[1-9][0-9]*$/u), dispatcherId: env('NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u) });
+  const executionInput = { materialInput, stage, runId: env('GITHUB_RUN_ID', /^[1-9][0-9]*$/u),
+    dispatcherId: env('NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u) };
+  const execution = await observer.verifyPersistentExecutionRun(executionInput);
   const r2Config = { fetch: fetchImpl,
     accountId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID', /^[0-9a-f]{32}$/u),
     bucket: env('NELYON_PRIVATE_AUTHORITY_R2_BUCKET', /^nelyon-b2-release-authority-prod$/u),
@@ -1525,11 +1537,9 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
   const archive = { ...createR2PrivateAuthorityProvider(r2Config), ...createR2PrivateAuthorityPublisher(r2Config) };
   const options = { material, store, archive, approval, execution, renewal };
   if (stage === 'plan') return executeB2PersistentPlanCheckpoint({ ...options, capturePlan });
-  return executeB2PersistentGateCheckpoint({ ...options, inspectGate: async ({ plan }) => {
-    const freshPlan = await capturePlan();
-    if (canonicalJson(freshPlan) !== canonicalJson(plan) || policy.environment.authorization_mode !== 'automatic') {
-      throw new Error('blocked');
-    }
+  async function inspectGatePolicy() {
+    if (policy.environment.authorization_mode !== 'automatic') throw new Error('blocked');
+    await observer.verifyPersistentExecutionRun(executionInput);
     const gateInputs = await observer.readPersistentGateInputs({ runId: execution.runId, environmentName: policy.environment.name });
     verifyEnvironmentSnapshot({ environment: gateInputs.environment, branchPolicies: gateInputs.branchPolicies,
       expected: { id: policy.environment.id, name: policy.environment.name, owner: policy.owner,
@@ -1541,6 +1551,22 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
       policy: policy.auto_deploy });
     return { environmentId: String(policy.environment.id), policySha256: material.scope.policySha256,
       baselineSha: material.scope.baselineSha, manifestSha256: material.scope.manifestSha256, autoDeploy };
+  }
+  if (stage === 'gate') return executeB2PersistentGateCheckpoint({ ...options, inspectGate: async ({ plan }) => {
+    if (canonicalJson(await capturePlan()) !== canonicalJson(plan)) throw new Error('blocked');
+    return inspectGatePolicy();
+  } });
+  const approvedTreeSha = material.scope.reviewedSourceTreeSha;
+  const prepare = createB2PersistentAuthorityPreparation({ material, approval, input: {
+    repositoryRoot: root, approvedSha: sha, approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA,
+  } });
+  return executeB2PersistentAuthorityCheckpoint({ ...options, prepareAuthority: async ({ gate }) => {
+    const prepared = prepare(await captureB2AuthorityObservation({ approvedSha: sha, approvedTreeSha,
+      backupPolicy: policy.supabase.backup, token, fetchImpl, repository }));
+    const freshPlanBytes = b2ReadinessCheckpointBytes(material, 'plan', await capturePlan());
+    if (canonicalJson(gate) !== canonicalJson({ ...await inspectGatePolicy(),
+      planSha256: sha256Hex(freshPlanBytes) })) throw new Error('blocked');
+    return prepared;
   } });
 }
 
@@ -1550,6 +1576,10 @@ export function executeProtectedB2PersistentPlan(options) {
 
 export function executeProtectedB2PersistentGate(options) {
   return executeProtectedB2PersistentReadiness(options, 'gate');
+}
+
+export function executeProtectedB2PersistentAuthority(options) {
+  return executeProtectedB2PersistentReadiness(options, 'authority');
 }
 
 export async function executeAuthorityObservation({ invocation, environment, fetchImpl, repositoryRoot,

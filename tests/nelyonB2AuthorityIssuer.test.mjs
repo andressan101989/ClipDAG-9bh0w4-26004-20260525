@@ -102,7 +102,8 @@ test('persistent consent requires the exact protected review and remains revocab
   const approval = { state: 'approved', comment: `NELYON_RELEASE_V2_APPROVE ${releaseId}`,
     user: { login: 'andressan101989', id: OWNER_ID }, environments: [consentEnvironment] };
   function observer({ record = approval, attempt = 1, reviewSha = SHA, canBypass = false,
-    actorId = 913, decision = 'approve', currentMain = SHA, ancestor = true, mainProtected = true } = {}) {
+    actorId = 913, decision = 'approve', currentMain = SHA, ancestor = true, mainProtected = true,
+    executionMode = 'plan', executionJob = 'Plan reviewed B2 material with persistent consent' } = {}) {
     const endpoints = new Map([
       ['', { full_name: REPOSITORY, owner: { login: 'andressan101989', id: OWNER_ID } }],
       [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: attempt, head_sha: reviewSha,
@@ -121,9 +122,9 @@ test('persistent consent requires the exact protected review and remains revocab
       ['/actions/runs/9021/attempts/1', { id: 9021, run_attempt: 1, status: 'in_progress',
         conclusion: null, path: WORKFLOW, event: 'workflow_dispatch', head_branch: 'main', head_sha: SHA,
         repository: { full_name: REPOSITORY }, actor: { id: actorId }, triggering_actor: { id: actorId },
-        display_title: 'Nelyon production release | release_v2_plan | ' + releaseId }],
+        display_title: `Nelyon production release | release_v2_${executionMode} | ${releaseId}` }],
       ['/actions/runs/9021/attempts/1/jobs', { total_count: 1, jobs: [{ id: 9031, run_id: 9021, run_attempt: 1,
-        head_sha: SHA, status: 'in_progress', conclusion: null, name: 'Plan reviewed B2 material with persistent consent' }] }],
+        head_sha: SHA, status: 'in_progress', conclusion: null, name: executionJob }] }],
       [`/compare/${reviewSha}...${currentMain}`, { status: ancestor ? 'ahead' : 'diverged',
         merge_base_commit: { sha: ancestor ? reviewSha : SHA } }],
       [`/environments/${consentEnvironment.name}`, { ...consentEnvironment, can_admins_bypass: canBypass,
@@ -148,6 +149,12 @@ test('persistent consent requires the exact protected review and remains revocab
   await assert.rejects(observer().verifyPersistentExecutionRun({ ...planRun, dispatcherId: '914' }));
   await assert.rejects(observer().verifyPersistentExecutionRun({ ...planRun, stage: 'gate' }));
   await assert.rejects(observer().verifyPersistentExecutionRun({ ...planRun, stage: 'migrations' }));
+  const authorityRun = { ...planRun, stage: 'authority' };
+  const authorityJob = 'Prepare B2 technical authority with persistent consent';
+  assert.deepEqual(await observer({ executionMode: 'authority', executionJob: authorityJob })
+    .verifyPersistentExecutionRun(authorityRun), { runId: '9021', runAttempt: 1, releaseId });
+  await assert.rejects(observer({ executionMode: 'authority' }).verifyPersistentExecutionRun(authorityRun));
+  await assert.rejects(observer({ executionJob: authorityJob }).verifyPersistentExecutionRun(authorityRun));
   await assert.rejects(observer({ actorId: OWNER_ID }).verifyPersistentExecutionRun({ ...planRun, dispatcherId: String(OWNER_ID) }));
   const authenticated = await observer().authenticatePersistentOwnerDecision(input);
   await assert.rejects(observer().authenticatePersistentOwnerDecision({ ...input, dispatcherId: '914' }));
@@ -286,6 +293,38 @@ test('persistent consent requires the exact protected review and remains revocab
   assert.equal(checkedGate.checkpoint.stage, 'gate');
   assert.equal(checkedGate.gate.planSha256, durable.checkpoint.expectedPostStateSha256);
   assert.ok(checkedGate.checkpoint.fence > durable.checkpoint.fence);
+  let revokedHead = savedHead;
+  let revokedRevision = savedRevision;
+  const revocableStore = {
+    readHead: async () => revokedHead,
+    compareAndSwap: async (etag, bytes) => {
+      assert.equal(etag, revokedHead.etag);
+      revokedHead = { etag: `"${String(++revokedRevision).padStart(32, '0')}"`, bytes: Buffer.from(bytes), sha256: hash(bytes) };
+      return revokedHead;
+    },
+  };
+  const revocableControl = issuerModule.createB2ReleaseConsentControl(revocableStore);
+  let authorityCaptures = 0;
+  await assert.rejects(authorityCli.executeB2PersistentAuthorityCheckpoint({ ...gateOptions,
+    store: revocableStore, archive: { ...gateOptions.archive,
+      publishBySha256: async () => assert.fail('revoked authority must not be archived') },
+    prepareAuthority: async () => {
+      if (++authorityCaptures === 2) await revocableControl.record(revoke);
+      return { catalogSha256: 'a'.repeat(64) };
+    } }));
+  assert.equal(authorityCaptures, 2);
+  const revokedConsent = JSON.parse(revokedHead.bytes).consents[0];
+  assert.equal(revokedConsent.status, 'REVOKED');
+  assert.equal(revokedConsent.checkpoints.at(-1).dispatchedAt, null);
+  const beforeAuthority = savedRevision;
+  const authority = await authorityCli.executeB2PersistentAuthorityCheckpoint({ ...gateOptions,
+    prepareAuthority: async ({ gate: prerequisite }) => {
+      assert.equal(prerequisite.planSha256, durable.checkpoint.expectedPostStateSha256);
+      return { catalogSha256: 'a'.repeat(64) };
+    } });
+  assert.equal(authority.checkpoint.status, 'VERIFIED');
+  assert.equal(authority.authority.gateSha256, checkedGate.checkpoint.expectedPostStateSha256);
+  assert.equal(savedRevision - beforeAuthority, 3, 'authority reserves, dispatches and reconciles via CAS');
   artifactStore.set(durable.checkpoint.expectedPostStateSha256, Buffer.from('{}\n'));
   await assert.rejects(authorityCli.executeB2PersistentPlanCheckpoint(resumedOptions));
   let observedEffect = null;
@@ -338,6 +377,10 @@ test('persistent consent requires the exact protected review and remains revocab
   await resumed.reconcile(reauthenticated);
   const migration = { stage: 'migrations', runId: '9903', runAttempt: 1,
     minimumValidityMs: 10_000, expectedPostStateSha256: 'a'.repeat(64) };
+  await assert.rejects(resumed.admit(reauthenticated, { ...migration, evidence: renewed }));
+  await resumed.executeStage(reauthenticated, { ...migration, stage: 'authority' }, captures, () => {
+    observedEffect = migration.expectedPostStateSha256;
+  });
   let applies = 0;
   await assert.rejects(resumed.executeStage(reauthenticated, migration, captures, () => {
     applies += 1;
@@ -375,7 +418,7 @@ test('persistent consent requires the exact protected review and remains revocab
   await assert.rejects(control.record(structuredClone(revoke)));
   head = null;
   await assert.rejects(control.record(authenticated), 'loss of ledger cannot reopen the old approval');
-  assert.equal(writes, 17);
+  assert.equal(writes, 20);
 });
 
 function readCandidateDescriptorBytes(repositoryRoot = process.cwd()) {

@@ -355,6 +355,7 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
       const jobName = new Map([
         ['plan', 'Plan reviewed B2 material with persistent consent'],
         ['gate', 'Verify B2 admission with persistent consent'],
+        ['authority', 'Prepare B2 technical authority with persistent consent'],
       ]).get(stage);
       if (!jobName) reject();
       const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
@@ -592,7 +593,8 @@ export function readTrustedB2PersistentOwnerDecision(capability) {
 }
 
 const MATERIAL_RELEASE_ID = /^nelyon-b2-v2-([0-9a-f]{64})$/u;
-const B2_RELEASE_STAGES = Object.freeze(['plan', 'gate', 'migrations',
+const B2_READINESS_STAGES = Object.freeze(['plan', 'gate', 'authority']);
+const B2_RELEASE_STAGES = Object.freeze([...B2_READINESS_STAGES, 'migrations',
   ...B2_AUTHORITY_EDGE_FUNCTION_SCOPE.map(item => `function:${item.name}`), 'postcheck', 'baseline', 'final-plan']);
 
 function ownerDecisionReference(decision) {
@@ -810,7 +812,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256']);
       if (!verifyEffect || typeof renewal?.current !== 'function' || typeof effect !== 'function'
         || types.isProxy(effect)
-        || (prepareReadinessReceipt !== undefined && (!['plan', 'gate'].includes(input.stage)
+        || (prepareReadinessReceipt !== undefined && (!B2_READINESS_STAGES.includes(input.stage)
           || typeof prepareReadinessReceipt !== 'function' || types.isProxy(prepareReadinessReceipt)))) reject();
       const { row, scope } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
       const checkpoint = row.checkpoints.find(item => item.stage === input.stage);
@@ -1129,6 +1131,48 @@ export function prepareB2ReleaseMaterialScope(input) {
   return Object.freeze({ ...identity, manifest: Object.freeze(manifest) });
 }
 
+function reviewedSecurityEvidence(prepared, observedAdvisor, proofs) {
+  const successorCatalog = normalizeB2SuccessorCatalogFromDisposableEvidence({
+    ...proofs, functionInventory: prepared.functionInventory });
+  if (successorCatalog.records.length !== 113) reject();
+  const origin = advisorOrigin(prepared.contract);
+  const securityAdvisor = computeB2AdvisorAuthorizations({
+    baselineItems: observedAdvisor.baselineItems, findings: observedAdvisor.findings, successorCatalog, origin,
+  });
+  if (!verifyB2AdvisorAuthorizationClaims({ securityAdvisor, successorCatalog, origin })) reject();
+  return { successorCatalog, securityAdvisor };
+}
+
+/** Prepare the review-bound catalog using the same independent Docker proofs
+ * as V1. Renewable backup and parity evidence are enforced at journal admission. */
+export function createB2PersistentAuthorityPreparation({ input, material, approval }) {
+  const approved = capabilityState(persistentDecisionCapabilities, approval);
+  if (approved.decision.decision !== 'approve' || approved.decision.releaseId !== material.releaseId
+    || approved.decision.materialSha256 !== material.sha256
+    || canonicalJson(approved.scope) !== canonicalJson(material.scope)
+    || input.approvedSha !== approved.scope.reviewedSourceSha
+    || input.approvedTreeSha !== approved.scope.reviewedSourceTreeSha) reject();
+  let prepared;
+  let proofs;
+  return observation => {
+    const observed = verifyB2AuthorityObservation(observation);
+    if (observed.approvedSha !== input.approvedSha || observed.approvedTreeSha !== input.approvedTreeSha) reject();
+    prepared ??= buildB2AuthorityMaterial(input, observed.functionInventory.count);
+    if (prepared.contract.function_inventory.before !== observed.functionInventory.count
+      || prepared.publicContractSha256 !== approved.scope.publicContractSha256
+      || prepared.manifestSha256 !== approved.scope.manifestSha256
+      || prepared.policySha256 !== approved.scope.policySha256
+      || prepared.runtimeClosureSha256 !== approved.scope.runtimeClosureSha256) reject();
+    proofs ??= runB2ReviewedAuthorityEvidenceProofs();
+    return {
+      approvedSha: prepared.contract.reviewed_source_sha,
+      publicContractSha256: prepared.publicContractSha256,
+      functionPrestate: observed.functionInventory,
+      ...reviewedSecurityEvidence(prepared, observed.securityAdvisor, proofs),
+    };
+  };
+}
+
 /** Build the complete approved public contract and private inputs from exact
  * Git blobs plus branded provider/proof capabilities. Nothing is written. */
 export function prepareB2AuthorityIssuance(input) {
@@ -1137,21 +1181,11 @@ export function prepareB2AuthorityIssuance(input) {
   const publicState = buildB2AuthorityPublicPreparation({ repositoryRoot: input.repositoryRoot,
     approvedSha: input.approvedSha, approvedTreeSha: input.approvedTreeSha,
     integrationBaseSha: input.integrationBaseSha }, observationState.observation);
-  const proofs = runB2ReviewedAuthorityEvidenceProofs();
-  const successorCatalog = normalizeB2SuccessorCatalogFromDisposableEvidence({
-    ...proofs, functionInventory: publicState.functionInventory });
-  if (successorCatalog.records.length !== 113) reject();
-  const origin = advisorOrigin(publicState.contract);
-  const securityAdvisor = computeB2AdvisorAuthorizations({
-    baselineItems: observationState.observation.securityAdvisor.baselineItems,
-    findings: observationState.observation.securityAdvisor.findings,
-    successorCatalog,
-    origin,
-  });
-  if (!verifyB2AdvisorAuthorizationClaims({ securityAdvisor, successorCatalog, origin })) reject();
+  const security = reviewedSecurityEvidence(publicState, observationState.observation.securityAdvisor,
+    runB2ReviewedAuthorityEvidenceProofs());
   const capability = Object.freeze({ schemaVersion: 1, result: 'B2_AUTHORITY_PREPARED' });
   preparationCapabilities.set(capability, Object.freeze({ observationCapability: input.observation,
-    ...publicState, successorCatalog, securityAdvisor }));
+    ...publicState, ...security }));
   return capability;
 }
 
