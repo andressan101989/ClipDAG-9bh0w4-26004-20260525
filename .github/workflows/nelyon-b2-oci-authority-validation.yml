@@ -39,6 +39,7 @@ on:
       - tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs
       - tests/nelyonB2ReadOnlyMigrationPlan.test.mjs
       - tests/nelyonB2R2AccessProbeWorkflow.test.mjs
+      - tests/nelyonB2ReadOnlyDiagnosticWorkflow.test.mjs
       - tests/nelyonB2SnapshotRecovery.test.mjs
       - tests/nelyonSnapshotDiagnostics.test.mjs
       - tests/nelyonPrivateAuthorityCli.test.mjs
@@ -129,7 +130,7 @@ jobs:
           CI: 'true'
           NO_COLOR: '1'
           NELYON_B2_DOCKER_BIN: /usr/bin/docker
-        run: node --test --test-concurrency=1 tests/nelyonPrivateAuthorityProvider.test.mjs tests/nelyonPrivateAuthorityRuntime.test.mjs tests/nelyonPrivateAuthorityCli.test.mjs tests/nelyonPrivateAuthorityWorkflow.test.mjs tests/nelyonB2R2AccessProbeWorkflow.test.mjs
+        run: node --test --test-concurrency=1 tests/nelyonPrivateAuthorityProvider.test.mjs tests/nelyonPrivateAuthorityRuntime.test.mjs tests/nelyonPrivateAuthorityCli.test.mjs tests/nelyonPrivateAuthorityWorkflow.test.mjs tests/nelyonB2R2AccessProbeWorkflow.test.mjs tests/nelyonB2ReadOnlyDiagnosticWorkflow.test.mjs
       - name: Run protected issuance diagnostics
         shell: bash
         env:

@@ -38,6 +38,7 @@ const expectedPaths = [
   'tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs',
     'tests/nelyonB2ReadOnlyMigrationPlan.test.mjs',
   'tests/nelyonB2R2AccessProbeWorkflow.test.mjs',
+  'tests/nelyonB2ReadOnlyDiagnosticWorkflow.test.mjs',
   'tests/nelyonB2SnapshotRecovery.test.mjs',
   'tests/nelyonSnapshotDiagnostics.test.mjs',
   'tests/nelyonPrivateAuthorityCli.test.mjs',
@@ -153,7 +154,7 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
     NELYON_B2_DOCKER_BIN: '/usr/bin/docker',
   });
   assert.equal(transport.run,
-    'node --test --test-concurrency=1 tests/nelyonPrivateAuthorityProvider.test.mjs tests/nelyonPrivateAuthorityRuntime.test.mjs tests/nelyonPrivateAuthorityCli.test.mjs tests/nelyonPrivateAuthorityWorkflow.test.mjs tests/nelyonB2R2AccessProbeWorkflow.test.mjs');
+    'node --test --test-concurrency=1 tests/nelyonPrivateAuthorityProvider.test.mjs tests/nelyonPrivateAuthorityRuntime.test.mjs tests/nelyonPrivateAuthorityCli.test.mjs tests/nelyonPrivateAuthorityWorkflow.test.mjs tests/nelyonB2R2AccessProbeWorkflow.test.mjs tests/nelyonB2ReadOnlyDiagnosticWorkflow.test.mjs');
   assert.deepEqual(issuance.env, transport.env);
   assert.equal(issuance.run, 'node --test tests/nelyonB2AuthorityIssuer.test.mjs');
   assert.equal(pooler.run,

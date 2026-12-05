@@ -22,7 +22,7 @@ test('manual R2 access mode activates only the protected read-only probe job', (
   assert.equal(probe.environment, 'production');
   assert.equal(probe['runs-on'], 'ubuntu-24.04');
   assert.deepEqual(probe.permissions, { contents: 'read' });
-  assert.deepEqual(probe.concurrency, { group: 'nelyon-supabase-production', 'cancel-in-progress': false });
+  assert.deepEqual(probe.concurrency, { group: 'nelyon-supabase-production', queue: 'max', 'cancel-in-progress': false });
   assert.match(jobs.plan.if, /inputs\.mode != 'r2_access_probe'/u);
   assert.deepEqual(jobs['private-authority-check'].needs, 'plan');
   assert.deepEqual(jobs.deploy.needs, ['plan', 'private-authority-check']);
