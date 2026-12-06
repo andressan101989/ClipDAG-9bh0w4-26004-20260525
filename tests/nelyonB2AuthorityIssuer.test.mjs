@@ -23,6 +23,7 @@ import {
   verifyB2ApprovedDescriptorRenewalBoundary,
 } from '../scripts/nelyon-private-authority-issuer.mjs';
 import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
+import { runB2ExplicitConnection, readB2ExplicitConnectionDiagnostic } from '../scripts/nelyon-b2-explicit-connection.mjs';
 import * as authorityCli from '../scripts/nelyon-private-authority-cli.mjs';
 import { createR2PrivateAuthorityPublisher } from '../scripts/nelyon-private-authority-provider.mjs';
 import { createB2ReleaseEvidenceRenewal, planReadOnlyMigrations } from '../scripts/nelyon-production-snapshot-adapter.mjs';
@@ -459,11 +460,36 @@ test('persistent consent requires the exact protected review and remains revocab
     });
     await cases.test('revocation between authenticated mutation boundaries blocks apply', async () => {
       const ready = await prepared();
-      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation }) => {
-        await verifyMutation({ minimumValidityMs: 150_000 });
-        await ready.revoke();
-        await ready.options.applyMigration({ verifyMutation });
-      } }));
+      const projectRef = scope.projectRef;
+      const poolerHost = 'aws-0-us-east-1.pooler.supabase.com';
+      const requests = [];
+      const commands = [];
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: ({ verifyMutation }) =>
+        runB2ExplicitConnection({
+          phase: 'apply', projectRef, host: `db.${projectRef}.supabase.co`, token: 'fixture',
+          cwd: tmpdir(), manifest: material.manifest,
+          verifyContext: async () => ({ cliVersion: '2.120.0', effectiveConfigVerified: true }),
+          verifyMutation,
+          request: async ({ method, url }) => {
+            requests.push(method);
+            if (method === 'GET' && url.endsWith('/config/database/pooler')) {
+              return [{ database_type: 'PRIMARY', db_user: `postgres.${projectRef}`, db_host: poolerHost, db_port: 6543,
+                db_name: 'postgres', pool_mode: 'transaction',
+                connection_string: `postgresql://postgres.${projectRef}:[YOUR-PASSWORD]@${poolerHost}:6543/postgres` }];
+            }
+            assert.equal(method, 'POST');
+            assert.ok(url.endsWith('/cli/login-role'));
+            return { role: 'cli_login_postgres', password: 'fixture-role-password', ttl_seconds: 300 };
+          },
+          execute: async ({ args }) => {
+            commands.push(args[1]);
+            assert.equal(args[1], 'query');
+            await ready.revoke();
+            return { exitCode: 0, stdout: '[{"ok":true}]' };
+          },
+        }) }), error => readB2ExplicitConnectionDiagnostic(error)?.boundary === 'APPLY');
+      assert.deepEqual(requests, ['GET', 'POST']);
+      assert.deepEqual(commands, ['query']);
       assert.equal(ready.consent().status, 'REVOKED');
       assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
       await executeMigrations({ ...restart(ready.options), applyMigration: async () => assert.fail('revoked migration replayed') });
