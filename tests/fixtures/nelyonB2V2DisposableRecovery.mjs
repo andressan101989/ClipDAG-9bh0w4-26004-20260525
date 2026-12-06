@@ -7,6 +7,7 @@ import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { createB2AuthorityIssuanceGithubObserver, createB2ReleaseConsentControl } from '../../scripts/nelyon-private-authority-issuer.mjs';
 import { captureReviewedB2FunctionReadback, createB2ReleaseEvidenceRenewal } from '../../scripts/nelyon-production-snapshot-adapter.mjs';
 import { canonicalJson } from '../../scripts/nelyon-production-release.mjs';
+import { runB2ExplicitConnection } from '../../scripts/nelyon-b2-explicit-connection.mjs';
 
 const runtime = 'supabase/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -173,9 +174,30 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
     assert.equal(checkpoint.status, 'VERIFIED');
   }
   await assert.rejects(first.executeStage(approval, input('migrations', migrationSha), renewal, async permit => {
-    await first.verifyActiveDispatch(permit, renewal, 125_000);
-    applies++;
-    applyMigration();
+    const projectRef = scope.projectRef;
+    const pooler = 'aws-0-us-east-1.pooler.supabase.com';
+    const dsn = `postgresql://postgres.${projectRef}:[YOUR-PASSWORD]@${pooler}:6543/postgres`;
+    await runB2ExplicitConnection({ phase: 'apply', projectRef, host: `db.${projectRef}.supabase.co`,
+      token: 'disposable-only', cwd: scratch, manifest: material.manifest, clock: () => time,
+      verifyContext: async () => ({ cliVersion: '2.120.0', effectiveConfigVerified: true }),
+      verifyMutation: ({ minimumValidityMs }) => first.verifyActiveDispatch(permit, renewal, minimumValidityMs),
+      request: async ({ method, url }) => {
+        if (method === 'GET' && url.endsWith('/config/database/pooler')) {
+          return [{ database_type: 'PRIMARY', db_user: `postgres.${projectRef}`, db_host: pooler,
+            db_port: 6543, db_name: 'postgres', pool_mode: 'transaction', connection_string: dsn }];
+        }
+        assert.equal(method, 'POST');
+        assert.ok(url.endsWith('/cli/login-role'));
+        return { role: 'cli_login_postgres', password: 'disposable-only-credential', ttl_seconds: 300 };
+      },
+      execute: async ({ args }) => {
+        if (args[1] === 'query') return { exitCode: 0, stdout: '[{"ok":true}]' };
+        assert.equal(args[1], 'push');
+        applies++;
+        applyMigration();
+        return { exitCode: 0, stdout: '' };
+      },
+    });
     throw new Error('disposable runner interrupted after PostgreSQL effect');
   }), /runner interrupted/u);
   time += 3 * 3_600_000;

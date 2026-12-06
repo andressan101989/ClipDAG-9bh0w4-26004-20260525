@@ -69,6 +69,7 @@
 - The protected `release_v2_authority` mode requires the verified gate, confirms that the migration plan still matches the ledger, and records exact Edge prestate, catalog and Security Advisor evidence. It reuses the reviewed Docker proof and requires fresh backup and parity evidence when admitting the checkpoint. The mode ends before provider mutation.
 - Authority preparation also archives the exact migration and cron predecessor. It reconstructs the signed cron and Advisor baseline using fresh RPC attestations and the canonical historical projection. Progress readback rejects an incomplete or divergent ledger and cron transition. Catalog and ACL proof are still required before marking that mutation verified.
 - A dispatched effect can recheck its exact intent and fence with newly acquired technical evidence. The guard reads current consent after renewal, rejects clock rollback and retires the permit when the effect returns. The disposable recovery proof invokes it before applying PostgreSQL and writing the Edge package. Production migration and Edge transports still require the corresponding integration.
+- The canonical connection supports mandatory rechecks immediately before minting a temporary role and launching the reviewed push when invoked with a mutation guard. That mode leaves provider network bans untouched. The disposable recovery exercises the guard with persistent consent and a real PostgreSQL effect. The V2 production mutation dispatcher still needs to pass the live, fenced guard.
 
 ### Hosted Edge target request
 

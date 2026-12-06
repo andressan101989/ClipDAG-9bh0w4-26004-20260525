@@ -49,6 +49,46 @@ test('explicit dry-run validates gate before mint, no credentials in argv or out
  assert.ok(!JSON.stringify(calls[6].args).includes(secret));
  assert.ok(!JSON.stringify(result).includes(secret));
 });
+test('protected transport checks authority at role mint and again immediately before applying', async () => {
+ const cases = [
+  { rejectAt: 'LOGIN_ROLE', expectedRequests: ['GET'], expectedCommands: [] },
+  { rejectAt: 'APPLY', expectedRequests: ['GET', 'POST'], expectedCommands: ['query'] },
+  { rejectAt: null, expectedRequests: ['GET', 'POST'], expectedCommands: ['query', 'push'] },
+ ];
+ for (const { rejectAt, expectedRequests, expectedCommands } of cases) {
+  const { input, calls } = fixture();
+  const gates = [];
+  input.phase = 'apply';
+  input.verifyMutation = async ({ boundary, minimumValidityMs }) => {
+   assert.ok(minimumValidityMs >= 125000);
+   gates.push(boundary);
+   if (boundary === rejectAt) throw Error('synthetic revoked consent');
+  };
+  if (rejectAt) await assert.rejects(runB2ExplicitConnection(input), error => {
+   const recorded = explicitConnection.readB2ExplicitConnectionDiagnostic(error);
+   assert.equal(recorded?.boundary, rejectAt);
+   assert.equal(recorded?.kind, 'CONTEXT_INVALID');
+   assert.doesNotMatch(error.stack, /synthetic revoked consent/u);
+   return true;
+  });
+  else assert.deepEqual(await runB2ExplicitConnection(input), { complete: true });
+  assert.deepEqual(gates, rejectAt === 'LOGIN_ROLE' ? ['LOGIN_ROLE'] : ['LOGIN_ROLE', 'APPLY']);
+  assert.deepEqual(calls.filter(call => call?.method).map(call => call.method), expectedRequests);
+  assert.deepEqual(calls.filter(call => call?.args).map(call => call.args[1]), expectedCommands);
+ }
+});
+test('a guarded dry-run cannot remove provider network bans', async () => {
+ const { input, calls } = fixture();
+ const execute = input.execute;
+ let probes = 0;
+ input.verifyMutation = async ({ boundary }) => calls.push(boundary);
+ input.execute = spec => spec.args[1] === 'query' && ++probes <= 3
+  ? { exitCode: 1, stdout: '', stderr: 'connection refused' } : execute(spec);
+ assert.deepEqual(await runB2ExplicitConnection(input), { complete: true, pending_versions: ['20260102000000'] });
+ assert.equal(probes, 4);
+ assert.deepEqual(calls.filter(call => call?.method).map(call => call.method), ['GET', 'POST']);
+ assert.deepEqual(calls.filter(call => call === 'LOGIN_ROLE' || call === 'DRY_RUN'), ['LOGIN_ROLE', 'DRY_RUN']);
+});
 test('uses the provider PRIMARY session pooler and never executes the IPv6-only direct host',async()=>{
  const {input,calls}=fixture();
  input.request=async specification=>{

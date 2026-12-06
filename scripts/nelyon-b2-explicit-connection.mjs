@@ -399,10 +399,19 @@ function primarySessionPooler(configs) {
 
 export async function runB2ExplicitConnection({ phase, projectRef, host, token, cwd, manifest, verifyContext, request, execute,
   wait = sleep, clock = Date.now, monotonicClock = performance.now.bind(performance),
-  networkReconciliationPermit, recordNetworkReconciliation = async () => {} }) {
+  networkReconciliationPermit, recordNetworkReconciliation = async () => {}, verifyMutation }) {
   try {
-    const effectiveNetworkReconciliationPermit = networkReconciliationPermit
-      ?? createNetworkReconciliationPermit(phase === 'apply');
+    const guarded = verifyMutation !== undefined;
+    if (guarded && typeof verifyMutation !== 'function') fail();
+    if (networkReconciliationPermit !== undefined && !networkReconciliationPermits.has(networkReconciliationPermit)) fail();
+    // A migration dispatch authorizes role minting and the reviewed push.
+    // It does not authorize changing the provider's network bans.
+    const effectiveNetworkReconciliationPermit = guarded ? createNetworkReconciliationPermit(true)
+      : networkReconciliationPermit ?? createNetworkReconciliationPermit(phase === 'apply');
+    async function verifyMutationBoundary(boundary, minimumValidityMs) {
+      try { await verifyMutation({ boundary, minimumValidityMs }); }
+      catch { throw connectionDiagnosticError({ boundary, kind:'CONTEXT_INVALID', attempt:0 }); }
+    }
     if (projectRef !== PROJECT || host !== DIRECT_HOST
       || !['dry-run','apply'].includes(phase) || typeof cwd !== 'string' || !cwd
       || typeof token !== 'string' || !token || /[\r\n\0]/.test(token)
@@ -451,6 +460,8 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       throw connectionDiagnosticError({ boundary:'POOLER_CONFIG', kind:'OUTPUT_INVALID', attempt:0,
         elapsedMs:poolerElapsedMs });
     }
+    if (guarded) await verifyMutationBoundary('LOGIN_ROLE',
+      NETWORK_REQUEST_TIMEOUT_MS + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS);
     const roleRequestedAt = readClock();
     const roleStartedAt = monotonicClock();
     let role;
@@ -716,6 +727,7 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     if (finalContext?.cliVersion !== '2.120.0' || finalContext?.effectiveConfigVerified !== true) {
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'CONTEXT_INVALID', attempt:0 });
     }
+    if (guarded) await verifyMutationBoundary(pushBoundary, PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS);
     const pushObservedAt = readClock();
     if (roleExpiresAt - pushObservedAt < PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'EXPIRY_BUDGET', attempt:0 });
@@ -965,12 +977,8 @@ export async function runB2ProtectedMigration({operation,connection,now=()=>new 
     return verifyB2ProtectedReleaseMutation({...operation,requestedAt:now()});
   };
   revalidate();
-  // The workflow's earlier protected dry-run is the sole stage allowed to
-  // reconcile a requester-scoped network ban. The apply process performs its
-  // own exact dry-run again, but both of its phases are intentionally given an
-  // already-consumed permit so one HIGH run cannot mutate provider security
-  // state twice across separate Node processes.
-  const networkReconciliationPermit = createNetworkReconciliationPermit(true);
+  // The earlier protected dry-run is the only stage allowed to reconcile a
+  // requester-scoped network ban. The guarded path below cannot remove one.
   const recordFailure=async(connectionPhase,error)=>{
     const diagnostic=readB2ExplicitConnectionDiagnostic(error);
     if(!diagnostic)return;
@@ -985,14 +993,15 @@ export async function runB2ProtectedMigration({operation,connection,now=()=>new 
   let result;
   await executeB2ProtectedMutation({...operation,requestedAt:now(),stage:'migrations',mutate:async()=>{
     const verifyContext=async()=>{revalidate();return {cliVersion:'2.120.0',effectiveConfigVerified:true};};
+    const verifyMutation=()=>revalidate();
     try{
       await runB2HermeticConnection({...connection,phase:'dry-run',manifest:operation.manifest,verifyContext,
-        networkReconciliationPermit});
+        verifyMutation});
     }catch(error){await recordFailure('dry-run',error);throw error;}
     revalidate();
     try{
       result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext,
-        networkReconciliationPermit});
+        verifyMutation});
     }catch(error){await recordFailure('apply',error);throw error;}
   }});
   return result;

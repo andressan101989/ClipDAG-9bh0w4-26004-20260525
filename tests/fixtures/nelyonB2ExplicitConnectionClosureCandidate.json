@@ -29,7 +29,7 @@
       },
       {
         "path": "scripts/nelyon-b2-explicit-connection.mjs",
-        "sha256": "9946038e2875bfaedbf2c2f0cc9d3498c30a167cce780ee02e9794f3029724e6"
+        "sha256": "64e041ff2f355b87794758f7bb4f208317c55aaee6a884a428a5eb6ecca5cab9"
       },
       {
         "path": "scripts/nelyon-b2-function-deployment-proof.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "755df39318338ef9d0714eb383186a0052ff618df0ce9fd9deb0ca028269b62b"
+    "closure_sha256": "08c201f6cd99126f7e35a943a5e8838b6ad2467a00540daff672ade72b196032"
   },
   "proposed_members": [
     {
@@ -121,7 +121,7 @@
     },
     {
       "path": "scripts/nelyon-b2-explicit-connection.mjs",
-      "sha256": "9946038e2875bfaedbf2c2f0cc9d3498c30a167cce780ee02e9794f3029724e6"
+      "sha256": "64e041ff2f355b87794758f7bb4f208317c55aaee6a884a428a5eb6ecca5cab9"
     },
     {
       "path": "scripts/nelyon-b2-recovery-provenance.mjs",
