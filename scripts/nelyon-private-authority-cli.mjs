@@ -1413,19 +1413,21 @@ function b2ReadinessCheckpointBytes({ releaseId, sha256: materialSha256 }, stage
   }));
 }
 
+async function readB2ReadinessCheckpoint(archive, material, stage, sha256) {
+  const bytes = await archive.getBySha256(sha256);
+  if (!Buffer.isBuffer(bytes) || sha256Hex(bytes) !== sha256) throw new Error('blocked');
+  const value = jsonBytes(bytes)[stage];
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || !b2ReadinessCheckpointBytes(material, stage, value).equals(bytes)) throw new Error('blocked');
+  return value;
+}
+
 /** Archive exact readiness evidence before recording a verified result.
  * A resumed run reads the admitted evidence even if a later stage changed production. */
 async function executeB2PersistentCheckpoint({ stage, material, capture, store, archive, approval, execution, renewal }) {
   const { releaseId, sha256: materialSha256 } = material;
   const checkpointBytes = (kind, value) => b2ReadinessCheckpointBytes(material, kind, value);
-  async function readEvidence(kind, sha256) {
-    const bytes = await archive.getBySha256(sha256);
-    if (!Buffer.isBuffer(bytes) || sha256Hex(bytes) !== sha256) throw new Error('blocked');
-    const value = jsonBytes(bytes)[kind];
-    if (!value || typeof value !== 'object' || Array.isArray(value)
-      || !checkpointBytes(kind, value).equals(bytes)) throw new Error('blocked');
-    return value;
-  }
+  const readEvidence = (kind, sha256) => readB2ReadinessCheckpoint(archive, material, kind, sha256);
   const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
     if (intent.stage !== stage || intent.releaseId !== releaseId) return null;
     return sha256Hex(checkpointBytes(stage, await readEvidence(stage, intent.expectedPostStateSha256)));
@@ -1477,6 +1479,72 @@ export function executeB2PersistentGateCheckpoint({ inspectGate, ...options }) {
 export function executeB2PersistentAuthorityCheckpoint({ prepareAuthority, ...options }) {
   return executeB2PersistentCheckpoint({ ...options, stage: 'authority', capture: async input =>
     ({ ...await prepareAuthority(input), gateSha256: input.gateSha256 }) });
+}
+
+/** Consume the verified readiness chain at the existing migration boundary.
+ * A lost acknowledgment can be resolved only by observing the exact SQL effect. */
+export async function executeB2PersistentMigrationsCheckpoint({ material, store, archive, approval, execution,
+  renewal, captureProgress, applyMigration, verifyExecution }) {
+  if ([captureProgress, applyMigration, verifyExecution].some(callback => typeof callback !== 'function')) throw new Error('blocked');
+  const { releaseId } = material;
+  async function verifyRun() {
+    const current = await verifyExecution();
+    if (current?.runId !== execution.runId || current.runAttempt !== execution.runAttempt
+      || current.releaseId !== releaseId) throw new Error('blocked');
+  }
+  await verifyRun();
+  const stage = 'migrations';
+  const minimumValidityMs = 125_000;
+  const readControl = createB2ReleaseConsentControl(store);
+  const release = await readControl.readReleaseProgress(approval);
+  if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256) throw new Error('blocked');
+  async function readStage(kind) {
+    const checkpoint = release.checkpoints.find(item => item.stage === kind && item.status === 'VERIFIED');
+    if (!checkpoint) throw new Error('blocked');
+    return { sha256: checkpoint.expectedPostStateSha256,
+      value: await readB2ReadinessCheckpoint(archive, material, kind, checkpoint.expectedPostStateSha256) };
+  }
+  const [plan, gate, authority] = await Promise.all(['plan', 'gate', 'authority'].map(readStage));
+  const { migrationPrestate: predecessor, successorCatalog } = authority.value;
+  const records = successorCatalog?.records;
+  if (authority.value.gateSha256 !== gate.sha256 || gate.value.planSha256 !== plan.sha256
+    || authority.value.approvedSha !== material.scope.reviewedSourceSha
+    || authority.value.publicContractSha256 !== material.scope.publicContractSha256
+    || !/^[0-9a-f]{64}$/u.test(plan.value.remote_migration_inventory_sha256 ?? '')
+    || predecessor?.ledgerSha256 !== plan.value.remote_migration_inventory_sha256
+    || successorCatalog?.schemaVersion !== 1 || !Array.isArray(records) || records.length !== 113) throw new Error('blocked');
+  const database = records.filter(record => record.kind !== 'function_inventory');
+  if (database.length !== 105) throw new Error('blocked');
+  const catalogSha256 = sha256Hex(canonicalJson(database));
+  const expectedPostStateSha256 = sha256Hex(b2ReadinessCheckpointBytes(material, stage, {
+    authoritySha256: authority.sha256, catalogSha256,
+  }));
+  const capture = () => captureProgress({ predecessor, successorCatalog });
+  const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
+    if (intent.stage !== stage || intent.releaseId !== releaseId
+      || intent.expectedPostStateSha256 !== expectedPostStateSha256) return null;
+    const observed = await capture();
+    if (observed.state === 'UNCHANGED' && observed.ledgerSha256 === predecessor.ledgerSha256) return null;
+    if (observed.state !== 'VERIFIED' || observed.catalog?.count !== database.length
+      || observed.catalog?.sha256 !== catalogSha256) throw new Error('blocked');
+    return expectedPostStateSha256;
+  } });
+  if (!release.checkpoints.some(item => item.stage === stage)) {
+    const observed = await capture();
+    if (observed.state !== 'UNCHANGED' || observed.ledgerSha256 !== predecessor.ledgerSha256) throw new Error('blocked');
+  }
+  const checkpoint = await control.executeStage(approval, { stage, runId: execution.runId,
+    runAttempt: execution.runAttempt, minimumValidityMs, expectedPostStateSha256 }, renewal, async permit => {
+    const verifyMutation = async ({ minimumValidityMs: required }) => {
+      await verifyRun();
+      const observed = await capture();
+      if (observed.state !== 'UNCHANGED' || observed.ledgerSha256 !== predecessor.ledgerSha256) throw new Error('blocked');
+      await control.verifyActiveDispatch(permit, renewal, Math.max(minimumValidityMs, required));
+    };
+    await verifyMutation({ minimumValidityMs });
+    await applyMigration({ verifyMutation });
+  });
+  return Object.freeze({ releaseId, checkpoint });
 }
 
 /** These modes record separate protected checkpoints and cannot call deploy. */

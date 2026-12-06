@@ -748,6 +748,10 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       const { row } = await readApproval(capability, ['OPEN']);
       return Object.freeze(row);
     },
+    async readReleaseProgress(capability) {
+      const { row } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
+      return Object.freeze(row);
+    },
     async admit(capability, input) {
       exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256', 'evidence']);
       const { stage, runId, runAttempt, minimumValidityMs, expectedPostStateSha256, evidence } = input;

@@ -25,7 +25,8 @@ import {
 import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
 import * as authorityCli from '../scripts/nelyon-private-authority-cli.mjs';
 import { createR2PrivateAuthorityPublisher } from '../scripts/nelyon-private-authority-provider.mjs';
-import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
+import { createB2ReleaseEvidenceRenewal, planReadOnlyMigrations } from '../scripts/nelyon-production-snapshot-adapter.mjs';
+import { b2SyntheticCompleteSuccessorCatalog } from './fixtures/nelyonB2CompleteAuthorityFixture.mjs';
 
 const REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
 const WORKFLOW = '.github/workflows/nelyon-production-release.yml';
@@ -325,6 +326,162 @@ test('persistent consent requires the exact protected review and remains revocab
   assert.equal(authority.checkpoint.status, 'VERIFIED');
   assert.equal(authority.authority.gateSha256, checkedGate.checkpoint.expectedPostStateSha256);
   assert.equal(savedRevision - beforeAuthority, 3, 'authority reserves, dispatches and reconciles via CAS');
+  await t.test('persistent migration checkpoints authenticate prerequisites and reconcile provider effects', async cases => {
+    const migrationPath = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
+    const migrationVersion = '20261108061946';
+    const migrationBytes = 'select 1;';
+    const migration = { path: migrationPath, version: migrationVersion, sha256: hash(migrationBytes) };
+    const material = { ...issuerModule.computeB2ReleaseMaterialScope(materialInput),
+      manifest: { migration, cron: { name: 'process-scheduled-publications-b2', schedule: '* * * * *',
+        command: 'select public.wake_scheduled_publications_b2_v1()' } } };
+    const { scope } = material;
+    const beforeLedger = [{ version: '20261009021414', name: 'creator_premium_b5_creator_management_ux' }];
+    const predecessor = { ledgerSha256: hash(canonicalJson(beforeLedger)),
+      cron: { schema_version: 1, complete: true, count: 0, items: [] }, historicalAdvisorItems: [] };
+    const successorCatalog = b2SyntheticCompleteSuccessorCatalog();
+    const databaseRecords = successorCatalog.records.filter(record => record.kind !== 'function_inventory');
+    const afterLedger = [...beforeLedger, { version: migrationVersion, name: 'web_control_centers_b2_scheduled_publishing' }];
+    const afterCron = { ...predecessor.cron, count: 1, items: [{ jobid: '99', jobname: material.manifest.cron.name,
+      schedule: material.manifest.cron.schedule, command: material.manifest.cron.command, active: true,
+      username: 'postgres', database: 'postgres' }] };
+    const unchanged = { state: 'UNCHANGED', ledgerSha256: predecessor.ledgerSha256, cron: predecessor.cron };
+    const verified = { state: 'VERIFIED', ledgerSha256: hash(canonicalJson(afterLedger)), cron: afterCron,
+      catalog: { count: 105, sha256: hash(canonicalJson(databaseRecords)) } };
+    const readinessPlan = { ...planReadOnlyMigrations({ projectRef: scope.projectRef, sourceSha: SHA,
+      migrationsEnabled: true, localFiles: [
+        { path: 'supabase/migrations/20261009021414_creator_premium_b5_creator_management_ux.sql', content: 'select 0;' },
+        { path: migrationPath, content: migrationBytes },
+      ], remoteRows: beforeLedger.map(({ version }) => ({ version })),
+      manifest: { identity: { approved_sha: SHA }, resources: { migrations: [migration] } },
+    }), remote_migration_inventory_sha256: predecessor.ledgerSha256 };
+    const executeMigrations = authorityCli.executeB2PersistentMigrationsCheckpoint;
+    async function prepared({ stopAfter, migrationPrestate = predecessor } = {}) {
+      let head = { etag: '"' + '0'.repeat(32) + '"', bytes: genesis, sha256: hash(genesis) };
+      let revision = 0;
+      let progress = unchanged;
+      let applies = 0;
+      const archiveBytes = new Map();
+      const store = {
+        readHead: async () => head,
+        compareAndSwap: async (etag, bytes) => {
+          if (head.etag !== etag) return null;
+          head = { etag: '"' + String(++revision).padStart(32, '0') + '"', bytes: Buffer.from(bytes), sha256: hash(bytes) };
+          return head;
+        },
+      };
+      const archive = {
+        getBySha256: async sha => {
+          if (!archiveBytes.has(sha)) throw Object.assign(new Error('missing archived readiness proof'),
+            { code: 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE' });
+          return Buffer.from(archiveBytes.get(sha));
+        },
+        publishBySha256: async (sha, bytes) => { archiveBytes.set(sha, Buffer.from(bytes)); },
+      };
+      const control = issuerModule.createB2ReleaseConsentControl(store);
+      await control.record(reauthenticated);
+      const options = { material, store, archive, approval: reauthenticated, renewal: captures,
+        execution: { runId: '9930', runAttempt: 1 } };
+      const plan = await authorityCli.executeB2PersistentPlanCheckpoint({ ...options, capturePlan: async () => readinessPlan });
+      const gate = stopAfter === 'plan' ? null : await authorityCli.executeB2PersistentGateCheckpoint({ ...options,
+        inspectGate: async () => ({ environmentId: '19', policySha256: scope.policySha256,
+          baselineSha: scope.baselineSha, manifestSha256: scope.manifestSha256, autoDeploy: 'OFF' }) });
+      const authority = stopAfter ? null : await authorityCli.executeB2PersistentAuthorityCheckpoint({ ...options,
+        prepareAuthority: async () => ({ approvedSha: SHA, publicContractSha256: scope.publicContractSha256,
+          migrationPrestate, successorCatalog }) });
+      return {
+        options: { ...options, verifyExecution: async () => ({ ...options.execution, releaseId }),
+          captureProgress: async input => {
+            assert.deepEqual(input, { predecessor: migrationPrestate, successorCatalog });
+            return progress;
+          },
+          applyMigration: async ({ verifyMutation }) => {
+            await verifyMutation({ minimumValidityMs: 150_000 });
+            await verifyMutation({ minimumValidityMs: 125_000 });
+            applies += 1;
+            progress = verified;
+          } },
+        corrupt: stage => archiveBytes.set({ plan, gate, authority }[stage].checkpoint.expectedPostStateSha256, Buffer.from('{}')),
+        consent: () => JSON.parse(head.bytes).consents[0],
+        applied: () => applies,
+        observe: value => { progress = value; },
+        revoke: () => control.record(revoke),
+      };
+    }
+    const restart = options => {
+      const execution = { runId: '9931', runAttempt: 1 };
+      return { ...options, execution, verifyExecution: async () => ({ ...execution, releaseId }) };
+    };
+    await cases.test('the authenticated execution must match the release and exact attempt', async () => {
+      for (const divergent of [{ runId: '9999' }, { runAttempt: 2 }, { releaseId: 'another-release' }]) {
+        const ready = await prepared();
+        await assert.rejects(executeMigrations({ ...ready.options,
+          verifyExecution: async () => ({ ...ready.options.execution, releaseId, ...divergent }) }));
+        assert.equal(ready.applied(), 0);
+        assert.equal(ready.consent().checkpoints.at(-1).stage, 'authority');
+      }
+    });
+    await cases.test('missing or corrupt readiness archives prevent the migration', async () => {
+      const notReady = await prepared({ stopAfter: 'plan' });
+      await assert.rejects(executeMigrations(notReady.options));
+      assert.equal(notReady.applied(), 0);
+      for (const stage of ['plan', 'gate', 'authority']) {
+        const ready = await prepared();
+        ready.corrupt(stage);
+        await assert.rejects(executeMigrations(ready.options));
+        assert.equal(ready.applied(), 0);
+        assert.equal(ready.consent().checkpoints.at(-1).stage, 'authority');
+      }
+      const unlinked = await prepared({ migrationPrestate: { ...predecessor, ledgerSha256: 'e'.repeat(64) } });
+      await assert.rejects(executeMigrations(unlinked.options));
+      assert.equal(unlinked.applied(), 0);
+    });
+    await cases.test('a lost acknowledgement reconciles a migration exactly once', async () => {
+      const ready = await prepared();
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async input => {
+        await ready.options.applyMigration(input);
+        throw new Error('provider acknowledgement lost');
+      } }), /provider acknowledgement lost/u);
+      assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
+      await executeMigrations({ ...restart(ready.options), applyMigration: async () => assert.fail('migration replayed') });
+      assert.equal(ready.consent().checkpoints.at(-1).status, 'VERIFIED');
+      assert.equal(ready.applied(), 1);
+    });
+    await cases.test('a divergent database catalog cannot complete the checkpoint', async () => {
+      const ready = await prepared();
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async input => {
+        await ready.options.applyMigration(input);
+        ready.observe({ ...verified, catalog: { ...verified.catalog, sha256: 'f'.repeat(64) } });
+      } }));
+      assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
+      await assert.rejects(executeMigrations({ ...restart(ready.options),
+        applyMigration: async () => assert.fail('divergent migration replayed') }));
+      assert.equal(ready.applied(), 1);
+    });
+    await cases.test('revocation between authenticated mutation boundaries blocks apply', async () => {
+      const ready = await prepared();
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation }) => {
+        await verifyMutation({ minimumValidityMs: 150_000 });
+        await ready.revoke();
+        await ready.options.applyMigration({ verifyMutation });
+      } }));
+      assert.equal(ready.consent().status, 'REVOKED');
+      assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
+      await executeMigrations({ ...restart(ready.options), applyMigration: async () => assert.fail('revoked migration replayed') });
+      assert.equal(ready.applied(), 0);
+    });
+    await cases.test('an unchanged read after dispatch is unresolved and never permits replay', async () => {
+      const ready = await prepared();
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation }) => {
+        await verifyMutation({ minimumValidityMs: 125_000 });
+        throw new Error('provider result is unknown');
+      } }), /provider result is unknown/u);
+      const pending = ready.consent().checkpoints.at(-1);
+      assert.ok(pending.dispatchedAt);
+      await executeMigrations({ ...restart(ready.options), applyMigration: async () => assert.fail('ambiguous migration replayed') });
+      assert.deepEqual(ready.consent().checkpoints.at(-1), pending);
+      assert.equal(ready.applied(), 0);
+    });
+  });
   artifactStore.set(durable.checkpoint.expectedPostStateSha256, Buffer.from('{}\n'));
   await assert.rejects(authorityCli.executeB2PersistentPlanCheckpoint(resumedOptions));
   let observedEffect = null;
