@@ -157,6 +157,14 @@ test('persistent consent requires the exact protected review and remains revocab
     .verifyPersistentExecutionRun(authorityRun), { runId: '9021', runAttempt: 1, releaseId });
   await assert.rejects(observer({ executionMode: 'authority' }).verifyPersistentExecutionRun(authorityRun));
   await assert.rejects(observer({ executionJob: authorityJob }).verifyPersistentExecutionRun(authorityRun));
+  const migrationsRun = { ...planRun, stage: 'migrations' };
+  const migrationsJob = 'Apply reviewed B2 migration with persistent consent';
+  assert.deepEqual(await observer({ executionMode: 'migrations', executionJob: migrationsJob })
+    .verifyPersistentExecutionRun(migrationsRun), { runId: '9021', runAttempt: 1, releaseId });
+  await assert.rejects(observer({ executionMode: 'migrations', executionJob: authorityJob })
+    .verifyPersistentExecutionRun(migrationsRun));
+  await assert.rejects(observer({ executionMode: 'authority', executionJob: migrationsJob })
+    .verifyPersistentExecutionRun(migrationsRun));
   await assert.rejects(observer({ actorId: OWNER_ID }).verifyPersistentExecutionRun({ ...planRun, dispatcherId: String(OWNER_ID) }));
   const authenticated = await observer().authenticatePersistentOwnerDecision(input);
   await assert.rejects(observer().authenticatePersistentOwnerDecision({ ...input, dispatcherId: '914' }));
@@ -395,11 +403,13 @@ test('persistent consent requires the exact protected review and remains revocab
             assert.deepEqual(input, { predecessor: migrationPrestate, successorCatalog });
             return progress;
           },
-          applyMigration: async ({ verifyMutation }) => {
+          applyMigration: async ({ verifyMutation, dispatchApply }) => {
             await verifyMutation({ minimumValidityMs: 150_000 });
             await verifyMutation({ minimumValidityMs: 125_000 });
-            applies += 1;
-            progress = verified;
+            await dispatchApply(() => () => {
+              applies += 1;
+              progress = verified;
+            }, { minimumValidityMs: 125_000 });
           } },
         corrupt: stage => archiveBytes.set({ plan, gate, authority }[stage].checkpoint.expectedPostStateSha256, Buffer.from('{}')),
         consent: () => JSON.parse(head.bytes).consents[0],
@@ -464,12 +474,12 @@ test('persistent consent requires the exact protected review and remains revocab
       const poolerHost = 'aws-0-us-east-1.pooler.supabase.com';
       const requests = [];
       const commands = [];
-      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: ({ verifyMutation }) =>
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: ({ verifyMutation, dispatchApply }) =>
         runB2ExplicitConnection({
           phase: 'apply', projectRef, host: `db.${projectRef}.supabase.co`, token: 'fixture',
           cwd: tmpdir(), manifest: material.manifest,
           verifyContext: async () => ({ cliVersion: '2.120.0', effectiveConfigVerified: true }),
-          verifyMutation,
+          verifyMutation, dispatchApply,
           request: async ({ method, url }) => {
             requests.push(method);
             if (method === 'GET' && url.endsWith('/config/database/pooler')) {
@@ -492,20 +502,75 @@ test('persistent consent requires the exact protected review and remains revocab
       assert.deepEqual(commands, ['query']);
       assert.equal(ready.consent().status, 'REVOKED');
       assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
-      await executeMigrations({ ...restart(ready.options), applyMigration: async () => assert.fail('revoked migration replayed') });
+      assert.equal(ready.consent().checkpoints.at(-1).dispatchedAt, null);
+      await assert.rejects(executeMigrations({ ...restart(ready.options),
+        applyMigration: async () => assert.fail('revoked migration replayed') }));
       assert.equal(ready.applied(), 0);
     });
     await cases.test('an unchanged read after dispatch is unresolved and never permits replay', async () => {
       const ready = await prepared();
-      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation }) => {
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation, dispatchApply }) => {
         await verifyMutation({ minimumValidityMs: 125_000 });
-        throw new Error('provider result is unknown');
+        await dispatchApply(() => () => { throw new Error('provider result is unknown'); }, { minimumValidityMs: 125_000 });
       } }), /provider result is unknown/u);
       const pending = ready.consent().checkpoints.at(-1);
       assert.ok(pending.dispatchedAt);
       await executeMigrations({ ...restart(ready.options), applyMigration: async () => assert.fail('ambiguous migration replayed') });
       assert.deepEqual(ready.consent().checkpoints.at(-1), pending);
       assert.equal(ready.applied(), 0);
+    });
+    await cases.test('interrupted preflight can be repeated before a SQL apply is dispatched', async () => {
+      const ready = await prepared();
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation }) => {
+        await verifyMutation({ minimumValidityMs: 125_000 });
+        throw new Error('temporary credential expired before SQL apply');
+      } }), /temporary credential expired before SQL apply/u);
+      const reservation = ready.consent().checkpoints.at(-1);
+      assert.equal(reservation.dispatchedAt, null);
+      assert.equal(ready.applied(), 0);
+      const resumed = await executeMigrations(restart(ready.options));
+      assert.equal(resumed.checkpoint.status, 'VERIFIED');
+      assert.equal(ready.applied(), 1);
+      assert.ok(resumed.checkpoint.fence > reservation.fence);
+    });
+    await cases.test('a retired preflight cannot apply from its old fence', async () => {
+      const ready = await prepared();
+      const preflight = Promise.withResolvers();
+      const resumeOld = Promise.withResolvers();
+      const oldRun = executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation, dispatchApply }) => {
+        await verifyMutation({ minimumValidityMs: 125_000 });
+        preflight.resolve();
+        await resumeOld.promise;
+        await dispatchApply(() => assert.fail('retired fence dispatched SQL'), { minimumValidityMs: 125_000 });
+      } });
+      const blocked = assert.rejects(oldRun);
+      try {
+        await Promise.race([preflight.promise, oldRun]);
+        const resumed = await executeMigrations(restart(ready.options));
+        assert.equal(resumed.checkpoint.status, 'VERIFIED');
+      } finally {
+        resumeOld.resolve();
+        await blocked;
+      }
+      assert.equal(ready.applied(), 1);
+    });
+    await cases.test('a verified no-launch failure retires even a claimed intent', async () => {
+      const ready = await prepared();
+      let claimed;
+      await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation, dispatchApply }) => {
+        await verifyMutation({ minimumValidityMs: 125_000 });
+        await dispatchApply(() => {
+          claimed = ready.consent().checkpoints.at(-1);
+          throw new Error('credential budget expired before launch');
+        }, { minimumValidityMs: 125_000 });
+      } }), /credential budget expired before launch/u);
+      assert.ok(claimed.dispatchedAt);
+      assert.equal(ready.consent().checkpoints.at(-1).stage, 'authority');
+      assert.equal(ready.applied(), 0);
+      const resumed = await executeMigrations(restart(ready.options));
+      assert.equal(resumed.checkpoint.status, 'VERIFIED');
+      assert.ok(resumed.checkpoint.fence > claimed.fence);
+      assert.equal(ready.applied(), 1);
     });
   });
   artifactStore.set(durable.checkpoint.expectedPostStateSha256, Buffer.from('{}\n'));

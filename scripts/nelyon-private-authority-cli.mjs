@@ -21,8 +21,10 @@ import {
   createTrustedB2DeployedFunctionInventory,
   createTrustedB2ReviewedTree,
 } from './nelyon-b2-source-parity.mjs';
-import { createHermeticMigrationWorkspace, readApprovedMigrationFiles } from './nelyon-b2-hermetic-workspace.mjs';
-import { createB2Executor, createB2HttpAdapter, runB2ProtectedDryRun, runB2ProtectedFunctions, runB2ProtectedMigration } from './nelyon-b2-explicit-connection.mjs';
+import { createHermeticMigrationWorkspace, readApprovedMigrationFiles, resolveInstalledLinuxCliBinary,
+  verifyHermeticGitSource, verifyHermeticMigrationManifest } from './nelyon-b2-hermetic-workspace.mjs';
+import { createB2Executor, createB2HttpAdapter, runB2HermeticConnection, runB2ProtectedDryRun,
+  runB2ProtectedFunctions, runB2ProtectedMigration } from './nelyon-b2-explicit-connection.mjs';
 import { canonicalB2FunctionDeploymentProof } from './nelyon-b2-function-deployment-proof.mjs';
 import {
   readTrustedB2HistoricalDescriptorBytes,
@@ -53,6 +55,7 @@ import {
   captureB2AuthorityObservation,
   captureB2ReleaseMigrationLedger,
   captureB2ReleaseMigrationPrestate,
+  captureB2ReleaseMigrationProgress,
   captureReviewedB2FunctionReadback,
   planReadOnlyMigrations,
   captureProductionSnapshot,
@@ -83,6 +86,12 @@ import {
   createR2PrivateAuthorityPublisher,
   createR2B2ReleaseJournalStore,
 } from './nelyon-private-authority-provider.mjs';
+
+function removeHermeticMigrationWorkspace(workspace, parent) {
+  if (realpathSync(workspace.cwd) !== workspace.cwd || path.dirname(workspace.cwd) !== parent
+    || !path.basename(workspace.cwd).startsWith('b2-hermetic-')) throw new Error('blocked');
+  rmSync(workspace.cwd, { recursive: true, force: false });
+}
 
 const ACTIONS = new Set([
   'authority-observe',
@@ -1157,10 +1166,7 @@ export function createPrivateAuthorityProductionHost({ publicInputs, environment
           writeFileSync(output,canonicalJson(evidence),{encoding:'utf8',flag:'wx'});
           return receipt;
         } finally {
-          // Delete only this process-created, verified immediate child of RUNNER_TEMP.
-          if (realpathSync(workspace.cwd) !== workspace.cwd || path.dirname(workspace.cwd) !== parent
-            || !path.basename(workspace.cwd).startsWith('b2-hermetic-')) throw new Error('blocked');
-          rmSync(workspace.cwd,{recursive:true,force:false});
+          removeHermeticMigrationWorkspace(workspace, parent);
         }
       }
       const offlineAuthorization = ['preflight-release', 'authorize-refresh'].includes(action);
@@ -1533,22 +1539,26 @@ export async function executeB2PersistentMigrationsCheckpoint({ material, store,
     const observed = await capture();
     if (observed.state !== 'UNCHANGED' || observed.ledgerSha256 !== predecessor.ledgerSha256) throw new Error('blocked');
   }
-  const checkpoint = await control.executeStage(approval, { stage, runId: execution.runId,
-    runAttempt: execution.runAttempt, minimumValidityMs, expectedPostStateSha256 }, renewal, async permit => {
+  const checkpoint = await control.executeMigrationStage(approval, { stage, runId: execution.runId,
+    runAttempt: execution.runAttempt, minimumValidityMs, expectedPostStateSha256 }, renewal, async (permit, dispatch) => {
     const verifyMutation = async ({ minimumValidityMs: required }) => {
       await verifyRun();
       const observed = await capture();
       if (observed.state !== 'UNCHANGED' || observed.ledgerSha256 !== predecessor.ledgerSha256) throw new Error('blocked');
-      await control.verifyActiveDispatch(permit, renewal, Math.max(minimumValidityMs, required));
+      await control.verifyActiveReservation(permit, renewal, Math.max(minimumValidityMs, required));
     };
+    const dispatchApply = (prepareLaunch, { minimumValidityMs: required }) => dispatch(async () => {
+      await control.verifyActiveDispatch(permit, renewal, Math.max(minimumValidityMs, required));
+      return prepareLaunch();
+    });
     await verifyMutation({ minimumValidityMs });
-    await applyMigration({ verifyMutation });
+    await applyMigration({ verifyMutation, dispatchApply });
   });
   return Object.freeze({ releaseId, checkpoint });
 }
 
-/** These modes record separate protected checkpoints and cannot call deploy. */
-async function executeProtectedB2PersistentReadiness({ environment, repositoryRoot, fetchImpl = fetch }, stage) {
+/** A protected invocation can act only on the checkpoint named by its authenticated job. */
+async function executeProtectedB2PersistentStage({ environment, repositoryRoot, fetchImpl = fetch }, stage) {
   const env = (name, pattern) => environmentText(environment, name, pattern);
   const shaPattern = /^[0-9a-f]{40}$/u;
   const sha = env('GITHUB_SHA', shaPattern);
@@ -1562,7 +1572,7 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
     || env('GITHUB_REF', /^refs\/heads\/main$/u) !== 'refs/heads/main'
     || env('GITHUB_WORKFLOW_REF', /^.{1,1024}$/u) !== repository + '/' + workflowPath + '@refs/heads/main'
     || env('INPUT_APPROVED_SHA', shaPattern) !== sha || git('rev-parse', 'HEAD') !== sha
-    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE|AUTHORITY)_ONLY$/u) !== `RELEASE_V2_${stage.toUpperCase()}_ONLY`) throw new Error('blocked');
+    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE|AUTHORITY|MIGRATIONS)_ONLY$/u) !== `RELEASE_V2_${stage.toUpperCase()}_ONLY`) throw new Error('blocked');
   const material = prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: sha,
     approvedTreeSha: git('rev-parse', 'HEAD^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
   if (material.releaseId !== releaseId || material.scope.runtimeClosureSha256
@@ -1585,7 +1595,8 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
     secretAccessKey: env('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY', /^[\x21-\x7e]{1,512}$/u), timeoutMs: 10_000 };
   const store = createR2B2ReleaseJournalStore(r2Config);
   const token = env('SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
-  const localFiles = readApprovedMigrationFiles({ repositoryRoot: root, approvedSha: sha })
+  const workspaceFiles = readApprovedMigrationFiles({ repositoryRoot: root, approvedSha: sha });
+  const localFiles = workspaceFiles
     .filter(file => file.path.startsWith('supabase/migrations/')).map(({ path, bytes }) => ({ path, content: bytes }));
   const migration = material.manifest.migration;
   const manifest = { identity: { approved_sha: sha }, resources: { migrations: [
@@ -1598,9 +1609,13 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
     return Object.freeze({ ...plan, remote_migration_inventory_sha256: ledger.sha256 });
   }
   const control = createB2ReleaseConsentControl(store);
-  const reference = await control.readApprovalReference(materialInput);
+  const reference = await control.readApprovalReference(materialInput).catch(error => {
+    if (stage === 'migrations') return control.readReconciliationReference(materialInput);
+    throw error;
+  });
   if (reference.environmentId !== env('NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID', /^[1-9][0-9]*$/u)) throw new Error('blocked');
-  const approval = await observer.authenticatePersistentOwnerDecision({ materialInput, ...reference });
+  const approval = await observer.authenticatePersistentOwnerDecision({ materialInput, ...reference,
+    dispatcherId: executionInput.dispatcherId });
   const renewal = createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: sha, approvedTreeSha: material.scope.reviewedSourceTreeSha,
     token, fetchImpl, repository, backupPolicy: policy.supabase.backup });
   const archive = { ...createR2PrivateAuthorityProvider(r2Config), ...createR2PrivateAuthorityPublisher(r2Config) };
@@ -1608,8 +1623,9 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
   if (stage === 'plan') return executeB2PersistentPlanCheckpoint({ ...options, capturePlan });
   async function inspectGatePolicy() {
     if (policy.environment.authorization_mode !== 'automatic') throw new Error('blocked');
-    await observer.verifyPersistentExecutionRun(executionInput);
+    const verifiedRun = await observer.verifyPersistentExecutionRun(executionInput);
     const gateInputs = await observer.readPersistentGateInputs({ runId: execution.runId, environmentName: policy.environment.name });
+    if (stage === 'migrations' && gateInputs.branchPolicies.pages[0]?.items[0]?.type !== 'branch') throw new Error('blocked');
     verifyEnvironmentSnapshot({ environment: gateInputs.environment, branchPolicies: gateInputs.branchPolicies,
       expected: { id: policy.environment.id, name: policy.environment.name, owner: policy.owner,
         branch: policy.environment.protected_branch, authorizationMode: policy.environment.authorization_mode } });
@@ -1618,13 +1634,46 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
     verifyConcurrency({ runs: gateInputs.runs, currentRunId: execution.runId });
     const autoDeploy = verifyAutoDeployExpectation({ declaration: env('SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED', /^OFF$/u),
       policy: policy.auto_deploy });
-    return { environmentId: String(policy.environment.id), policySha256: material.scope.policySha256,
-      baselineSha: material.scope.baselineSha, manifestSha256: material.scope.manifestSha256, autoDeploy };
+    return { verifiedRun, evidence: { environmentId: String(policy.environment.id), policySha256: material.scope.policySha256,
+      baselineSha: material.scope.baselineSha, manifestSha256: material.scope.manifestSha256, autoDeploy } };
   }
   if (stage === 'gate') return executeB2PersistentGateCheckpoint({ ...options, inspectGate: async ({ plan }) => {
     if (canonicalJson(await capturePlan()) !== canonicalJson(plan)) throw new Error('blocked');
-    return inspectGatePolicy();
+    return (await inspectGatePolicy()).evidence;
   } });
+  if (stage === 'migrations') {
+    const result = await executeB2PersistentMigrationsCheckpoint({ ...options,
+      verifyExecution: async () => (await inspectGatePolicy()).verifiedRun,
+      captureProgress: ({ predecessor, successorCatalog }) => captureB2ReleaseMigrationProgress({
+        token, fetchImpl, policy, predecessor, successorCatalog,
+      }),
+      applyMigration: async ({ verifyMutation, dispatchApply }) => {
+        if (process.platform !== 'linux' || material.scope.projectRef !== policy.supabase.project_ref) throw new Error('blocked');
+        const parent = realpathSync(env('RUNNER_TEMP', /^.{1,4096}$/u));
+        const binarySha256 = env('NELYON_SUPABASE_CLI_SHA256', /^[0-9a-f]{64}$/u);
+        const binaryPath = resolveInstalledLinuxCliBinary({
+          shimPath: env('NELYON_SUPABASE_CLI_SHIM', /^\/.{1,4095}$/u), binarySha256,
+        });
+        const workspace = createHermeticMigrationWorkspace({ parent, binaryPath, binarySha256, files: workspaceFiles });
+        try {
+          const verifyContext = async () => {
+            verifyHermeticGitSource(workspace, { repositoryRoot: root, approvedSha: sha });
+            verifyHermeticMigrationManifest(workspace, manifest);
+            return { cliVersion: '2.120.0', effectiveConfigVerified: true };
+          };
+          const connection = { workspace, manifest, verifyContext, verifyMutation, token,
+            projectRef: material.scope.projectRef, host: `db.${material.scope.projectRef}.supabase.co`,
+            request: createB2HttpAdapter({ fetchImpl }), execute: createB2Executor({ workspace }) };
+          await runB2HermeticConnection({ ...connection, phase: 'dry-run' });
+          await runB2HermeticConnection({ ...connection, phase: 'apply', dispatchApply });
+        } finally {
+          removeHermeticMigrationWorkspace(workspace, parent);
+        }
+      },
+    });
+    if (result.checkpoint.status !== 'VERIFIED') throw new Error('blocked');
+    return result;
+  }
   const approvedTreeSha = material.scope.reviewedSourceTreeSha;
   const prepare = createB2PersistentAuthorityPreparation({ material, approval, input: {
     repositoryRoot: root, approvedSha: sha, approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA,
@@ -1638,22 +1687,26 @@ async function executeProtectedB2PersistentReadiness({ environment, repositoryRo
     const freshPlan = await capturePlan();
     if (freshPlan.remote_migration_inventory_sha256 !== migrationPrestate.ledgerSha256) throw new Error('blocked');
     const freshPlanBytes = b2ReadinessCheckpointBytes(material, 'plan', freshPlan);
-    if (canonicalJson(gate) !== canonicalJson({ ...await inspectGatePolicy(),
+    if (canonicalJson(gate) !== canonicalJson({ ...(await inspectGatePolicy()).evidence,
       planSha256: sha256Hex(freshPlanBytes) })) throw new Error('blocked');
     return { ...prepared, migrationPrestate };
   } });
 }
 
 export function executeProtectedB2PersistentPlan(options) {
-  return executeProtectedB2PersistentReadiness(options, 'plan');
+  return executeProtectedB2PersistentStage(options, 'plan');
 }
 
 export function executeProtectedB2PersistentGate(options) {
-  return executeProtectedB2PersistentReadiness(options, 'gate');
+  return executeProtectedB2PersistentStage(options, 'gate');
 }
 
 export function executeProtectedB2PersistentAuthority(options) {
-  return executeProtectedB2PersistentReadiness(options, 'authority');
+  return executeProtectedB2PersistentStage(options, 'authority');
+}
+
+export function executeProtectedB2PersistentMigrations(options) {
+  return executeProtectedB2PersistentStage(options, 'migrations');
 }
 
 export async function executeAuthorityObservation({ invocation, environment, fetchImpl, repositoryRoot,

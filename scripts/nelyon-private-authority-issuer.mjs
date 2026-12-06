@@ -356,6 +356,7 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
         ['plan', 'Plan reviewed B2 material with persistent consent'],
         ['gate', 'Verify B2 admission with persistent consent'],
         ['authority', 'Prepare B2 technical authority with persistent consent'],
+        ['migrations', 'Apply reviewed B2 migration with persistent consent'],
       ]).get(stage);
       if (!jobName) reject();
       const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
@@ -737,6 +738,71 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       }
     }
   }
+  async function verifyLivePermit(records, permit, renewal, minimumValidityMs) {
+    const admission = records.get(permit);
+    if (!admission || typeof renewal?.current !== 'function') reject();
+    const minimum = minimumValidityMs ?? admission.window.minimumValidityMs;
+    if (!Number.isSafeInteger(minimum) || minimum < admission.window.minimumValidityMs) reject();
+    function checkedTime() {
+      const current = now();
+      if (githubTime(current) !== current || current < admission.checkedAt) reject();
+      admission.checkedAt = current;
+      return current;
+    }
+    checkedTime();
+    const evidence = await renewal.current(minimum);
+    const { row } = await readApproval(admission.capability, ['OPEN']);
+    const pending = row.checkpoints.at(-1);
+    if (records.get(permit) !== admission || pending?.status !== 'PENDING'
+      || pending.intentId !== permit.intentId || pending.fence !== permit.fence
+      || pending.stage !== permit.stage || pending.dispatchedAt !== admission.dispatchedAt
+      || pending.expectedPostStateSha256 !== permit.expectedPostStateSha256) reject();
+    verifyFreshB2ReleaseEvidence(evidence, { ...admission.window, minimumValidityMs: minimum, requestedAt: checkedTime() });
+    admission.evidence = evidence;
+  }
+  async function executeStage(capability, input, renewal, { effect, prepareReadinessReceipt, prepareMigration }) {
+    exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256']);
+    const executor = prepareMigration ?? effect;
+    if (!verifyEffect || typeof renewal?.current !== 'function' || typeof executor !== 'function'
+      || types.isProxy(executor)
+      || (prepareMigration !== undefined && input.stage !== 'migrations')
+      || (prepareReadinessReceipt !== undefined && (!B2_READINESS_STAGES.includes(input.stage)
+        || typeof prepareReadinessReceipt !== 'function' || types.isProxy(prepareReadinessReceipt)))) reject();
+    const { row, scope } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
+    const checkpoint = row.checkpoints.find(item => item.stage === input.stage);
+    if (checkpoint) {
+      if (checkpoint.expectedPostStateSha256 !== input.expectedPostStateSha256) reject();
+      if (checkpoint.status === 'VERIFIED') {
+        const verified = Object.freeze({ releaseId: row.releaseId, ...checkpoint });
+        if (await verifyEffect(verified, scope) !== checkpoint.expectedPostStateSha256) reject();
+        return verified;
+      }
+      if (checkpoint.dispatchedAt !== null) return control.reconcile(capability, checkpoint);
+      if (!await control.releaseReservation(capability, checkpoint)) reject();
+    }
+    if (row.status !== 'OPEN') reject();
+    const evidence = await renewal.current(input.minimumValidityMs);
+    const permit = await control.admit(capability, { ...input, evidence });
+    if (prepareReadinessReceipt) await prepareReadinessReceipt(permit);
+    if (prepareMigration) {
+      let dispatch;
+      let preparationEnded = false;
+      try {
+        await prepareMigration(permit, prepareLaunch => {
+          if (preparationEnded || dispatch) reject();
+          dispatch = control.dispatch(permit, prepareLaunch, true);
+          return dispatch;
+        });
+      } finally {
+        preparationEnded = true;
+        if (dispatch) await dispatch;
+      }
+      if (!dispatch) reject();
+    } else {
+      await control.dispatch(permit, effect);
+    }
+    return control.reconcile(capability, permit);
+  }
   const control = Object.freeze({
     readApprovalReference(materialInput) {
       return readReference(materialInput, row => row.status === 'OPEN');
@@ -777,56 +843,47 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         throw error;
       }
       const permit = Object.freeze({ releaseId: row.releaseId, ...entry });
-      permits.set(permit, { capability, evidence, window });
+      permits.set(permit, { capability, evidence, window, checkedAt: enteredAt, dispatchedAt: null });
       return permit;
     },
-    async verifyActiveDispatch(permit, renewal, minimumValidityMs) {
-      const dispatch = activeDispatches.get(permit);
-      if (!dispatch || typeof renewal?.current !== 'function') reject();
-      const minimum = minimumValidityMs ?? dispatch.window.minimumValidityMs;
-      if (!Number.isSafeInteger(minimum) || minimum < dispatch.window.minimumValidityMs) reject();
-      function checkedTime() {
-        const current = now();
-        if (githubTime(current) !== current || current < dispatch.checkedAt) reject();
-        dispatch.checkedAt = current;
-        return current;
-      }
-      checkedTime();
-      const evidence = await renewal.current(minimum);
-      const { row } = await readApproval(dispatch.capability, ['OPEN']);
-      const pending = row.checkpoints.at(-1);
-      if (activeDispatches.get(permit) !== dispatch || pending?.status !== 'PENDING'
-        || pending.intentId !== permit.intentId || pending.fence !== permit.fence
-        || pending.stage !== permit.stage || pending.dispatchedAt !== dispatch.dispatchedAt
-        || pending.expectedPostStateSha256 !== permit.expectedPostStateSha256) reject();
-      verifyFreshB2ReleaseEvidence(evidence, { ...dispatch.window, minimumValidityMs: minimum, requestedAt: checkedTime() });
+    verifyActiveReservation(permit, renewal, minimumValidityMs) {
+      return verifyLivePermit(permits, permit, renewal, minimumValidityMs);
     },
-    async dispatch(permit, effect) {
+    verifyActiveDispatch(permit, renewal, minimumValidityMs) {
+      return verifyLivePermit(activeDispatches, permit, renewal, minimumValidityMs);
+    },
+    async dispatch(permit, effect, prepareLaunch = false) {
       const admission = permits.get(permit);
-      if (!admission || typeof effect !== 'function' || types.isProxy(effect)) reject();
+      if (!admission || typeof effect !== 'function' || types.isProxy(effect)
+        || typeof prepareLaunch !== 'boolean' || (prepareLaunch && permit.stage !== 'migrations')) reject();
       permits.delete(permit);
       const { capability, evidence, window } = admission;
       let dispatchEtag;
       let dispatchedAt;
+      let launch;
       try {
         const { current, state, row } = await readApproval(capability, ['OPEN']);
         const pending = row.checkpoints.at(-1);
         if (pending?.intentId !== permit.intentId || pending.fence !== permit.fence || pending.dispatchedAt !== null) reject();
         dispatchedAt = now();
-        if (dispatchedAt < pending.enteredAt) reject();
+        if (dispatchedAt < admission.checkedAt || dispatchedAt < pending.enteredAt) reject();
         verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: dispatchedAt });
         dispatchEtag = current.etag;
         await writeRow(current, state, { ...row,
-          checkpoints: [...row.checkpoints.slice(0, -1), { ...pending, dispatchedAt }] });
+          checkpoints: [...row.checkpoints.slice(0, -1), { ...pending, dispatchedAt, evidenceSha256: evidence.evidenceSha256 }] });
         verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: now() });
+        activeDispatches.set(permit, { capability, dispatchedAt, window, checkedAt: dispatchedAt });
+        launch = prepareLaunch ? await effect(permit) : () => effect(permit);
+        if (typeof launch !== 'function' || types.isProxy(launch)) reject();
       } catch (error) {
+        // The SQL launcher has not been called, even if the dispatch write succeeded.
+        activeDispatches.delete(permit);
         await discardUndispatched(capability, permit.intentId, dispatchEtag);
         throw error;
       }
       // A lost outcome after the conditional claim can only be reconciled from provider state.
-      activeDispatches.set(permit, { capability, dispatchedAt, window, checkedAt: dispatchedAt });
       try {
-        return await effect(permit);
+        return await launch();
       } finally {
         activeDispatches.delete(permit);
       }
@@ -840,30 +897,11 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       await writeRow(current, state, { ...row, checkpoints: row.checkpoints.slice(0, -1) });
       return true;
     },
-    async executeStage(capability, input, renewal, effect, prepareReadinessReceipt) {
-      exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256']);
-      if (!verifyEffect || typeof renewal?.current !== 'function' || typeof effect !== 'function'
-        || types.isProxy(effect)
-        || (prepareReadinessReceipt !== undefined && (!B2_READINESS_STAGES.includes(input.stage)
-          || typeof prepareReadinessReceipt !== 'function' || types.isProxy(prepareReadinessReceipt)))) reject();
-      const { row, scope } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
-      const checkpoint = row.checkpoints.find(item => item.stage === input.stage);
-      if (checkpoint) {
-        if (checkpoint.expectedPostStateSha256 !== input.expectedPostStateSha256) reject();
-        if (checkpoint.status === 'VERIFIED') {
-          const verified = Object.freeze({ releaseId: row.releaseId, ...checkpoint });
-          if (await verifyEffect(verified, scope) !== checkpoint.expectedPostStateSha256) reject();
-          return verified;
-        }
-        if (checkpoint.dispatchedAt !== null) return control.reconcile(capability, checkpoint);
-        if (!await control.releaseReservation(capability, checkpoint)) reject();
-      }
-      if (row.status !== 'OPEN') reject();
-      const evidence = await renewal.current(input.minimumValidityMs);
-      const permit = await control.admit(capability, { ...input, evidence });
-      if (prepareReadinessReceipt) await prepareReadinessReceipt(permit);
-      await control.dispatch(permit, effect);
-      return control.reconcile(capability, permit);
+    executeStage(capability, input, renewal, effect, prepareReadinessReceipt) {
+      return executeStage(capability, input, renewal, { effect, prepareReadinessReceipt });
+    },
+    executeMigrationStage(capability, input, renewal, prepareMigration) {
+      return executeStage(capability, input, renewal, { prepareMigration });
     },
     async reconcile(capability, expected = null) {
       if (!verifyEffect) reject();

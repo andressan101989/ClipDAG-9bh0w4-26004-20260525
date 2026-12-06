@@ -399,10 +399,11 @@ function primarySessionPooler(configs) {
 
 export async function runB2ExplicitConnection({ phase, projectRef, host, token, cwd, manifest, verifyContext, request, execute,
   wait = sleep, clock = Date.now, monotonicClock = performance.now.bind(performance),
-  networkReconciliationPermit, recordNetworkReconciliation = async () => {}, verifyMutation }) {
+  networkReconciliationPermit, recordNetworkReconciliation = async () => {}, verifyMutation, dispatchApply }) {
   try {
     const guarded = verifyMutation !== undefined;
     if (guarded && typeof verifyMutation !== 'function') fail();
+    if (dispatchApply !== undefined && (!guarded || phase !== 'apply' || typeof dispatchApply !== 'function')) fail();
     if (networkReconciliationPermit !== undefined && !networkReconciliationPermits.has(networkReconciliationPermit)) fail();
     // A migration dispatch authorizes role minting and the reviewed push.
     // It does not authorize changing the provider's network bans.
@@ -728,10 +729,15 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'CONTEXT_INVALID', attempt:0 });
     }
     if (guarded) await verifyMutationBoundary(pushBoundary, PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS);
-    const pushObservedAt = readClock();
-    if (roleExpiresAt - pushObservedAt < PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
-      throw connectionDiagnosticError({ boundary:pushBoundary, kind:'EXPIRY_BUDGET', attempt:0 });
-    }
+    const minimumValidityMs = PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS;
+    const verifyRoleBudget = () => {
+      const at = readClock();
+      if (roleExpiresAt - at < minimumValidityMs) {
+        throw connectionDiagnosticError({ boundary:pushBoundary, kind:'EXPIRY_BUDGET', attempt:0 });
+      }
+      return at;
+    };
+    if (dispatchApply !== undefined) verifyRoleBudget();
     const args=['db','push','--db-url',dsn,'--skip-vault','--yes'];
     if (phase === 'dry-run') args.push('--dry-run','--output-format','json');
     // Adapter MUST replace env, never merge process.env, use shell:false,
@@ -742,9 +748,17 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     let inherited;
     let executionThrew = false;
     try {
-      result = await execute({args,cwd,env:{PGPASSWORD:role.password},shell:false,timeoutMs:PUSH_TIMEOUT_MS,
-        notBeforeMs:pushObservedAt,deadlineMs:roleExpiresAt-ROLE_EXPIRY_SAFETY_MS,
-        maxBuffer:1024*1024});
+      const preparePush = () => {
+        const pushObservedAt = verifyRoleBudget();
+        return () => execute({args,cwd,env:{PGPASSWORD:role.password},shell:false,timeoutMs:PUSH_TIMEOUT_MS,
+          notBeforeMs:pushObservedAt,deadlineMs:roleExpiresAt-ROLE_EXPIRY_SAFETY_MS, maxBuffer:1024*1024});
+      };
+      if (dispatchApply === undefined) {
+        const launch = preparePush();
+        result = await launch();
+      } else {
+        result = await dispatchApply(preparePush, { minimumValidityMs });
+      }
     } catch (error) { executionThrew = true; inherited = readB2ExplicitConnectionDiagnostic(error); }
     const pushElapsedMs = boundedElapsed(pushStartedAt,monotonicClock());
     if (!executionThrew) {
