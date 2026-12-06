@@ -77,7 +77,7 @@
       },
       {
         "path": "scripts/nelyon-production-snapshot-adapter.mjs",
-        "sha256": "c306ed841eb180ecdc3d36e9fd2733f9c2d0893c90394fd1d7e344a2e16b1bbd"
+        "sha256": "c0685f97d9cb5a3b3eee40d68adec66d832d7d90614f0e76dd460f64db4f2279"
       },
       {
         "path": "scripts/nelyon-release-authority-context.mjs",
@@ -85,7 +85,7 @@
       },
       {
         "path": "scripts/prove-web-control-centers-b2-disposable.mjs",
-        "sha256": "163a2cccd0db47073fc416d6bc3f429452d94e580f65f23d4d972660ceb04df9"
+        "sha256": "e0152e50dbfd9cfae236e5ce82ee3ba532302d9538361d495137a842ba6e5670"
       },
       {
         "path": "scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "08c201f6cd99126f7e35a943a5e8838b6ad2467a00540daff672ade72b196032"
+    "closure_sha256": "60957863a422cc525a6e47aa37e0110aecf2738bdb91a152da8516d5f59429db"
   },
   "proposed_members": [
     {

@@ -2879,8 +2879,8 @@ test('B2 cron postcheck accepts only the exact scheduled-publication wake delta'
   reportedDefinition = 'different reviewed definition';
   await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(historic), /RPC_SECURITY_ATTESTATION_FAILED/u);
   assert.equal((await adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier], pre), predecessor })).state, 'UNCHANGED');
-  assert.equal((await adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], post),
-    predecessor })).state, 'LEDGER_AND_CRON_OBSERVED');
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], post),
+    predecessor }), { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
   await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], post)));
   await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], pre, [])));
   await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], pre), predecessor }));
@@ -4614,6 +4614,60 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
       return successfulFetchWithFunctionVersion([], 35, { cron: postCron })(url, options);
     } };
   let post;
+  await t.test('migration catalog covers every reviewed database object and rejects grants drift', async () => {
+    const securityFindings = [];
+    const cron = cronSnapshot();
+    const baseline = {
+      ...p.baseline,
+      evidence_digests: {
+        ...p.baseline.evidence_digests,
+        cron_security: sha256(canonicalJson({ complete: true, cron: adapter.projectCronBaselineItems(cron.items, true),
+          security_findings: securityFindings })),
+      },
+    };
+    const ledger = await adapter.captureB2ReleaseMigrationLedger({ token: postArgs.token, fetchImpl: preFetch, baseline });
+    const predecessor = { ledgerSha256: ledger.sha256, cron, historicalAdvisorItems: securityFindings };
+    const succeededCron = { ...cron, count: cron.count + 1,
+      items: [...cron.items, { ...postCron.items[0], jobid: '999999' }] };
+    const scopeRows = [];
+    const captureScope = (url, options) => {
+      if (url.pathname.endsWith('/database/migrations')) return jsonResponse([
+        { version: '20261009021414', name: 'creator_premium_b5_creator_management_ux' },
+        { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' },
+      ]);
+      const request = JSON.parse(options.body);
+      if (request.query === adapter.CRON_SNAPSHOT_SQL) return jsonResponse([{ snapshot: succeededCron }], 201);
+      if (request.query === adapter.RPC_SECURITY_ATTESTATION_SQL) {
+        scopeRows.push(...JSON.parse(request.parameters[0]));
+      }
+      return postArgs.fetchImpl(url, options);
+    };
+    const migrationCatalog = { token: postArgs.token, fetchImpl: captureScope, predecessor, successorCatalog,
+      policy: { baseline } };
+    const progress = await adapter.captureB2ReleaseMigrationProgress(migrationCatalog);
+    assert.equal(progress.state, 'VERIFIED');
+    const catalogProof = progress.catalog;
+    const databaseRecords = successorCatalog.records.filter(record => record.kind !== 'function_inventory');
+    assert.equal(catalogProof.count, 105);
+    assert.equal(catalogProof.sha256, sha256(canonicalJson(databaseRecords)));
+    assert.deepEqual(scopeRows.map(canonicalJson).sort(), databaseMatrix.rows
+      .map(({ schema, name, argument_types }) => canonicalJson({ schema, name, argument_types })).sort());
+    for (const changed of ['missing', 'extra']) {
+      catalogMode = changed;
+      await assert.rejects(adapter.captureB2ReleaseMigrationProgress(migrationCatalog),
+        { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+    }
+    catalogMode = 'exact';
+    const changedAcl = async (url, options) => {
+      const response = await migrationCatalog.fetchImpl(url, options);
+      if (!options.body || JSON.parse(options.body).query !== adapter.B2_RELATION_ACL_SQL) return response;
+      const rows = await response.json();
+      rows[0].access.anon = !rows[0].access.anon;
+      return jsonResponse(rows, 201);
+    };
+    await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...migrationCatalog, fetchImpl: changedAcl }),
+      { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+  });
   await assert.doesNotReject(async () => { post = await adapter.captureProductionSnapshot(postArgs); }, 'positive post capture');
   assert.equal(post.authority_verification.stage, 'post_snapshot');
   assert.match(adapter.buildProductionBaselineDigests({ evidence: post, policy: p, authorityContext, requestedAt: at }).migrations, /^[0-9a-f]{64}$/);

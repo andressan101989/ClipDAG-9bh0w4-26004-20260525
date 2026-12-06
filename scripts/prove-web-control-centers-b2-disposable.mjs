@@ -22,6 +22,7 @@ import {
   B2_DATABASE_FUNCTION_SCOPE,
   B2_DATABASE_RELATION_SCOPE,
   B2_RELATION_ACL_SQL,
+  reviewedB2DatabaseFunctionRequests,
   RPC_SECURITY_ATTESTATION_SQL,
 } from './nelyon-production-snapshot-adapter.mjs';
 
@@ -515,15 +516,7 @@ function runB2PostgresQueryProof() {
       join pg_catalog.pg_class index_class on index_class.oid=i.indexrelid
       where n.nspname||'.'||relation_class.relname=any(array[${relationArray}]::text[])) expected`,
   }[kind]));
-  const scopeRequest = B2_DATABASE_FUNCTION_SCOPE.map(identity => {
-    const match = /^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\((.*)\)$/.exec(identity);
-    q(match, `function scope identity is parseable: ${identity}`);
-    const argument_types = match[3] === '' ? [] : match[3].split(',').map(type => ({
-      timestampwithouttimezone: 'timestamp without time zone',
-      timestampwithtimezone: 'timestamp with time zone',
-    })[type] ?? type);
-    return { schema: match[1], name: match[2], argument_types };
-  });
+  const scopeRequest = reviewedB2DatabaseFunctionRequests();
 
   sql(`insert into cron.job(jobname,schedule,command,database,username,active)
       values('synthetic-publication-query-proof','* * * * *','select 1',current_database(),current_user,false)`);

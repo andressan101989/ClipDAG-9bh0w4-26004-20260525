@@ -181,6 +181,19 @@ function b2Verification(stage, receipt) {
       manifest: true, functionInventory: true, sourceParity: stage !== 'pre_snapshot' }) });
 }
 
+function verifyReviewedB2Catalog(catalog, expected) {
+  if (!Array.isArray(catalog) || catalog.length !== expected.length) b2SnapshotReject();
+  const seen = new Set();
+  for (const actual of catalog) {
+    b2Exact(actual, ['kind', 'value']); b2Data(actual.value);
+    const key = `${actual.kind}\0${actual.value.identity}`;
+    if (seen.has(key)) b2SnapshotReject();
+    seen.add(key);
+    const record = expected.find(item => item.kind === actual.kind && item.identity === actual.value.identity);
+    if (!record || canonicalJson(actual.value).trimEnd() !== record.expectedCanonicalJson) b2SnapshotReject();
+  }
+}
+
 // Pure private projection comparison. Capture separately verifies protected
 // source parity, full ACLs, Finance and canonical evidence before retaining it.
 export function verifyB2PrivateObservations({ authorityContext, manifest, stage, requestedAt,
@@ -191,16 +204,7 @@ export function verifyB2PrivateObservations({ authorityContext, manifest, stage,
       || financeVerified !== true || sourceParityVerified !== true) b2SnapshotReject();
     const authority = authorityContext.privateAuthority;
     const expected = authority.successorCatalog.records;
-    if (!Array.isArray(catalog) || catalog.length !== expected.length) b2SnapshotReject();
-    const seen = new Set();
-    for (const actual of catalog) {
-      b2Exact(actual, ['kind', 'value']); b2Data(actual.value);
-      const key = `${actual.kind}\0${actual.value.identity}`;
-      if (seen.has(key)) b2SnapshotReject();
-      seen.add(key);
-      const record = expected.find(item => item.kind === actual.kind && item.identity === actual.value.identity);
-      if (!record || canonicalJson(actual.value).trimEnd() !== record.expectedCanonicalJson) b2SnapshotReject();
-    }
+    verifyReviewedB2Catalog(catalog, expected);
     const expectedAdvisors = authority.securityAdvisor.records.filter(record => record.action !== 'remove');
     if (!Array.isArray(advisors) || advisors.length !== expectedAdvisors.length) b2SnapshotReject();
     const identities = new Set();
@@ -275,6 +279,22 @@ function b2ValidateSourceParity(sourceParity, authorityContext, manifest, reques
 
 function b2DatabaseIdentity(row) {
   return `${row.schema}.${row.name}(${row.argument_types.join(',').replaceAll(' ', '')})`;
+}
+
+function b2CatalogAcl(acl) {
+  return [...acl].sort((a, b) => `${a.grantee}\0${a.privilege_type}` < `${b.grantee}\0${b.privilege_type}` ? -1 : 1);
+}
+
+function b2FunctionAclRecord(row) {
+  return { kind: 'function_acl', value: {
+    identity: b2DatabaseIdentity(row), execute: row.execute, acl: b2CatalogAcl(row.acl),
+  } };
+}
+
+function b2RelationAclRecord(row) {
+  return { kind: 'relation_acl', value: {
+    identity: row.identity, access: row.access, acl: b2CatalogAcl(row.acl),
+  } };
 }
 
 export function verifyB2DatabaseFunctionScope(rows, authorityContext) {
@@ -745,6 +765,16 @@ export const B2_DATABASE_RELATION_SCOPE = Object.freeze([
   'public.media_asset_links',
   'public.media_assets',
 ]);
+
+export function reviewedB2DatabaseFunctionRequests() {
+  const timestampTypes = { timestampwithouttimezone: 'timestamp without time zone',
+    timestampwithtimezone: 'timestamp with time zone' };
+  return B2_DATABASE_FUNCTION_SCOPE.map(identity => {
+    const [, schema, name, argumentsText] = /^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\((.*)\)$/u.exec(identity);
+    const argument_types = argumentsText ? argumentsText.split(',').map(type => timestampTypes[type] ?? type) : [];
+    return { schema, name, argument_types };
+  });
+}
 // Fixed catalog scope. No query text, object locator or SQL expression comes
 // from an authority envelope. Digests below cover PostgreSQL's canonical
 // definitions; function execute means the authenticated role's effective ACL.
@@ -6857,10 +6887,9 @@ export async function captureB2ReleaseMigrationPrestate({ token, fetchImpl, poli
   return Object.freeze({ ledgerSha256: ledger.sha256, cron, historicalAdvisorItems });
 }
 
-/** This read reports ledger and cron progress. Catalog verification is required
- * before completing the migration checkpoint, and an unchanged state cannot
- * authorize a retry of an ambiguous dispatch. */
-export async function captureB2ReleaseMigrationProgress({ token, fetchImpl, policy: { baseline }, predecessor }) {
+/** Reconcile the database portion of a dispatched B2 release. An unchanged
+ * state does not authorize a retry of an ambiguous dispatch. */
+export async function captureB2ReleaseMigrationProgress({ token, fetchImpl, policy: { baseline }, predecessor, successorCatalog }) {
   verifyB2ReleaseCronBaseline(predecessor.cron, baseline, predecessor.historicalAdvisorItems);
   const ledger = await readB2ReleaseMigrationLedger({ token, fetchImpl });
   const cron = await readB2ReleaseCron({ token, fetchImpl });
@@ -6873,7 +6902,50 @@ export async function captureB2ReleaseMigrationProgress({ token, fetchImpl, poli
     fail('INVALID_REMOTE_INVENTORY', 'B2 migration history differs from the reviewed transition');
   }
   verifyCronSnapshotTransition(predecessor.cron, cron, B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION);
-  return Object.freeze({ state: 'LEDGER_AND_CRON_OBSERVED', ledgerSha256: ledger.sha256, cron });
+  const catalog = await captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCatalog });
+  return Object.freeze({ state: 'VERIFIED', ledgerSha256: ledger.sha256, cron, catalog });
+}
+
+/** Compare the installed database with the reviewed successor independently of
+ * the later Edge deployment. */
+async function captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCatalog }) {
+  try {
+    b2Exact(successorCatalog, ['schemaVersion', 'records']);
+    if (successorCatalog.schemaVersion !== 1 || !Array.isArray(successorCatalog.records)
+      || successorCatalog.records.length !== 113) b2SnapshotReject();
+    const expected = successorCatalog.records.filter(record => record.kind !== 'function_inventory');
+    const read = async (query, label, parameters) => {
+      assertReadOnlySql(query.replace(/'(?:''|[^'])*'/gu, "''"));
+      const result = await fixedRequest({ fetchImpl, token,
+        path: `/v1/projects/${PRODUCTION_PROJECT_REF}/database/query/read-only`,
+        method: 'POST', body: { query, ...(parameters ? { parameters } : {}) },
+        expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label });
+      if (!Array.isArray(result.body)) b2SnapshotReject();
+      return result.body;
+    };
+    const catalog = await read(B2_CATALOG_SQL, 'B2 migration catalog');
+    const functions = await read(RPC_SECURITY_ATTESTATION_SQL, 'B2 migration RPC authority',
+      [JSON.stringify(reviewedB2DatabaseFunctionRequests())]);
+    const relations = await read(B2_RELATION_ACL_SQL, 'B2 migration relation authority');
+    const normalized = normalizeB2DatabaseFunctionAttestations(functions);
+    const functionsByIdentity = new Map(catalog.filter(record => record.kind === 'function')
+      .map(record => [record.value.identity, record.value]));
+    const relationsByIdentity = new Map(catalog.filter(record => record.kind === 'relation')
+      .map(record => [record.value.identity, record.value]));
+    for (const row of normalized.items) {
+      const value = functionsByIdentity.get(b2DatabaseIdentity(row));
+      if (!value || value.definitionSha256 !== row.definition_sha256 || value.owner !== row.owner
+        || value.securityDefiner !== row.security_definer || value.execute !== row.execute.authenticated
+        || canonicalJson(value.searchPath) !== canonicalJson(row.search_path)) b2SnapshotReject();
+    }
+    for (const row of relations) {
+      b2Exact(row, ['identity', 'owner', 'rls', 'forceRls', 'acl', 'access']);
+      const value = relationsByIdentity.get(row.identity);
+      if (!value || value.owner !== row.owner || value.rls !== row.rls || value.forceRls !== row.forceRls) b2SnapshotReject();
+    }
+    verifyReviewedB2Catalog([...catalog, ...normalized.items.map(b2FunctionAclRecord), ...relations.map(b2RelationAclRecord)], expected);
+    return Object.freeze({ count: expected.length, sha256: sha256(canonicalJson(expected)) });
+  } catch (error) { b2SnapshotReject(error); }
 }
 
 function normalizeFunctions(body) {
@@ -8278,9 +8350,7 @@ export async function captureProductionSnapshot(options) {
           expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 database authority' });
         const normalized = normalizeB2DatabaseFunctionAttestations(database.body);
         verifyB2DatabaseFunctionAuthority(normalized.items, sourceParity.databaseFunctions, authorityContext);
-        for (const row of normalized.items) securityCatalog.push({ kind: 'function_acl', value: {
-          identity: b2DatabaseIdentity(row), execute: row.execute,
-          acl: [...row.acl].sort((a, b) => `${a.grantee}\0${a.privilege_type}` < `${b.grantee}\0${b.privilege_type}` ? -1 : 1) } });
+        securityCatalog.push(...normalized.items.map(b2FunctionAclRecord));
         evidence.adapter.queries.push({ id: 'nelyon-b2-rpc-security-v1', sha256: sha256(RPC_SECURITY_ATTESTATION_SQL) });
         evidence.requests.push(database.receipt);
       }
@@ -8297,9 +8367,7 @@ export async function captureProductionSnapshot(options) {
           return { ...row, definitionSha256: definition.value.definitionSha256 };
         });
         verifyB2DatabaseRelationAuthority(observed, sourceParity.databaseRelations, authorityContext);
-        for (const row of observed) securityCatalog.push({ kind: 'relation_acl', value: {
-          identity: row.identity, access: row.access,
-          acl: [...row.acl].sort((a, b) => `${a.grantee}\0${a.privilege_type}` < `${b.grantee}\0${b.privilege_type}` ? -1 : 1) } });
+        securityCatalog.push(...observed.map(b2RelationAclRecord));
         evidence.adapter.queries.push({ id: 'nelyon-b2-relation-acl-v1', sha256: sha256(B2_RELATION_ACL_SQL) });
         evidence.requests.push(relations.receipt);
       }
