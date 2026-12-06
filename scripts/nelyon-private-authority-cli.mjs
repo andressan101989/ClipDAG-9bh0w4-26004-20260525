@@ -79,12 +79,14 @@ import {
   readB2ApprovedDescriptorMaterialization,
   readB2AuthorityIssuanceDiagnostic,
   readB2AuthorityPreparationSummary,
+  validateB2JournalTransition,
 } from './nelyon-private-authority-issuer.mjs';
 import {
   createR2PrivateAuthorityAccessProbe,
   createR2PrivateAuthorityProvider,
   createR2PrivateAuthorityPublisher,
   createR2B2ReleaseJournalStore,
+  createR2B2JournalRetentionVerifier,
 } from './nelyon-private-authority-provider.mjs';
 
 function removeHermeticMigrationWorkspace(workspace, parent) {
@@ -1419,6 +1421,27 @@ function b2ReadinessCheckpointBytes({ releaseId, sha256: materialSha256 }, stage
   }));
 }
 
+/** A protected V2 release never falls back to a mutable consent head. */
+function createProtectedB2JournalRuntime({ environment, fetchImpl = fetch }) {
+  const env = (name, pattern) => environmentText(environment, name, pattern);
+  const r2Config = { fetch: fetchImpl,
+    accountId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID', /^[0-9a-f]{32}$/u),
+    bucket: env('NELYON_PRIVATE_AUTHORITY_R2_BUCKET', /^nelyon-b2-release-authority-prod$/u),
+    accessKeyId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID', /^[\x21-\x7e]{1,512}$/u),
+    secretAccessKey: env('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY', /^[\x21-\x7e]{1,512}$/u), timeoutMs: 10_000 };
+  const lockedHistory = {
+    genesisSha256: env('NELYON_RELEASE_JOURNAL_GENESIS_SHA256', /^[0-9a-f]{64}$/u),
+    verifyTransition: validateB2JournalTransition,
+    verifyRetention: createR2B2JournalRetentionVerifier({ fetch: fetchImpl, accountId: r2Config.accountId,
+      bucket: r2Config.bucket, apiToken: env('NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN', /^[A-Za-z0-9_-]{1,512}$/u) }),
+  };
+  return Object.freeze({ r2Config, store: createR2B2ReleaseJournalStore({ ...r2Config, lockedHistory }) });
+}
+
+export function createProtectedB2JournalStore(options) {
+  return createProtectedB2JournalRuntime(options).store;
+}
+
 async function readB2ReadinessCheckpoint(archive, material, stage, sha256) {
   const bytes = await archive.getBySha256(sha256);
   if (!Buffer.isBuffer(bytes) || sha256Hex(bytes) !== sha256) throw new Error('blocked');
@@ -1588,12 +1611,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
   const executionInput = { materialInput, stage, runId: env('GITHUB_RUN_ID', /^[1-9][0-9]*$/u),
     dispatcherId: env('NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u) };
   const execution = await observer.verifyPersistentExecutionRun(executionInput);
-  const r2Config = { fetch: fetchImpl,
-    accountId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID', /^[0-9a-f]{32}$/u),
-    bucket: env('NELYON_PRIVATE_AUTHORITY_R2_BUCKET', /^nelyon-b2-release-authority-prod$/u),
-    accessKeyId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID', /^[\x21-\x7e]{1,512}$/u),
-    secretAccessKey: env('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY', /^[\x21-\x7e]{1,512}$/u), timeoutMs: 10_000 };
-  const store = createR2B2ReleaseJournalStore(r2Config);
+  const { r2Config, store } = createProtectedB2JournalRuntime({ environment, fetchImpl });
   const token = env('SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
   const workspaceFiles = readApprovedMigrationFiles({ repositoryRoot: root, approvedSha: sha });
   const localFiles = workspaceFiles

@@ -75,7 +75,7 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(registrar, /Authenticate and record completed B2 review/u);
   assert.match(registrar, /authenticatePersistentOwnerDecision/u);
   assert.match(registrar, /dispatcherId:\s*env\.NELYON_RELEASE_DISPATCHER_ID/u);
-  assert.match(registrar, /createR2B2ReleaseJournalStore/u);
+  assert.match(registrar, /createProtectedB2JournalStore/u);
   assert.match(registrar, /prepareB2ReleaseMaterialScope/u);
   const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');
   assert.ok(planBoundary > 0);
@@ -92,6 +92,10 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(controlledPlan, /NELYON_RELEASE_DISPATCHER_ID/u);
   assert.doesNotMatch(controlledPlan, /db push|functions deploy|authority-issue/u);
   assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY:'));
+  assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN:'));
+  assert.equal([...registrar.matchAll(/NELYON_RELEASE_JOURNAL_GENESIS_SHA256:/gu)].length, 2);
+  assert.equal([...registrar.matchAll(/NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN:/gu)].length, 2);
+  assert.doesNotMatch(registrar, /createR2B2ReleaseJournalStore/u);
   const plan = job('plan', 'private-authority-check');
   assert.match(plan, /inputs\.mode != 'release_v2_record'/u);
   assert.match(plan, /inputs\.mode != 'release_v2_plan'/u);

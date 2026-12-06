@@ -9,7 +9,7 @@
     "files": [
       {
         "path": ".github/workflows/nelyon-production-release.yml",
-        "sha256": "d46e39be3d0e2690254c349ffce43c80bc34bbd2ef33658ac27aa0c93c550950"
+        "sha256": "0d8afd9b5ec6be8322b4a64c1a2533ffa86345b53083023a61e5c75931991c49"
       },
       {
         "path": "package-lock.json",
@@ -49,15 +49,15 @@
       },
       {
         "path": "scripts/nelyon-private-authority-cli.mjs",
-        "sha256": "3819afab5dfe35dc9f02399373e12e8bab7c33a8ac16034c34aec52ac2e5adaf"
+        "sha256": "906c731f1c8ef5dd8f7f6f699e7b52ee7b818e00965a8534271b406f19b6a025"
       },
       {
         "path": "scripts/nelyon-private-authority-issuer.mjs",
-        "sha256": "92081d337c1ed5c6141760321e8ebfdbcb55c80ddd84c33d564d8c9dc1ee8125"
+        "sha256": "f0507d78b8d0b4fb9647bc21bfb2409edd2e5f313510ddda15c1872a78762a56"
       },
       {
         "path": "scripts/nelyon-private-authority-provider.mjs",
-        "sha256": "ab874ce8d362b40fa75448510e5658f4776af95318a33fa4cca89c09099cd203"
+        "sha256": "1691fde484de984f9386edfdebae9a7d1514905a27d2db730090028e98ec6f51"
       },
       {
         "path": "scripts/nelyon-private-authority-runtime.mjs",
@@ -112,12 +112,12 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "a4c7f4489fe400afdcc4fce504c3eeb1321e058b1664ce8de40bc62255d252de"
+    "closure_sha256": "11b6fa0f2e1589b2419673d08d3d2d553a1eb92634356f754ca01409bbe418a4"
   },
   "proposed_members": [
     {
       "path": ".github/workflows/nelyon-production-release.yml",
-      "sha256": "d46e39be3d0e2690254c349ffce43c80bc34bbd2ef33658ac27aa0c93c550950"
+      "sha256": "0d8afd9b5ec6be8322b4a64c1a2533ffa86345b53083023a61e5c75931991c49"
     },
     {
       "path": "scripts/nelyon-b2-explicit-connection.mjs",
@@ -129,7 +129,7 @@
     },
     {
       "path": "scripts/nelyon-private-authority-cli.mjs",
-      "sha256": "3819afab5dfe35dc9f02399373e12e8bab7c33a8ac16034c34aec52ac2e5adaf"
+      "sha256": "906c731f1c8ef5dd8f7f6f699e7b52ee7b818e00965a8534271b406f19b6a025"
     },
     {
       "path": "scripts/nelyon-production-release.mjs",

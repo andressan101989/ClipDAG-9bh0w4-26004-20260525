@@ -35,6 +35,7 @@ on:
       - tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json
       - tests/fixtures/nelyonB2V2DisposableRecovery.mjs
       - tests/nelyonB2HermeticWorkspace.test.mjs
+      - tests/nelyonB2JournalHistory.test.mjs
       - tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs
       - tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs
       - tests/nelyonB2ReadOnlyMigrationPlan.test.mjs
@@ -137,7 +138,7 @@ jobs:
           CI: 'true'
           NO_COLOR: '1'
           NELYON_B2_DOCKER_BIN: /usr/bin/docker
-        run: node --test tests/nelyonB2AuthorityIssuer.test.mjs
+        run: node --test tests/nelyonB2AuthorityIssuer.test.mjs tests/nelyonB2JournalHistory.test.mjs
   docker-image-config-pg-cron-proof:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -644,11 +644,15 @@ function consentHeadState(snapshot) {
     || digest(snapshot.bytes) !== snapshot.sha256 || typeof snapshot.etag !== 'string'
     || !/^"[0-9a-f]{32}"$/u.test(snapshot.etag)) reject();
   const state = parseJson(snapshot.bytes);
+  if (!Buffer.from(canonicalJson(state), 'utf8').equals(snapshot.bytes)) reject();
+  return validateConsentState(state);
+}
+
+function validateConsentState(state) {
   exact(state, ['schemaVersion', 'revision', 'consents']);
   if (state.schemaVersion !== 2 || !Number.isSafeInteger(state.revision) || state.revision < 0
     || !Array.isArray(state.consents) || (state.revision === 0) !== (state.consents.length === 0)
-    || state.consents.length > state.revision
-    || !Buffer.from(canonicalJson(state), 'utf8').equals(snapshot.bytes)) reject();
+    || state.consents.length > state.revision) reject();
   const ids = new Set();
   const fences = new Set();
   let open = null;
@@ -681,6 +685,102 @@ function consentHeadState(snapshot) {
   }
   if (open !== null && pending !== null && open !== pending) reject();
   return state;
+}
+
+// Reject executable JavaScript values before inspecting the existing JSON record
+// grammar. Provider history is data; validation must not invoke getters or traps.
+function journalPlainData(value, ancestors = new Set()) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
+  if (typeof value === 'number' && Number.isFinite(value)) return;
+  if (!value || typeof value !== 'object' || types.isProxy(value) || ancestors.has(value)) reject();
+  const array = Array.isArray(value);
+  if (![array ? Array.prototype : Object.prototype, null].includes(Object.getPrototypeOf(value))
+    || Object.getOwnPropertySymbols(value).length !== 0) reject();
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const keys = Object.keys(descriptors);
+  if (array) {
+    const length = descriptors.length?.value;
+    if (!Number.isSafeInteger(length) || length < 0 || keys.length !== length + 1) reject();
+    for (let index = 0; index < length; index += 1) {
+      if (!Object.hasOwn(descriptors, String(index))) reject();
+    }
+  }
+  ancestors.add(value);
+  try {
+    for (const key of keys) {
+      if (array && key === 'length') continue;
+      const descriptor = descriptors[key];
+      if (!Object.hasOwn(descriptor, 'value') || descriptor.enumerable !== true) reject();
+      journalPlainData(descriptor.value, ancestors);
+    }
+  } finally { ancestors.delete(value); }
+}
+
+/** Pure history grammar only. This does not authenticate owner decisions,
+ * prove a provider effect, or authorize an execution. Stamped retirement needs
+ * a separately trusted no-launch disposition and is deliberately rejected here. */
+export function validateB2JournalTransition(previous, next) {
+  try {
+    journalPlainData(previous);
+    journalPlainData(next);
+    validateConsentState(previous);
+    validateConsentState(next);
+    if (previous.revision === Number.MAX_SAFE_INTEGER || next.revision !== previous.revision + 1) reject();
+    const same = (left, right) => canonicalJson(left) === canonicalJson(right);
+    const except = (value, keys) => Object.fromEntries(Object.entries(value).filter(([key]) => !keys.includes(key)));
+    const before = new Map(previous.consents.map(row => [row.releaseId, row]));
+    const after = new Map(next.consents.map(row => [row.releaseId, row]));
+    if ([...before.keys()].some(id => !after.has(id)) || after.size > before.size + 1) reject();
+    const changed = next.consents.filter(row => !before.has(row.releaseId) || !same(row, before.get(row.releaseId)));
+    // A revision-only write fences an uncertain older conditional write. Row
+    // order is immaterial: writeRow moves its one changed consent to the end.
+    if (changed.length === 0) return true;
+    if (changed.length !== 1) reject();
+    const current = changed[0], prior = before.get(current.releaseId);
+    if (!prior) {
+      if (current.checkpoints.length !== 0 || !['OPEN', 'REVOKED'].includes(current.status)
+        || (current.status === 'REVOKED' && current.approvalSha256 !== null)) reject();
+      return true;
+    }
+    if (!same(except(prior, ['status', 'revocationSha256', 'revocationReference', 'checkpoints']),
+      except(current, ['status', 'revocationSha256', 'revocationReference', 'checkpoints']))) reject();
+    if (prior.status === 'COMPLETED') reject();
+    if (prior.status === 'REVOKED') {
+      if (current.status !== 'REVOKED' || current.revocationSha256 !== prior.revocationSha256
+        || !same(current.revocationReference, prior.revocationReference)) reject();
+    } else if (current.status === 'REVOKED') {
+      if (!same(current.checkpoints, prior.checkpoints)) reject();
+      return true;
+    }
+    const oldEntries = prior.checkpoints, entries = current.checkpoints;
+    if (entries.length === oldEntries.length + 1) {
+      const entry = entries.at(-1);
+      if (prior.status !== 'OPEN' || current.status !== 'OPEN'
+        || !same(entries.slice(0, -1), oldEntries) || entry.status !== 'PENDING'
+        || entry.dispatchedAt !== null || entry.fence !== next.revision) reject();
+      return true;
+    }
+    if (entries.length === oldEntries.length - 1) {
+      const retired = oldEntries.at(-1);
+      if (current.status !== prior.status || retired.status !== 'PENDING' || retired.dispatchedAt !== null
+        || !same(entries, oldEntries.slice(0, -1))) reject();
+      return true;
+    }
+    if (entries.length !== oldEntries.length || entries.length === 0
+      || !same(entries.slice(0, -1), oldEntries.slice(0, -1))) reject();
+    const oldEntry = oldEntries.at(-1), entry = entries.at(-1);
+    if (oldEntry.status !== 'PENDING') reject();
+    if (oldEntry.dispatchedAt === null) {
+      if (prior.status !== 'OPEN' || current.status !== 'OPEN' || entry.status !== 'PENDING'
+        || entry.dispatchedAt === null
+        || !same(except(oldEntry, ['dispatchedAt', 'evidenceSha256']), except(entry, ['dispatchedAt', 'evidenceSha256']))) reject();
+      return true;
+    }
+    if (entry.status !== 'VERIFIED'
+      || !same(except(oldEntry, ['status', 'verifiedAt']), except(entry, ['status', 'verifiedAt']))
+      || current.status !== (prior.status === 'OPEN' && entries.length === B2_RELEASE_STAGES.length ? 'COMPLETED' : prior.status)) reject();
+    return true;
+  } catch { reject(); }
 }
 
 /** Conditional admission and effect reconciliation share the consent head.
