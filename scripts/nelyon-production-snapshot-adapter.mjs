@@ -10,7 +10,8 @@ import {
   b2FunctionManifestSha256,
   verifyB2FunctionDeploymentProof,
 } from './nelyon-b2-function-deployment-proof.mjs';
-import { types } from 'node:util';
+import { promisify, types } from 'node:util';
+import { brotliCompress, constants as zlibConstants } from 'node:zlib';
 // Deliberate function-only ESM edge: source provenance is minted solely by the
 // compiler's artifact verifier. Neither module invokes this edge at import time.
 import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2RecoveryPreflight } from './nelyon-production-release.mjs';
@@ -6609,7 +6610,7 @@ async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expe
   }
 }
 
-/** HTTP fetch decodes Brotli. Keep the management API's encoded body for the EZBR digest. */
+/** Keep the exact management API bytes, including any Brotli content encoding. */
 export async function readB2EdgeArchive({ token, projectRef, name }) {
   const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed');
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
@@ -6640,6 +6641,30 @@ export async function readB2EdgeArchive({ token, projectRef, name }) {
   }
 }
 
+const compressEdgeArchive = promisify(brotliCompress);
+
+async function edgeArchiveSha256(bytes, encoding, deno2, reject) {
+  if (bytes.length < 5 || bytes.length > MAX_RESPONSE_BYTES) reject();
+  const digest = createHash('sha256');
+  if (encoding === 'br') return digest.update('EZBR').update(bytes).digest('hex');
+  if (encoding !== 'identity') reject();
+  if (bytes.subarray(0, 4).toString() === 'EZBR') return digest.update(bytes).digest('hex');
+
+  // Hosted Deno 2 QA returned decoded ESZIP. Rebuild the observed EZBR encoding and require the provider hash.
+  if (!deno2 || bytes.length !== deno2.original_size
+    || !/^ESZIP(?:_V2|2\.[0-9])$/u.test(bytes.subarray(0, 8).toString())) reject();
+  const compressed = await compressEdgeArchive(bytes, { params: {
+    [zlibConstants.BROTLI_PARAM_QUALITY]: 2,
+    [zlibConstants.BROTLI_PARAM_LGWIN]: 22,
+  } });
+  try {
+    if (compressed.length + 4 !== deno2.compressed_size) reject();
+    return digest.update('EZBR').update(compressed).digest('hex');
+  } finally {
+    compressed.fill(0);
+  }
+}
+
 /** Read a candidate recovery effect without invoking a function or returning its source. */
 export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow,
   projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive }) {
@@ -6662,7 +6687,8 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
   function checkedMetadata(row) {
     if (!row || typeof row.id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(row.id)
       || canonicalJson(normalizeFunctions([row]).items[0]) !== canonicalJson(inventory)) reject();
-    const prefix = `/tmp/user_fn_${projectRef}_${row.id}_${row.version}/`;
+    const deploymentId = `${projectRef}_${row.id}_${row.version}`;
+    const prefix = `/tmp/user_fn_${deploymentId}/`;
     function sourcePath(value, requireDeploymentPrefix = false) {
       if (typeof value !== 'string' || value.length > 1024 || /[\\%?#]/u.test(value)
         || value.split('/').some(segment => segment === '.' || segment === '..')) reject();
@@ -6680,16 +6706,31 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     }
     if (sourcePath(row.entrypoint_path) !== entrypoint || row.import_map !== (import_map !== null)
       || (import_map === null ? (row.import_map_path ?? null) !== null : sourcePath(row.import_map_path) !== import_map)) reject();
-    return { id: row.id, sourcePath };
+    return { id: row.id, deploymentId, sourcePath };
   }
 
   const before = checkedMetadata((await read('')).body);
   const expected = new Map(source_files.map(file => [file.path, file.sha256]));
   if (expected.size !== source_files.length || !expected.has(entrypoint)
     || (import_map !== null && !expected.has(import_map))) reject();
-  for (const file of (await read('/body', true)).body.values()) {
-    if (!(file instanceof File)) reject();
-    const path = before.sourcePath(file.name, true);
+  const form = (await read('/body', true)).body;
+  const metadata = form.getAll('metadata');
+  let deno2;
+  if (metadata.length > 0) {
+    if (metadata.length !== 1 || typeof metadata[0] !== 'string' || metadata[0].length > 4096) reject();
+    try { deno2 = JSON.parse(metadata[0]); } catch { reject(); }
+    exactKeys(deno2, ['deployment_id', 'original_size', 'compressed_size', 'module_count',
+      'deno2_entrypoint_path'], 'INVALID_EDGE_SOURCE');
+    if (deno2.deployment_id !== before.deploymentId
+      || typeof deno2.deno2_entrypoint_path !== 'string'
+      || `supabase/functions/${deno2.deno2_entrypoint_path}` !== entrypoint
+      || [deno2.original_size, deno2.compressed_size, deno2.module_count]
+        .some(size => !Number.isSafeInteger(size) || size < 1)) reject();
+  }
+  for (const [field, file] of form) {
+    if (field === 'metadata') continue;
+    if (!(file instanceof File) || (deno2 && field !== 'file')) reject();
+    const path = deno2 ? before.sourcePath(`supabase/functions/${file.name}`) : before.sourcePath(file.name, true);
     const bytes = new Uint8Array(await file.arrayBuffer());
     try {
       if (expected.get(path) !== sha256(bytes)) reject();
@@ -6703,11 +6744,7 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     const { bytes, encoding } = await readArchive({ token, projectRef, name });
     if (!Buffer.isBuffer(bytes)) reject();
     try {
-      const digest = createHash('sha256');
-      if (encoding === 'br') digest.update('EZBR');
-      else if (encoding !== 'identity' || bytes.subarray(0, 4).toString() !== 'EZBR') reject();
-      if (bytes.length < 5 || bytes.length > MAX_RESPONSE_BYTES
-        || digest.update(bytes).digest('hex') !== inventory.ezbr_sha256) reject();
+      if (await edgeArchiveSha256(bytes, encoding, deno2, reject) !== inventory.ezbr_sha256) reject();
     } finally {
       bytes.fill(0);
     }

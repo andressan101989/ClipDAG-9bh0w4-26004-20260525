@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import test from 'node:test';
+import { brotliCompressSync, constants } from 'node:zlib';
 import {
   B2_VAULT_EDGE_PARITY_SQL,
   assertReadOnlySql,
@@ -285,6 +286,106 @@ test('V2 recovery verifies real Edge source bytes and metadata rather than trust
   await assert.rejects(() => readback(2, archive), /INVALID_EDGE_SOURCE/u);
   await assert.rejects(() => readback(1, Buffer.from('EZBR divergent archive')), /INVALID_EDGE_SOURCE/u);
   await assert.rejects(() => readback(1, Buffer.from('ESZIP2.3 decompressed archive'), 'br'), /INVALID_EDGE_SOURCE/u);
+});
+
+test('V2 Hosted Edge readback binds Deno 2 relative source files to the deployment and its archive', async t => {
+  const name = 'process-scheduled-publications';
+  const entrypoint = 'supabase/functions/' + name + '/index.ts';
+  const relativeEntry = name + '/index.ts';
+  const relativeShared = '_shared/r2.ts';
+  const files = [[relativeEntry, 'import "../_shared/r2.ts";\n'], [relativeShared, 'export const fixture = 1;\n']];
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const scope = { entrypoint, import_map: null,
+    source_files: files.map(([path, bytes]) => ({ path: 'supabase/functions/' + path, sha256: sha(bytes) }))
+      .sort((left, right) => left.path.localeCompare(right.path)) };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha(canonicalJson(scope)) };
+  const archive = Buffer.from('EZBR fixture hosted archive');
+  const row = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE',
+    version: 3, verify_jwt: false, import_map: false, ezbr_sha256: sha(archive) };
+  const deploymentId = PROJECT_REF + '_' + row.id + '_' + row.version;
+  row.entrypoint_path = '/tmp/user_fn_' + deploymentId + '/source/' + entrypoint;
+  const metadata = { deployment_id: deploymentId, original_size: 187, compressed_size: archive.length,
+    module_count: 2, deno2_entrypoint_path: relativeEntry };
+  function read({ meta = [JSON.stringify(metadata)], source = files, version = row.version,
+    inventory = row, ending = inventory, rawArchive = archive } = {}) {
+    const path = '/v1/projects/' + PROJECT_REF + '/functions/' + name;
+    let reads = 0;
+    return captureReviewedB2FunctionReadback({ token: 'synthetic-only', contract, inventoryRow: inventory,
+      expectedVersion: version, fetchImpl: async (url, options) => {
+        assert.equal(url.origin, 'https://api.supabase.com');
+        assert.equal(options.method, 'GET');
+        if (url.pathname === path + '/body') {
+          assert.equal(options.headers.Accept, 'multipart/form-data');
+          const form = new FormData();
+          for (const value of meta) form.append('metadata', value);
+          for (const [file, contents] of source) form.append('file', new Blob([contents]), file);
+          return new Response(form);
+        }
+        assert.equal(url.pathname, path);
+        return response(reads++ === 0 ? inventory : ending);
+      }, readArchive: async requested => {
+        assert.deepEqual(requested, { token: 'synthetic-only', projectRef: PROJECT_REF, name });
+        return { bytes: Buffer.from(rawArchive), encoding: 'identity' };
+      },
+    });
+  }
+  await t.test('exact deployment identity, source bytes, version and EZBR are accepted', async () => {
+    assert.deepEqual(await read(), { name, version: 3, verifyJwt: false,
+      sourceSha256: contract.source_sha256, providerPackageSha256: row.ezbr_sha256 });
+  });
+  await t.test('identity ESZIP is accepted only when the reported lengths and reconstructed EZBR digest agree', async () => {
+    const eszip = Buffer.concat([Buffer.from('ESZIP2.3'),
+      Buffer.from('export const sample = "A synthetic ESZIP fixture";\n'.repeat(18)).subarray(0, 912)]);
+    const compressed = brotliCompressSync(eszip, {
+      params: { [constants.BROTLI_PARAM_LGWIN]: 22, [constants.BROTLI_PARAM_QUALITY]: 2 },
+    });
+    const ezbr = Buffer.concat([Buffer.from('EZBR'), compressed]);
+    const inventory = { ...row, ezbr_sha256: sha(ezbr) };
+    const hosted = { ...metadata, original_size: eszip.length, compressed_size: ezbr.length };
+    const proven = { inventory, rawArchive: eszip, meta: [JSON.stringify(hosted)] };
+    assert.equal((await read(proven)).providerPackageSha256, inventory.ezbr_sha256);
+
+    const edited = Buffer.from(eszip);
+    edited[80] ^= 1;
+    await assert.rejects(read({ ...proven, rawArchive: edited }), /INVALID_EDGE_SOURCE/u);
+    await assert.rejects(read({ ...proven, inventory: { ...inventory, ezbr_sha256: 'd'.repeat(64) } }), /INVALID_EDGE_SOURCE/u);
+    for (const mismatch of [{ original_size: eszip.length + 1 }, { compressed_size: compressed.length }]) {
+      await assert.rejects(read({ ...proven, meta: [JSON.stringify({ ...hosted, ...mismatch })] }), /INVALID_EDGE_SOURCE/u);
+    }
+  });
+  await t.test('relative files require one well-formed JSON metadata part', async () => {
+    for (const meta of [[], ['not JSON'], [JSON.stringify(metadata), JSON.stringify(metadata)], [
+      JSON.stringify({ ...metadata, module_count: undefined }),
+    ], [JSON.stringify({ ...metadata, original_size: 0 })], [JSON.stringify({ ...metadata, compressed_size: 2.5 })]]) {
+      await assert.rejects(read({ meta }), /INVALID_EDGE_SOURCE/u);
+    }
+  });
+  await t.test('metadata must bind the exact project, deployment UUID, version and entrypoint', async () => {
+    for (const altered of [
+      { deployment_id: deploymentId.replace(PROJECT_REF, 'x'.repeat(20)) },
+      { deployment_id: deploymentId.replace(row.id, '02020202-0202-0303-0404-050505050505') },
+      { deployment_id: deploymentId.slice(0, -1) + '4' },
+      { deno2_entrypoint_path: '../' + relativeEntry },
+      { deno2_entrypoint_path: '_shared/r2.ts' },
+    ]) {
+      await assert.rejects(read({ meta: [JSON.stringify({ ...metadata, ...altered })] }), /INVALID_EDGE_SOURCE/u);
+    }
+    await assert.rejects(read({ version: row.version + 1 }), /INVALID_EDGE_SOURCE/u);
+    await assert.rejects(read({ ending: { ...row, version: row.version + 1 } }), /INVALID_EDGE_SOURCE/u);
+  });
+  await t.test('unreviewed paths, traversals, duplicate files and different bytes all fail', async () => {
+    for (const source of [
+      files.slice(0, 1),
+      [...files, files[0]],
+      [...files, ['unreviewed.ts', 'export const unreviewed = true;']],
+      [files[0], ['../' + relativeShared, files[1][1]]],
+      [files[0], ['_shared/../_shared/r2.ts', files[1][1]]],
+      [files[0], [relativeShared, 'export const fixture = 2;\n']],
+    ]) {
+      await assert.rejects(read({ source }), /INVALID_EDGE_SOURCE/u);
+    }
+    await assert.rejects(read({ rawArchive: Buffer.from('EZBR divergent archive') }), /INVALID_EDGE_SOURCE/u);
+  });
 });
 
 test('authority observation ignores unrelated secret rotation and zeroes an injected nonce buffer', async () => {
