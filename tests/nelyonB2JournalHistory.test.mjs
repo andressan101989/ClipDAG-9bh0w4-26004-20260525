@@ -1,0 +1,400 @@
+import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { createHmac } from 'node:crypto';
+import test from 'node:test';
+import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
+import { createProtectedB2JournalStore } from '../scripts/nelyon-private-authority-cli.mjs';
+import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
+import { createLockedB2JournalTransport } from './fixtures/nelyonB2LockedJournalTransport.mjs';
+
+const stages = ['plan', 'gate', 'authority', 'migrations', 'function:ai-handoff',
+  'function:cleanup-stale-media-uploads', 'function:content-safety-scan', 'function:create-media-upload',
+  'function:finalize-media-upload', 'function:get-media-url', 'function:process-scheduled-publications',
+  'function:video-semantic-index', 'postcheck', 'baseline', 'final-plan'];
+const clone = value => structuredClone(value);
+const at = second => new Date(Date.UTC(2026, 11, 6, 12, 0, second)).toISOString();
+const ref = runId => ({ runId, environmentId: '200' });
+const row = (material = '1') => ({
+  releaseId: `nelyon-b2-v2-${material.repeat(64)}`, materialSha256: material.repeat(64), status: 'OPEN',
+  reviewerId: '7', approvalSha256: 'a'.repeat(64), approvalReference: ref('100'),
+  revocationSha256: null, revocationReference: null, checkpoints: [],
+});
+const state = (revision, consents) => ({ schemaVersion: 2, revision, consents });
+const genesis = () => state(0, []);
+const approved = () => state(1, [row()]);
+const checkpoint = (index = 0, status = 'PENDING') => ({
+  stage: stages[index], fence: 2 + 3 * index, status, runId: String(300 + index), runAttempt: 1,
+  enteredAt: at(index * 3), dispatchedAt: status === 'VERIFIED' ? at(index * 3 + 1) : null,
+  verifiedAt: status === 'VERIFIED' ? at(index * 3 + 2) : null,
+  intentId: (index + 1).toString(16).padStart(64, '0'), evidenceSha256: 'e'.repeat(64),
+  expectedPostStateSha256: 'f'.repeat(64),
+  ...(status === 'VERIFIED' && stages[index].startsWith('function:')
+    ? { providerReceiptSha256: '9'.repeat(64) } : {}),
+});
+const pending = () => { const value = approved(); value.revision = 2; value.consents[0].checkpoints = [checkpoint()]; return value; };
+const dispatched = () => { const value = pending(); value.revision = 3; value.consents[0].checkpoints[0].dispatchedAt = at(1); return value; };
+const verified = () => state(4, [{ ...row(), checkpoints: [checkpoint(0, 'VERIFIED')] }]);
+const revoke = previous => { const value = clone(previous); value.revision += 1;
+  Object.assign(value.consents[0], { status: 'REVOKED', revocationSha256: 'b'.repeat(64), revocationReference: ref('101') }); return value; };
+const advance = (previous, change = () => {}) => { const next = clone(previous); next.revision += 1; change(next.consents[0], next); return next; };
+const check = (previous, next) => issuer.validateB2JournalTransition(previous, next);
+const blocked = (previous, next) => assert.throws(() => check(previous, next), { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED' });
+
+// The missing export must fail explicitly before any implementation is written.
+test('journal history exposes a pure transition gate', () => {
+  assert.equal(typeof issuer.validateB2JournalTransition, 'function');
+});
+
+test('approval registration preserves the exact existing state shape', () => {
+  const before = genesis(), after = approved(), saved = clone([before, after]);
+  assert.equal(check(before, after), true);
+  assert.deepEqual([before, after], saved);
+});
+
+test('revision-only fence bumps preserve data, including after terminal revocation', () => {
+  for (const before of [approved(), pending(), revoke(dispatched())]) assert.equal(check(before, advance(before)), true);
+});
+
+test('new revocation tombstones are allowed without fabricating prior approval', () => {
+  const tombstone = { ...row(), status: 'REVOKED', approvalSha256: null, approvalReference: null,
+    revocationSha256: 'b'.repeat(64), revocationReference: ref('101') };
+  assert.equal(check(genesis(), state(1, [tombstone])), true);
+  blocked(genesis(), state(1, [revoke(approved()).consents[0]]));
+});
+
+test('admission appends exactly the next stage with the new revision as fence', () => {
+  assert.equal(check(approved(), pending()), true);
+  const before = verified(), next = advance(before, (value, s) => value.checkpoints.push({ ...checkpoint(1), fence: s.revision }));
+  assert.equal(check(before, next), true);
+  const staleFence = clone(next); staleFence.consents[0].checkpoints[1].fence = 3; blocked(before, staleFence);
+  const stamped = clone(next); stamped.consents[0].checkpoints[1].dispatchedAt = at(4); blocked(before, stamped);
+  const jumped = clone(next); jumped.consents[0].checkpoints[1].stage = 'authority'; blocked(before, jumped);
+});
+
+test('dispatch preserves intent identity and may refresh its evidence', () => {
+  assert.equal(check(pending(), dispatched()), true);
+  const refreshed = dispatched(); refreshed.consents[0].checkpoints[0].evidenceSha256 = 'c'.repeat(64);
+  assert.equal(check(pending(), refreshed), true);
+  for (const [key, value] of [['intentId', 'd'.repeat(64)], ['runId', '999'], ['fence', 3],
+    ['expectedPostStateSha256', 'd'.repeat(64)], ['enteredAt', at(1)]]) {
+    const altered = dispatched(); altered.consents[0].checkpoints[0][key] = value; blocked(pending(), altered);
+  }
+});
+
+test('reconciliation verifies an already dispatched effect without changing evidence', () => {
+  assert.equal(check(dispatched(), verified()), true);
+  const old = revoke(dispatched()), next = advance(old, value => Object.assign(value.checkpoints[0], { status: 'VERIFIED', verifiedAt: at(2) }));
+  assert.equal(check(old, next), true);
+  for (const key of ['evidenceSha256', 'expectedPostStateSha256', 'intentId']) {
+    const altered = verified(); altered.consents[0].checkpoints[0][key] = 'd'.repeat(64); blocked(dispatched(), altered);
+  }
+  blocked(pending(), { ...verified(), revision: 3 });
+});
+
+test('only the last unstamped pending reservation can be retired', () => {
+  const next = advance(pending(), value => { value.checkpoints = []; });
+  assert.equal(check(pending(), next), true);
+  const revoked = revoke(pending()); assert.equal(check(revoked, advance(revoked, value => { value.checkpoints = []; })), true);
+  blocked(dispatched(), advance(dispatched(), value => { value.checkpoints = []; }));
+  blocked(verified(), advance(verified(), value => { value.checkpoints = []; }));
+  blocked(revoke(dispatched()), advance(revoke(dispatched()), value => { value.checkpoints = []; }));
+});
+
+test('revocation preserves checkpoints and becomes sticky', () => {
+  for (const before of [approved(), pending(), dispatched(), verified()]) assert.equal(check(before, revoke(before)), true);
+  const before = revoke(dispatched());
+  blocked(before, advance(before, value => Object.assign(value, { status: 'OPEN', revocationSha256: null, revocationReference: null })));
+  blocked(before, advance(before, value => { value.revocationSha256 = 'c'.repeat(64); }));
+  blocked(before, advance(before, value => { value.revocationReference.runId = '102'; }));
+  const unstamped = revoke(pending()); blocked(unstamped, advance(unstamped, value => { value.checkpoints[0].dispatchedAt = at(1); }));
+  const combined = revoke(pending()); combined.consents[0].checkpoints[0].dispatchedAt = at(1); blocked(pending(), combined);
+});
+
+test('completion is permitted only by verifying the final dispatched checkpoint', () => {
+  const checkpoints = stages.map((_, index) => checkpoint(index, 'VERIFIED'));
+  const before = state(45, [{ ...row(), checkpoints: clone(checkpoints) }]);
+  before.consents[0].checkpoints.at(-1).status = 'PENDING'; before.consents[0].checkpoints.at(-1).verifiedAt = null;
+  const after = advance(before, value => { value.status = 'COMPLETED'; Object.assign(value.checkpoints.at(-1), { status: 'VERIFIED', verifiedAt: at(44) }); });
+  assert.equal(check(before, after), true);
+  assert.equal(check(after, advance(after)), true);
+  blocked(after, advance(after, value => { value.checkpoints.at(-1).verifiedAt = at(45); }));
+  blocked(after, revoke(after));
+  blocked(after, state(47, []));
+});
+
+test('journal cannot erase or rewrite another consent while updating one release', () => {
+  const before = revoke(approved());
+  const next = state(3, [before.consents[0], row('2')]); assert.equal(check(before, next), true);
+  const changed = clone(next); changed.consents[0].revocationSha256 = 'c'.repeat(64); blocked(before, changed);
+  blocked(next, state(4, [next.consents[1]]));
+  const reorder = advance(next); reorder.consents.reverse(); assert.equal(check(next, reorder), true);
+  const two = clone(next); two.revision += 1; two.consents[0].reviewerId = '8'; two.consents[1].reviewerId = '8'; blocked(next, two);
+});
+
+test('approval identity and ownership cannot be changed by later revisions', () => {
+  for (const [key, value] of [['reviewerId', '8'], ['approvalSha256', 'c'.repeat(64)], ['approvalReference', ref('102')]]) {
+    blocked(approved(), advance(approved(), release => { release[key] = value; }));
+  }
+});
+
+test('revision rollback, gaps and unsafe counters are rejected', () => {
+  for (const revision of [0, 1, 3, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN]) blocked(approved(), { ...pending(), revision });
+  blocked(state(Number.MAX_SAFE_INTEGER, [row()]), state(Number.MAX_SAFE_INTEGER, [row()]));
+});
+
+test('invalid checkpoint shapes, timestamps and global fences are rejected', () => {
+  const cases = [
+    value => { value.consents[0].checkpoints[0].runAttempt = 2; },
+    value => { value.consents[0].checkpoints[0].intentId = 'bad'; },
+    value => { value.consents[0].checkpoints[0].enteredAt = '2026-12-06T12:00:00Z'; },
+    value => { value.consents[0].checkpoints[0].dispatchedAt = at(-1); },
+    value => { value.consents[0].checkpoints[0].verifiedAt = at(2); },
+    value => { value.consents[0].checkpoints[0].extra = true; },
+    value => { value.consents[0].checkpoints[0].fence = 0; },
+    value => { value.consents[0].checkpoints[0].fence = 9; },
+  ];
+  for (const mutate of cases) { const after = pending(); mutate(after); blocked(approved(), after); }
+  const duplicate = verified(); duplicate.revision = 9; duplicate.consents.push({ ...row('2'), status: 'REVOKED',
+    revocationSha256: 'b'.repeat(64), revocationReference: ref('101'), checkpoints: [checkpoint(0, 'VERIFIED')] });
+  blocked(approved(), duplicate);
+});
+
+test('untrusted JavaScript objects are rejected without invoking getters or proxy traps', () => {
+  let touched = 0;
+  const accessor = approved(); Object.defineProperty(accessor.consents[0], 'status', { enumerable: true, get() { touched += 1; return 'OPEN'; } });
+  blocked(genesis(), accessor); assert.equal(touched, 0);
+  const proxy = new Proxy(approved(), { get() { touched += 1; throw new Error('private'); }, ownKeys() { touched += 1; throw new Error('private'); } });
+  blocked(genesis(), proxy); assert.equal(touched, 0);
+  const cycle = approved(); cycle.consents[0].checkpoints.push(cycle); blocked(genesis(), cycle);
+  const symbols = approved(); symbols[Symbol('private')] = true; blocked(genesis(), symbols);
+  const sparse = approved(); sparse.consents = Array(1); blocked(genesis(), sparse);
+  const inherited = Object.assign(Object.create({ injected: true }), approved()); blocked(genesis(), inherited);
+  const hidden = approved(); Object.defineProperty(hidden, 'private', { value: true }); blocked(genesis(), hidden);
+});
+
+test('protected journal stops before reading state if retention is missing or revoked', async () => {
+  const environment = {
+    NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: 'a'.repeat(32),
+    NELYON_PRIVATE_AUTHORITY_R2_BUCKET: 'nelyon-b2-release-authority-prod',
+    NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID: 'fixture-key',
+    NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY: 'fixture-secret',
+    NELYON_RELEASE_JOURNAL_GENESIS_SHA256: 'a'.repeat(64),
+    NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN: 'fixture-lock-read',
+  };
+  const calls = [];
+  const fetchImpl = async request => {
+    calls.push([request.method, new URL(request.url).pathname]);
+    return Response.json({ success: true, errors: [], result: { rules: [] } });
+  };
+  for (const name of ['NELYON_RELEASE_JOURNAL_GENESIS_SHA256', 'NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN']) {
+    const incomplete = { ...environment };
+    delete incomplete[name];
+    assert.throws(() => createProtectedB2JournalStore({ environment: incomplete, fetchImpl }));
+  }
+  assert.deepEqual(calls, []);
+  const store = createProtectedB2JournalStore({ environment, fetchImpl });
+  await assert.rejects(store.readHead(), /provider rejected/u);
+  assert.deepEqual(calls, [['GET', `/client/v4/accounts/${'a'.repeat(32)}/r2/buckets/nelyon-b2-release-authority-prod/lock`]]);
+});
+
+const TEST_REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
+const TEST_WORKFLOW = '.github/workflows/nelyon-production-release.yml';
+const TEST_SHA = '1'.repeat(40);
+const TEST_TREE = '2'.repeat(40);
+const TEST_OWNER_ID = 1_234_567;
+
+function jsonResponse(value) {
+  const bytes = Buffer.from(JSON.stringify(value));
+  return new Response(bytes, { status: 200, headers: { 'content-type': 'application/json',
+    'content-length': String(bytes.length) } });
+}
+
+function materialIdentityInput() {
+  return { repository: TEST_REPOSITORY, workflowPath: TEST_WORKFLOW, environment: 'production',
+    projectRef: 'aewwdlvbwpczqyvkwvvj', reviewedSourceSha: TEST_SHA, reviewedSourceTreeSha: TEST_TREE,
+    integrationBaseSha: issuer.B2_AUTHORITY_INTEGRATION_BASE_SHA, baselineSha: '3'.repeat(40),
+    publicContractSha256: '4'.repeat(64), manifestSha256: '5'.repeat(64), policySha256: '6'.repeat(64),
+    runtimeClosureSha256: '7'.repeat(64) };
+}
+
+async function trustedOwnerApproval() {
+  const materialInput = materialIdentityInput();
+  const { releaseId } = issuer.computeB2ReleaseMaterialScope(materialInput);
+  const runId = '9020';
+  const environment = { name: 'nelyon-release-owner-consent', id: 713 };
+  const endpoints = new Map([
+    ['', { full_name: TEST_REPOSITORY, owner: { login: 'andressan101989', id: TEST_OWNER_ID } }],
+    [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: 1, head_sha: TEST_SHA, head_branch: 'main',
+      path: TEST_WORKFLOW, event: 'workflow_dispatch', status: 'completed', conclusion: 'success',
+      display_title: `Nelyon B2 consent | approve | ${releaseId}`, actor: { id: 913 },
+      triggering_actor: { id: 913 }, repository: { full_name: TEST_REPOSITORY },
+      updated_at: '2026-12-06T11:32:00Z' }],
+    [`/actions/runs/${runId}/approvals`, [{ state: 'approved',
+      comment: `NELYON_RELEASE_V2_APPROVE ${releaseId}`,
+      user: { login: 'andressan101989', id: TEST_OWNER_ID }, environments: [environment] }]],
+    [`/actions/runs/${runId}/attempts/1/jobs`, { total_count: 1, jobs: [{ id: 9030,
+      run_id: Number(runId), run_attempt: 1, head_sha: TEST_SHA, status: 'completed', conclusion: 'success',
+      name: 'Record persistent B2 owner consent' }] }],
+    [`/git/commits/${TEST_SHA}`, { sha: TEST_SHA, tree: { sha: TEST_TREE } }],
+    [`/environments/${environment.name}`, { ...environment, can_admins_bypass: false,
+      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+      protection_rules: [{ type: 'required_reviewers', prevent_self_review: true,
+        reviewers: [{ type: 'User', reviewer: { login: 'andressan101989', id: TEST_OWNER_ID } }] }] }],
+    [`/environments/${environment.name}/deployment-branch-policies`,
+      { total_count: 1, branch_policies: [{ name: 'main', type: 'branch' }] }],
+  ]);
+  const observer = issuer.createB2AuthorityIssuanceGithubObserver({ githubToken: 'fixture-token',
+    repository: TEST_REPOSITORY, workflowPath: TEST_WORKFLOW, apiOrigin: 'https://api.github.com',
+    fetchImpl: async (url, init) => {
+      assert.equal(init.method, 'GET');
+      const key = new URL(url).pathname.slice(`/repos/${TEST_REPOSITORY}`.length);
+      return endpoints.has(key) ? jsonResponse(endpoints.get(key)) : new Response(null, { status: 404 });
+    } });
+  return Object.freeze({ materialInput,
+    approval: await observer.authenticatePersistentOwnerDecision({ materialInput, runId,
+      environmentId: String(environment.id), decision: 'approve' }) });
+}
+
+function evidenceRenewal(releaseId) {
+  return createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: TEST_SHA, approvedTreeSha: TEST_TREE,
+    repository: TEST_REPOSITORY, token: 'fixture-token',
+    backupPolicy: { required_status: 'COMPLETED', require_physical: true, max_age_seconds: 86_400 },
+    fetchImpl: async (url, init) => {
+      const secretDigest = 'c'.repeat(64);
+      if (url.pathname.endsWith('/database/backups')) return jsonResponse({ backups: [{ id: 'fixture',
+        inserted_at: new Date(Date.now() - 60_000).toISOString(), status: 'COMPLETED',
+        is_physical_backup: true }] });
+      if (url.pathname.endsWith('/secrets')) return jsonResponse([{ name: 'CALL_DISPATCH_SECRET', value: secretDigest }]);
+      assert.ok(url.pathname.endsWith('/database/query'));
+      const nonce = Buffer.from(JSON.parse(init.body).parameters[0], 'hex');
+      const tag = createHmac('sha256', Buffer.from(secretDigest, 'hex')).update(nonce).digest('hex');
+      return new Response(JSON.stringify([{ snapshot: { schema_version: 1, complete: true, hmac_tag: tag } }]),
+        { status: 201, headers: { 'content-type': 'application/json' } });
+    } });
+}
+
+async function lockedControlFixture() {
+  const network = createLockedB2JournalTransport();
+  const { materialInput, approval } = await trustedOwnerApproval();
+  const effects = new Map();
+  const verifyEffect = async entry => effects.get(entry.stage) ?? null;
+  const control = issuer.createB2ReleaseConsentControl(network.makeStore(), { verifyEffect });
+  await control.record(approval);
+  const { releaseId } = issuer.computeB2ReleaseMaterialScope(materialInput);
+  return { network, materialInput, approval, effects, verifyEffect, control,
+    renewal: evidenceRenewal(releaseId) };
+}
+
+function stageInput(stage, runId, expectedPostStateSha256) {
+  return { stage, runId, runAttempt: 1, minimumValidityMs: 10_000, expectedPostStateSha256 };
+}
+
+async function prepareLockedMigration(fixture) {
+  let runId = 9_100;
+  for (const [stage, marker] of [['plan', '8'], ['gate', '9'], ['authority', 'a']]) {
+    const expected = marker.repeat(64);
+    await fixture.control.executeStage(fixture.approval, stageInput(stage, String(runId++), expected), fixture.renewal,
+      async () => { fixture.effects.set(stage, expected); });
+  }
+}
+
+test('locked journal blocks before an effect while indefinite retention is unavailable', async () => {
+  const fixture = await lockedControlFixture();
+  fixture.network.setLockAvailable(false);
+  let effects = 0;
+  await assert.rejects(fixture.control.executeStage(fixture.approval,
+    stageInput('plan', '9200', 'b'.repeat(64)), fixture.renewal, async () => { effects += 1; }));
+  assert.equal(effects, 0);
+  fixture.network.setLockAvailable(true);
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  assert.deepEqual((await restarted.readReleaseProgress(fixture.approval)).checkpoints, []);
+});
+
+test('completed mutation survives lock outage and a new control reconciles exact provider state without replay', async () => {
+  const fixture = await lockedControlFixture();
+  await prepareLockedMigration(fixture);
+  const expected = 'b'.repeat(64);
+  let mutations = 0;
+  await assert.rejects(fixture.control.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9201', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => {
+        mutations += 1;
+        fixture.effects.set('migrations', expected);
+        fixture.network.setLockAvailable(false);
+      });
+    }));
+  assert.equal(mutations, 1);
+  let blockedMutation = 0;
+  const blockedControl = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  await assert.rejects(blockedControl.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9202', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => { blockedMutation += 1; });
+    }));
+  assert.equal(blockedMutation, 0);
+  fixture.network.setLockAvailable(true);
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  const recovered = await restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9203', expected), fixture.renewal,
+    async () => assert.fail('verified provider state must not replay the mutation'));
+  assert.equal(recovered.status, 'VERIFIED');
+  assert.equal(mutations, 1);
+});
+
+test('divergent provider effect is rejected after lock recovery and is never replayed', async () => {
+  const fixture = await lockedControlFixture();
+  await prepareLockedMigration(fixture);
+  const expected = 'b'.repeat(64);
+  let mutations = 0;
+  await assert.rejects(fixture.control.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9301', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => {
+        mutations += 1;
+        fixture.effects.set('migrations', 'd'.repeat(64));
+        fixture.network.setLockAvailable(false);
+      });
+    }));
+  fixture.network.setLockAvailable(true);
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  await assert.rejects(restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9302', expected), fixture.renewal,
+    async () => assert.fail('a divergent provider effect must not replay')),
+  { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED' });
+  assert.equal(mutations, 1);
+  const progress = await restarted.readReleaseProgress(fixture.approval);
+  assert.equal(progress.checkpoints.at(-1).stage, 'migrations');
+  assert.equal(progress.checkpoints.at(-1).status, 'PENDING');
+  assert.notEqual(progress.checkpoints.at(-1).dispatchedAt, null);
+  await assert.rejects(restarted.executeStage(fixture.approval,
+    stageInput('function:ai-handoff', '9303', 'e'.repeat(64)), fixture.renewal,
+    async () => assert.fail('later mutation must remain fenced by divergent state')));
+});
+
+test('locked-store pre-launch failure retires the unstamped migration reservation and leaves no replay hazard', async () => {
+  const fixture = await lockedControlFixture();
+  await prepareLockedMigration(fixture);
+  const expected = 'b'.repeat(64);
+  let mutations = 0;
+  let failure;
+  await assert.rejects(fixture.control.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9401', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => { throw new Error('credential budget expired before launch'); });
+    }), error => { failure = error; return true; });
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  const progress = await restarted.readReleaseProgress(fixture.approval);
+  assert.equal(progress.checkpoints.at(-1).stage, 'authority');
+  assert.equal(progress.checkpoints.length, 3);
+  assert.match(failure.message, /credential budget expired before launch/u);
+  const completed = await restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9402', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => {
+        mutations += 1;
+        fixture.effects.set('migrations', expected);
+      });
+    });
+  assert.equal(completed.status, 'VERIFIED');
+  const replay = await restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9403', expected), fixture.renewal,
+    async () => assert.fail('verified migration must not replay'));
+  assert.equal(replay.status, 'VERIFIED');
+  assert.equal(mutations, 1);
+});

@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { inspect } from 'node:util';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
+import { validateB2JournalTransition } from '../scripts/nelyon-private-authority-issuer.mjs';
 
 const providerModule = await import('../scripts/nelyon-private-authority-provider.mjs').catch(error => {
   if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
@@ -66,6 +67,335 @@ const publisherHead = (etag = ETAG) => new Response(null, {
 const publisherGet = (bytes = BYTES, etag = ETAG) => new Response(bytes, {
   headers: { ...publisherHeaders(etag), 'content-length': String(bytes.length) },
 });
+
+test('release journal CAS uses exact readback and never repeats an ambiguous conditional write', async () => {
+  const next = Buffer.from('{"admission":"run-9011","revision":1}');
+  const requests = [];
+  let visible = null;
+  let writeId = null;
+  const store = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    requests.push([request.method, request.headers.get('if-none-match'), request.headers.get('if-match')]);
+    assert.equal(new URL(request.url).pathname,
+      '/synthetic-authority/internal/release-journal/v2/aewwdlvbwpczqyvkwvvj/production/head.json');
+    if (request.method === 'PUT') {
+      visible = Buffer.from(await request.arrayBuffer());
+      writeId = request.headers.get('x-amz-meta-nelyon-write-id');
+      throw new Error('provider committed but caller lost the response');
+    }
+    if (!visible) return new Response(null, { status: 404 });
+    return new Response(visible, { headers: { 'content-length': String(visible.length), 'content-type': 'application/json',
+      etag: ETAG, 'x-amz-meta-nelyon-content-sha256': digest(visible), 'x-amz-meta-nelyon-write-id': writeId } });
+  }));
+  assert.equal(await store.readHead(), null);
+  const created = await store.compareAndSwap(null, next);
+  assert.deepEqual(created.bytes, next);
+  assert.deepEqual(requests, [['GET', null, null], ['PUT', '*', null], ['GET', null, null]]);
+  const replacement = Buffer.from('{"admission":"run-9012","revision":2}');
+  const replaced = await store.compareAndSwap(created.etag, replacement);
+  assert.deepEqual(replaced.bytes, replacement);
+  assert.deepEqual(requests.slice(-2), [['PUT', null, ETAG], ['GET', null, null]]);
+});
+
+test('release journal cannot admit from a stale comparator or an unconfirmed write', async () => {
+  let puts = 0;
+  const conflict = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    assert.equal(request.method, 'PUT');
+    puts += 1;
+    return new Response(null, { status: 412 });
+  }));
+  assert.equal(await conflict.compareAndSwap(ETAG, BYTES), null);
+  assert.equal(puts, 1);
+  const unknown = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    if (request.method === 'PUT') { puts += 1; return new Response(null, { status: 504 }); }
+    return new Response(null, { status: 404 });
+  }));
+  await rejected(unknown.compareAndSwap(null, BYTES));
+  assert.equal(puts, 2);
+  const sameBytesDifferentWriter = providerModule.createR2B2ReleaseJournalStore(config(async request => {
+    if (request.method === 'PUT') {
+      assert.notEqual(request.headers.get('x-amz-meta-nelyon-write-id'), SHA);
+      throw new Error('lost acknowledgement');
+    }
+    return publisherGet();
+  }));
+  await rejected(sameBytesDifferentWriter.compareAndSwap(null, BYTES));
+});
+const JOURNAL_PREFIX = 'internal/release-journal/v2/aewwdlvbwpczqyvkwvvj/production/revisions/';
+const revisionKey = revision => JOURNAL_PREFIX + String(revision).padStart(16, '0') + '.json';
+function journalCanonicalBytes(value) {
+  const sorted = input => Array.isArray(input) ? input.map(sorted)
+    : input !== null && typeof input === 'object'
+      ? Object.fromEntries(Object.keys(input).sort().map(key => [key, sorted(input[key])])) : input;
+  return Buffer.from(JSON.stringify(sorted(value)) + '\n');
+}
+
+const genesisState = { schemaVersion: 2, revision: 0, consents: [] };
+const genesisEnvelope = {
+  schemaVersion: 1, revision: 0, previousSha256: null, state: genesisState, writeId: '0'.repeat(64),
+};
+const lockedGenesisBytes = journalCanonicalBytes(genesisEnvelope);
+const lockedGenesisSha256 = digest(lockedGenesisBytes);
+
+function admittedJournalState(revision, marker = '1') {
+  const materialSha256 = marker.repeat(64);
+  return { schemaVersion: 2, revision, consents: [{ releaseId: 'nelyon-b2-v2-' + materialSha256,
+    materialSha256, status: 'OPEN', reviewerId: '10', approvalSha256: 'f'.repeat(64),
+    approvalReference: { runId: '20', environmentId: '30' },
+    revocationSha256: null, revocationReference: null, checkpoints: [] }] };
+}
+
+function lockedJournalFixture({ seedGenesis = true, verifyRetention = async () => true, beforeWrite,
+  verifyTransition = (before, after) => after.revision === before.revision + 1 } = {}) {
+  const entries = new Map();
+  const puts = [];
+  const gets = [];
+  let outcome = 'acknowledged';
+  let nextListBody;
+  const etag = bytes => '"' + digest(bytes).slice(0, 32) + '"';
+  function setRevision(revision, bytes, writeId) {
+    entries.set(revisionKey(revision), { bytes: Buffer.from(bytes), writeId });
+  }
+  if (seedGenesis) setRevision(0, lockedGenesisBytes, genesisEnvelope.writeId);
+  const makeStore = (genesisSha256 = lockedGenesisSha256) => providerModule.createR2B2ReleaseJournalStore({
+    ...config(async request => {
+      const url = new URL(request.url);
+      assert.equal(url.hostname, 'a'.repeat(32) + '.r2.cloudflarestorage.com');
+      if (url.searchParams.get('list-type') === '2') {
+        assert.equal(request.method, 'GET');
+        assert.equal(url.pathname.replace(/\/$/u, ''), '/synthetic-authority');
+        assert.equal(url.searchParams.get('prefix'), JOURNAL_PREFIX);
+        assert.equal(url.searchParams.get('encoding-type'), 'url');
+        assert.equal(url.searchParams.get('max-keys'), '100');
+        const listed = [...entries].sort(([left], [right]) => left.localeCompare(right));
+        const xml = '<?xml version="1.0" encoding="UTF-8"?>' +
+          '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+          '<Name>synthetic-authority</Name><Prefix>' + encodeURIComponent(JOURNAL_PREFIX) +
+          '</Prefix><KeyCount>' + listed.length + '</KeyCount><MaxKeys>100</MaxKeys>' +
+          '<EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>' +
+          listed.map(([key, { bytes }]) => '<Contents><Key>' + encodeURIComponent(key) + '</Key>' +
+            '<LastModified>2026-12-06T00:00:00.000Z</LastModified><ETag>' + etag(bytes) + '</ETag>' +
+            '<Size>' + bytes.length + '</Size><StorageClass>STANDARD</StorageClass></Contents>').join('') +
+          '</ListBucketResult>';
+        const body = typeof nextListBody === 'function' ? nextListBody(url.searchParams) : nextListBody;
+        return new Response(body ?? xml, { headers: { 'content-type': 'application/xml' } });
+      }
+      assert.ok(url.pathname.startsWith('/synthetic-authority/' + JOURNAL_PREFIX));
+      assert.equal(url.search, '');
+      const key = url.pathname.slice('/synthetic-authority/'.length);
+      if (request.method === 'PUT') {
+        const bytes = Buffer.from(await request.arrayBuffer());
+        const writeId = request.headers.get('x-amz-meta-nelyon-write-id');
+        puts.push(key);
+        assert.equal(request.headers.get('if-none-match'), '*');
+        assert.equal(request.headers.has('if-match'), false);
+        assert.equal(request.headers.get('x-amz-meta-nelyon-content-sha256'), digest(bytes));
+        assert.equal(request.headers.get('content-type'), 'application/json');
+        assert.match(writeId, /^[a-f0-9]{64}$/u);
+        if (beforeWrite) await beforeWrite();
+        if (entries.has(key)) return new Response(null, { status: 412 });
+        if (outcome === 'lost-before-storage') throw new Error('conditional write result unavailable');
+        if (outcome === 'lost-to-another-writer') {
+          const otherWriteId = writeId === 'c'.repeat(64) ? 'd'.repeat(64) : 'c'.repeat(64);
+          entries.set(key, { bytes: journalCanonicalBytes({ ...JSON.parse(bytes), writeId: otherWriteId }),
+            writeId: otherWriteId });
+          throw new Error('another writer committed the same state');
+        }
+        entries.set(key, { bytes, writeId });
+        if (outcome === 'lost-after-storage') throw new Error('conditional write acknowledgement lost');
+        return new Response(null, { status: 200 });
+      }
+      assert.ok(['GET', 'HEAD'].includes(request.method));
+      gets.push(key);
+      const entry = entries.get(key);
+      if (!entry) return new Response(null, { status: 404 });
+      return new Response(request.method === 'HEAD' ? null : entry.bytes, { headers: {
+        'content-type': 'application/json', 'content-length': String(entry.bytes.length), etag: etag(entry.bytes),
+        'x-amz-meta-nelyon-content-sha256': digest(entry.bytes), 'x-amz-meta-nelyon-write-id': entry.writeId,
+      } });
+    }),
+    timeoutMs: 1000,
+    lockedHistory: { genesisSha256, verifyRetention, verifyTransition },
+  });
+  return { makeStore, entries, puts, gets, setRevision,
+    setOutcome: value => { outcome = value; },
+    setListResponse: body => { nextListBody = body; } };
+}
+
+test('locked journal requires provider retention and the exact pinned genesis', async () => {
+  const compliant = lockedJournalFixture();
+  const store = compliant.makeStore();
+  const head = await store.readHead();
+  assert.deepEqual(head.bytes, journalCanonicalBytes(genesisState));
+  assert.equal(head.sha256, digest(head.bytes));
+  await rejected(() => store.compareAndSwap(null, journalCanonicalBytes(genesisState)));
+  await rejected(() => compliant.makeStore('a'.repeat(64)).readHead());
+  const missing = lockedJournalFixture({ seedGenesis: false });
+  await rejected(() => missing.makeStore().readHead());
+  const unlocked = lockedJournalFixture({ verifyRetention: async () => false });
+  await rejected(() => unlocked.makeStore().readHead());
+  assert.deepEqual([compliant.puts, missing.puts, unlocked.puts], [[], [], []]);
+});
+
+test('locked journal verifies indefinite retention on the exact provider prefix', async () => {
+  const scope = { accountId: 'a'.repeat(32), bucket: 'synthetic-authority', prefix: JOURNAL_PREFIX };
+  const lock = { id: 'test-exact-prefix', enabled: true, prefix: JOURNAL_PREFIX, condition: { type: 'Indefinite' } };
+  let rules = [lock];
+  let requests = 0;
+  const verify = providerModule.createR2B2JournalRetentionVerifier({
+    accountId: scope.accountId, bucket: scope.bucket, apiToken: 'fixture-token', timeoutMs: 1000,
+    fetch: async request => {
+      requests += 1;
+      assert.equal(request.url, `https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/r2/buckets/${scope.bucket}/lock`);
+      assert.equal(request.redirect, 'error');
+      assert.equal(request.method, 'GET');
+      assert.equal(request.headers.get('authorization'), 'Bearer fixture-token');
+      return Response.json({ success: true, errors: [], messages: [], result: { rules } });
+    },
+  });
+  assert.equal(await verify(scope), true);
+  await rejected(() => verify({ ...scope, prefix: 'another-prefix/' }));
+  assert.equal(requests, 1);
+  for (const possible of [[], [{ ...lock, enabled: false }], [{ ...lock, prefix: '' }],
+    [{ ...lock, condition: { type: 'Age', maxAgeSeconds: 604800 } }]]) {
+    rules = possible;
+    await rejected(() => verify(scope));
+  }
+  assert.equal(requests, 5);
+});
+
+test('locked journal gives an immutable revision slot one conditional winner', async () => {
+  const concurrentWrites = Promise.withResolvers();
+  let awaitingWrite = 0;
+  const fixture = lockedJournalFixture({ beforeWrite: async () => {
+    if (++awaitingWrite === 2) concurrentWrites.resolve();
+    await concurrentWrites.promise;
+  } });
+  const first = fixture.makeStore();
+  const second = fixture.makeStore();
+  const old = await first.readHead();
+  const values = ['1', '2'].map(marker => journalCanonicalBytes(admittedJournalState(1, marker)));
+  const winners = await Promise.all([first, second].map((store, index) => store.compareAndSwap(old.etag, values[index])));
+  assert.equal(winners.filter(value => value !== null).length, 1);
+  const winner = winners.findIndex(value => value !== null);
+  assert.deepEqual(winners[winner].bytes, values[winner]);
+  assert.deepEqual(fixture.puts, [revisionKey(1), revisionKey(1)]);
+  const locked = fixture.entries.get(revisionKey(1));
+  assert.deepEqual(locked.bytes, journalCanonicalBytes({ schemaVersion: 1, revision: 1,
+    previousSha256: lockedGenesisSha256, state: JSON.parse(values[winner]), writeId: locked.writeId }));
+  assert.deepEqual((await fixture.makeStore().readHead()).bytes, values[winner]);
+  assert.equal(await first.compareAndSwap(old.etag, values[1 - winner]), null);
+  assert.equal(fixture.puts.length, 2);
+});
+
+test('locked journal reconciles only the same committed writer after an ambiguous reply', async () => {
+  const fixture = lockedJournalFixture();
+  const first = fixture.makeStore();
+  const genesis = await first.readHead();
+  const state = journalCanonicalBytes(admittedJournalState(1));
+  fixture.setOutcome('lost-after-storage');
+  const retained = await first.compareAndSwap(genesis.etag, state);
+  assert.deepEqual(retained.bytes, state);
+  assert.deepEqual(fixture.puts, [revisionKey(1)]);
+  assert.deepEqual((await fixture.makeStore().readHead()).bytes, state);
+  assert.ok(fixture.gets.includes(revisionKey(1)));
+
+  fixture.setOutcome('lost-before-storage');
+  await rejected(() => first.compareAndSwap(retained.etag, journalCanonicalBytes(admittedJournalState(2))));
+  assert.deepEqual(fixture.puts, [revisionKey(1), revisionKey(2)]);
+  assert.deepEqual((await fixture.makeStore().readHead()).bytes, state);
+});
+
+test('locked journal refuses to attest another writer after an ambiguous PUT', async () => {
+  const fixture = lockedJournalFixture();
+  const store = fixture.makeStore();
+  const genesis = await store.readHead();
+  const state = journalCanonicalBytes(admittedJournalState(1));
+  fixture.setOutcome('lost-to-another-writer');
+  await rejected(() => store.compareAndSwap(genesis.etag, state));
+  assert.deepEqual(fixture.puts, [revisionKey(1)]);
+  assert.deepEqual((await fixture.makeStore().readHead()).bytes, state);
+});
+
+test('locked journal verifies the transition before commitment and on recovery', async () => {
+  const fixture = lockedJournalFixture({ verifyTransition: () => false });
+  const store = fixture.makeStore();
+  const genesis = await store.readHead();
+  const state = admittedJournalState(1);
+  await rejected(() => store.compareAndSwap(genesis.etag, journalCanonicalBytes(state)));
+  assert.deepEqual(fixture.puts, []);
+  const invalid = { schemaVersion: 1, revision: 1, previousSha256: lockedGenesisSha256,
+    state, writeId: 'e'.repeat(64) };
+  fixture.setRevision(1, journalCanonicalBytes(invalid), invalid.writeId);
+  await rejected(() => fixture.makeStore().readHead());
+});
+
+test('locked journal does not reopen a revoked release at a higher revision', async () => {
+  const fixture = lockedJournalFixture({ verifyTransition: validateB2JournalTransition });
+  const store = fixture.makeStore();
+  const genesis = await store.readHead();
+  const admission = admittedJournalState(1);
+  const approved = await store.compareAndSwap(genesis.etag, journalCanonicalBytes(admission));
+  const revoked = { ...admission, revision: 2, consents: [{ ...admission.consents[0], status: 'REVOKED',
+    revocationSha256: 'e'.repeat(64), revocationReference: { runId: '21', environmentId: '30' } }] };
+  const frozen = await store.compareAndSwap(approved.etag, journalCanonicalBytes(revoked));
+  const reopened = { ...admission, revision: 3 };
+  await rejected(() => store.compareAndSwap(frozen.etag, journalCanonicalBytes(reopened)));
+  assert.deepEqual(fixture.puts, [revisionKey(1), revisionKey(2)]);
+  const forged = { schemaVersion: 1, revision: 3,
+    previousSha256: digest(fixture.entries.get(revisionKey(2)).bytes), state: reopened, writeId: 'a'.repeat(64) };
+  fixture.setRevision(3, journalCanonicalBytes(forged), forged.writeId);
+  await rejected(() => fixture.makeStore().readHead());
+});
+
+test('locked journal detects a provider view older than the confirmed revision', async () => {
+  const fixture = lockedJournalFixture();
+  const store = fixture.makeStore();
+  const before = await store.readHead();
+  await store.compareAndSwap(before.etag, journalCanonicalBytes(admittedJournalState(1)));
+  fixture.entries.delete(revisionKey(1));
+  await rejected(() => store.readHead());
+});
+
+test('locked journal requires a contiguous chain across list pages and rejects token loops', async () => {
+  const fixture = lockedJournalFixture();
+  const store = fixture.makeStore();
+  const before = await store.readHead();
+  const after = await store.compareAndSwap(before.etag, journalCanonicalBytes(admittedJournalState(1)));
+  const cursor = 'next+/1=';
+  const page = ({ revision, continuation, next }) => '<ListBucketResult>' +
+    '<Name>synthetic-authority</Name><Prefix>' + encodeURIComponent(JOURNAL_PREFIX) +
+    '</Prefix><KeyCount>1</KeyCount><MaxKeys>100</MaxKeys><EncodingType>url</EncodingType>' +
+    '<IsTruncated>' + Boolean(next) + '</IsTruncated>' +
+    (continuation ? '<ContinuationToken>' + continuation + '</ContinuationToken>' : '') +
+    (next ? '<NextContinuationToken>' + next + '</NextContinuationToken>' : '') +
+    '<Contents><Key>' + encodeURIComponent(revisionKey(revision)) + '</Key></Contents></ListBucketResult>';
+  fixture.setListResponse(params => params.get('continuation-token') === cursor
+    ? page({ revision: 1, continuation: cursor }) : page({ revision: 0, next: cursor }));
+  assert.deepEqual((await fixture.makeStore().readHead()).bytes, after.bytes);
+  fixture.setListResponse(params => params.get('continuation-token') === cursor
+    ? page({ revision: 1, continuation: cursor, next: cursor }) : page({ revision: 0, next: cursor }));
+  await rejected(() => fixture.makeStore().readHead());
+});
+
+test('locked journal refuses revision gaps, malformed listings and divergent envelopes', async () => {
+  const original = { schemaVersion: 1, revision: 1, previousSha256: lockedGenesisSha256,
+    state: admittedJournalState(1), writeId: 'b'.repeat(64) };
+  for (const [slot, envelope, encode] of [
+    [1, { ...original, previousSha256: 'c'.repeat(64) }, journalCanonicalBytes],
+    [1, original, value => Buffer.from(' ' + journalCanonicalBytes(value).toString())],
+    [1, { ...original, revision: 2 }, journalCanonicalBytes],
+    [2, { ...original, revision: 2, state: admittedJournalState(2) }, journalCanonicalBytes],
+  ]) {
+    const fixture = lockedJournalFixture();
+    fixture.setRevision(slot, encode(envelope), envelope.writeId);
+    await rejected(() => fixture.makeStore().readHead());
+    assert.deepEqual(fixture.puts, []);
+  }
+  const malformed = lockedJournalFixture();
+  malformed.setListResponse('<ListBucketResult><IsTruncated>invalid</IsTruncated>');
+  await rejected(() => malformed.makeStore().readHead());
+});
+
 function fakeReader(overrides = {}) {
   const calls = [];
   return { calls, fetch: async request => {

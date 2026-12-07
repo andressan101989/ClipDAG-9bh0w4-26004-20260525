@@ -2830,6 +2830,62 @@ test('B2 cron postcheck accepts only the exact scheduled-publication wake delta'
   const pre = snapshot([existing]);
   const post = snapshot([existing, added]);
   assert.equal(adapter.verifyCronSnapshotTransition(pre, post, transition), true);
+  const earlier = { version: '20260107053930', name: 'baseline' };
+  const deployed = { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' };
+  const beforeItems = [{ fingerprint: 'a'.repeat(64), level: 'WARN', resource_kind: 'auth' }];
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const baseline = { migration_count: 1, latest_migration: earlier.version + '_' + earlier.name,
+    evidence_digests: {
+      migrations: hash(JSON.stringify([earlier.version + '_' + earlier.name]) + '\n'),
+      cron_security: hash(canonicalJson({ complete: true, cron: adapter.projectCronBaselineItems(pre.items, true),
+        security_findings: beforeItems })),
+    } };
+  const capture = (rows, cron, predecessors = beforeItems) => ({
+    policy: { baseline, security_advisor: { exceptions: [] } }, token: 'fixture-secret', advisorBaselineItems: predecessors,
+    fetchImpl: async (url, init) => {
+      if (url.pathname.endsWith('/database/migrations')) {
+        assert.equal(init.method, 'GET');
+        return Response.json(rows);
+      }
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      assert.equal(init.method, 'POST');
+      assert.deepEqual(JSON.parse(init.body), { query: adapter.CRON_SNAPSHOT_SQL });
+      return Response.json([{ snapshot: cron }], { status: 201 });
+    },
+  });
+  const predecessor = await adapter.captureB2ReleaseMigrationPrestate(capture([earlier], pre));
+  assert.deepEqual(predecessor.cron, pre);
+  const excludedFinding = { fingerprint: 'b'.repeat(64), level: 'WARN', resource_kind: 'function' };
+  const rpcObject = { schema: 'public', name: 'fixture_reviewed_rpc', argument_types: [], identity_arguments: '' };
+  const rpcDefinition = 'CREATE FUNCTION public.fixture_reviewed_rpc() RETURNS int LANGUAGE sql AS $$select 1$$';
+  const rpcAttestation = { acl: [{ grantee: 'postgres', privilege_type: 'EXECUTE', is_grantable: false }],
+    execute: { public: false, anon: false, authenticated: true, service_role: false },
+    owner: 'postgres', search_path: ['search_path=""'], security_definer: true };
+  const exception = { advisor_fingerprint: excludedFinding.fingerprint, object: rpcObject,
+    attestation: { ...rpcAttestation, definition_sha256: hash(rpcDefinition) } };
+  const historic = capture([earlier], pre, [...beforeItems, excludedFinding]);
+  historic.policy.security_advisor.exceptions = [exception];
+  const fetchBase = historic.fetchImpl;
+  let reportedDefinition = rpcDefinition;
+  historic.fetchImpl = async (url, init) => {
+    if (init.body && JSON.parse(init.body).query === adapter.RPC_SECURITY_ATTESTATION_SQL) {
+      assert.deepEqual(JSON.parse(init.body).parameters, [JSON.stringify([{ schema: 'public',
+        name: 'fixture_reviewed_rpc', argument_types: [] }])]);
+      return Response.json([{ ...rpcObject, ...rpcAttestation, definition: reportedDefinition }], { status: 201 });
+    }
+    return fetchBase(url, init);
+  };
+  assert.deepEqual(await adapter.captureB2ReleaseMigrationPrestate(historic), predecessor);
+  reportedDefinition = 'different reviewed definition';
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(historic), /RPC_SECURITY_ATTESTATION_FAILED/u);
+  assert.equal((await adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier], pre), predecessor })).state, 'UNCHANGED');
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], post),
+    predecessor }), { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], post)));
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], pre, [])));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], pre), predecessor }));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier], post), predecessor }));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, { ...deployed, name: 'other' }], post), predecessor }));
   const mutations = [
     items => items.filter(item => item.jobid !== existing.jobid),
     items => [...items, { ...added, jobid: '20' }],
@@ -2845,6 +2901,114 @@ test('B2 cron postcheck accepts only the exact scheduled-publication wake delta'
   for (const mutate of mutations) assert.throws(() => adapter.verifyCronSnapshotTransition(
     pre, snapshot(mutate(post.items)), transition,
   ), /REMOTE_POSTCHECK_FAILED|INVALID_SNAPSHOT/);
+});
+
+test('protected B2 plan rejects drift in earlier migration names with the same count and latest row', async () => {
+  const adapter = await loadAdapter();
+  const rows = [{ version: '20261102000000', name: 'earlier' }, { version: '20261107053930', name: 'baseline' }];
+  const names = rows.map(row => row.version + '_' + row.name);
+  const baseline = { migration_count: rows.length, latest_migration: names.at(-1), evidence_digests: {
+    migrations: createHash('sha256').update(JSON.stringify(names) + '\n').digest('hex'),
+  } };
+  const capture = remoteRows => adapter.captureB2ReleaseMigrationLedger({ baseline, token: 'fixture-secret',
+    fetchImpl: async (url, init) => {
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/migrations');
+      assert.equal(init.method, 'GET');
+      return Response.json(remoteRows);
+    } });
+  assert.deepEqual((await capture(rows)).items, rows);
+  await assert.rejects(capture([{ ...rows[0], name: 'divergent' }, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
+  await assert.rejects(capture([...rows, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
+});
+
+test('V2 Finance predecessor fixes exact GENERAL evidence without retaining protected row data', async () => {
+  const adapter = await loadAdapter();
+  const controlled = structuredClone(installedPolicy);
+  const functions = new Map(controlled.finance_authority.f3_foundation.functions.map(row => [row.identity, row]));
+  for (const phase of ['f3_c2', 'f4_general', 'f5_autonomous']) {
+    for (const row of [...controlled.finance_authority[phase].function_overrides,
+      ...controlled.finance_authority[phase].function_additions]) functions.set(row.identity, row);
+  }
+  const authority = { schema_version: 1, complete: true, phase: 'f5_autonomous',
+    relations: controlled.finance_authority.f5_autonomous.relations,
+    functions: [...functions.values()].sort((left, right) => left.identity.localeCompare(right.identity)),
+    legacy_functions: controlled.finance_authority.f3_foundation.legacy_function_identities
+      .map(identity => ({ identity, sha256: sha256(identity) })),
+    legacy_relations: ['public.financial_transactions', 'public.ledger_accounts', 'public.ledger_entries']
+      .map(identity => ({ identity, sha256: sha256(identity) })) };
+  const financeAuthority = { ...authority, sha256: sha256(canonicalJson(authority)) };
+  const financePolicy = { purchase_enabled: true, subscription_enabled: true, refunds_enabled: true, platform_fee_bps: 2000 };
+  const finance = financeSnapshot({ policy: { ...financePolicy, policy_version: 'creator-premium-f4-general-v1' },
+    schema_sha256: controlled.finance_authority.f5_autonomous.schema_sha256 });
+  const authorizationId = 'f4000000-0000-4000-8000-000000000001';
+  const digest = sha256('synthetic finance evidence');
+  const generalNullFields = ['buyer_id','creator_id','buyer_account_id','creator_account_id','purchase_content_id',
+    'purchase_offer_version_id','subscription_plan_id','purchase_amount_bdag','subscription_amount_bdag',
+    'max_purchase_count','max_subscription_count','max_refund_count','max_gross_bdag','charge_expires_at','refund_expires_at'];
+  const binding = { configuration_digest: digest, approval_digest: digest, fact_sha256: digest };
+  const financeFacts = { schema_version: 1, complete: true, phase: 'f5_autonomous',
+    policy: { ...financePolicy, activation_mode: 'general', active_authorization_id: authorizationId },
+    attestations: [binding], authorizations: [{ ...binding, id: sha256(authorizationId),
+      authorization_scope: 'GENERAL', client_contract: 'creator-premium-f3-v2', status: 'OPEN', platform_fee_bps: 2000,
+      ...Object.fromEntries(generalNullFields.map(field => [field, null])) }],
+    receipts: [], periods: [], subscriptions: [], transactions: [], mandates: [], attempts: [],
+    acquisition_exposure_bdag: '0.00000000', release_movement_bdag: '0.00000000',
+    reconciliation: { purchase_binding_mismatches: 0, period_binding_mismatches: 0, orphan_premium_transactions: 0,
+      orphan_premium_ledger_entries: 0, subscriptions_without_period: 0, multiple_periods_per_relationship: 0,
+      duplicate_open_relationships: 0 } };
+  controlled.baseline.evidence_digests.finance = sha256(canonicalJson(
+    adapter.projectProductionBaselineFinance(finance, controlled.baseline.latest_migration)));
+  const releaseId = 'nelyon-b2-v2-' + 'e'.repeat(64);
+  const input = { policy: controlled, releaseId, runId: '719', ledgerSha256: '8'.repeat(64), finance, financeAuthority, financeFacts };
+  const verified = adapter.projectB2ReleaseFinancePrestate(input);
+  assert.equal(verified.authoritySha256, financeAuthority.sha256);
+  assert.equal(verified.ledgerSha256, input.ledgerSha256);
+  assert.equal(verified.releaseMovementBdag, '0.00000000');
+  assert.equal(verified.ledgerAccounts[0].identitySha256, sha256(finance.ledger_accounts.items[0].id));
+  assert.doesNotMatch(JSON.stringify(verified), /11111111-1111-4111-8111-111111111111|f4000000-0000-4000-8000-000000000001/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, financeFacts: { ...financeFacts, release_movement_bdag: '1.00000000' },
+  }), /FINANCE_FACTS_REJECTED/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, finance: { ...finance, policy: { ...finance.policy, policy_version: 'changed-runtime-policy' } },
+  }), /REMOTE_BASELINE_MISMATCH/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, finance: { ...finance, premium_transaction_count: 1 },
+  }), /FINANCE_FACTS_REJECTED/u);
+});
+
+test('V2 Finance predecessor queries only the reviewed ledger and read-only finance transport', async () => {
+  const adapter = await loadAdapter();
+  const controlled = structuredClone(installedPolicy);
+  const latest = { version: '20261026072512', name: 'creator_premium_f5_autonomous_subscriptions' };
+  const rows = [
+    { version: '20261025011000', name: 'creator_premium_f3_bounded_financial_activation' },
+    { version: '20261025160452', name: 'creator_premium_f3_c2_isolated_canary_governance' },
+    { version: '20261026030000', name: 'creator_premium_f4_general_bdag_activation' },
+    latest,
+  ];
+  controlled.baseline.migration_count = rows.length;
+  controlled.baseline.latest_migration = latest.version + '_' + latest.name;
+  controlled.baseline.evidence_digests.migrations = sha256(canonicalJson(rows.map(row => row.version + '_' + row.name)));
+  const releaseId = 'nelyon-b2-v2-' + 'e'.repeat(64);
+  const methods = [];
+  await assert.rejects(adapter.captureB2ReleaseFinancePrestate({ policy: controlled,
+    releaseId, runId: '719', ledgerSha256: sha256(canonicalJson(rows)), token: 'synthetic-finance-only',
+    fetchImpl: async (url, options) => {
+      methods.push(options.method);
+      assert.equal(url.origin, 'https://api.supabase.com');
+      if (options.method === 'GET') return jsonResponse(rows);
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      const body = JSON.parse(options.body);
+      if (body.query === adapter.FINANCE_SNAPSHOT_SQL) {
+        assert.deepEqual(body.parameters, [releaseId, '719']);
+        return jsonResponse([{ snapshot: financeSnapshot() }], 201);
+      }
+      assert.equal(body.query, adapter.FINANCE_AUTHORITY_SQL);
+      return jsonResponse([{ snapshot: { schema_version: 1, complete: true, relations: [], functions: [] } }], 201);
+    },
+  }), /FINANCE_AUTHORITY_MISMATCH/u);
+  assert.deepEqual(methods, ['GET', 'POST', 'POST']);
 });
 
 test('F5 post-release facts forbid retroactive enrollment and any release-window financial delta', async () => {
@@ -4540,6 +4704,60 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
       return successfulFetchWithFunctionVersion([], 35, { cron: postCron })(url, options);
     } };
   let post;
+  await t.test('migration catalog covers every reviewed database object and rejects grants drift', async () => {
+    const securityFindings = [];
+    const cron = cronSnapshot();
+    const baseline = {
+      ...p.baseline,
+      evidence_digests: {
+        ...p.baseline.evidence_digests,
+        cron_security: sha256(canonicalJson({ complete: true, cron: adapter.projectCronBaselineItems(cron.items, true),
+          security_findings: securityFindings })),
+      },
+    };
+    const ledger = await adapter.captureB2ReleaseMigrationLedger({ token: postArgs.token, fetchImpl: preFetch, baseline });
+    const predecessor = { ledgerSha256: ledger.sha256, cron, historicalAdvisorItems: securityFindings };
+    const succeededCron = { ...cron, count: cron.count + 1,
+      items: [...cron.items, { ...postCron.items[0], jobid: '999999' }] };
+    const scopeRows = [];
+    const captureScope = (url, options) => {
+      if (url.pathname.endsWith('/database/migrations')) return jsonResponse([
+        { version: '20261009021414', name: 'creator_premium_b5_creator_management_ux' },
+        { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' },
+      ]);
+      const request = JSON.parse(options.body);
+      if (request.query === adapter.CRON_SNAPSHOT_SQL) return jsonResponse([{ snapshot: succeededCron }], 201);
+      if (request.query === adapter.RPC_SECURITY_ATTESTATION_SQL) {
+        scopeRows.push(...JSON.parse(request.parameters[0]));
+      }
+      return postArgs.fetchImpl(url, options);
+    };
+    const migrationCatalog = { token: postArgs.token, fetchImpl: captureScope, predecessor, successorCatalog,
+      policy: { baseline } };
+    const progress = await adapter.captureB2ReleaseMigrationProgress(migrationCatalog);
+    assert.equal(progress.state, 'VERIFIED');
+    const catalogProof = progress.catalog;
+    const databaseRecords = successorCatalog.records.filter(record => record.kind !== 'function_inventory');
+    assert.equal(catalogProof.count, 105);
+    assert.equal(catalogProof.sha256, sha256(canonicalJson(databaseRecords)));
+    assert.deepEqual(scopeRows.map(canonicalJson).sort(), databaseMatrix.rows
+      .map(({ schema, name, argument_types }) => canonicalJson({ schema, name, argument_types })).sort());
+    for (const changed of ['missing', 'extra']) {
+      catalogMode = changed;
+      await assert.rejects(adapter.captureB2ReleaseMigrationProgress(migrationCatalog),
+        { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+    }
+    catalogMode = 'exact';
+    const changedAcl = async (url, options) => {
+      const response = await migrationCatalog.fetchImpl(url, options);
+      if (!options.body || JSON.parse(options.body).query !== adapter.B2_RELATION_ACL_SQL) return response;
+      const rows = await response.json();
+      rows[0].access.anon = !rows[0].access.anon;
+      return jsonResponse(rows, 201);
+    };
+    await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...migrationCatalog, fetchImpl: changedAcl }),
+      { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+  });
   await assert.doesNotReject(async () => { post = await adapter.captureProductionSnapshot(postArgs); }, 'positive post capture');
   assert.equal(post.authority_verification.stage, 'post_snapshot');
   assert.match(adapter.buildProductionBaselineDigests({ evidence: post, policy: p, authorityContext, requestedAt: at }).migrations, /^[0-9a-f]{64}$/);

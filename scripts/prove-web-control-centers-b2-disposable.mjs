@@ -22,6 +22,7 @@ import {
   B2_DATABASE_FUNCTION_SCOPE,
   B2_DATABASE_RELATION_SCOPE,
   B2_RELATION_ACL_SQL,
+  reviewedB2DatabaseFunctionRequests,
   RPC_SECURITY_ATTESTATION_SQL,
 } from './nelyon-production-snapshot-adapter.mjs';
 
@@ -515,15 +516,7 @@ function runB2PostgresQueryProof() {
       join pg_catalog.pg_class index_class on index_class.oid=i.indexrelid
       where n.nspname||'.'||relation_class.relname=any(array[${relationArray}]::text[])) expected`,
   }[kind]));
-  const scopeRequest = B2_DATABASE_FUNCTION_SCOPE.map(identity => {
-    const match = /^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\((.*)\)$/.exec(identity);
-    q(match, `function scope identity is parseable: ${identity}`);
-    const argument_types = match[3] === '' ? [] : match[3].split(',').map(type => ({
-      timestampwithouttimezone: 'timestamp without time zone',
-      timestampwithtimezone: 'timestamp with time zone',
-    })[type] ?? type);
-    return { schema: match[1], name: match[2], argument_types };
-  });
+  const scopeRequest = reviewedB2DatabaseFunctionRequests();
 
   sql(`insert into cron.job(jobname,schedule,command,database,username,active)
       values('synthetic-publication-query-proof','* * * * *','select 1',current_database(),current_user,false)`);
@@ -864,7 +857,30 @@ try {
   const b1Oids=scalar("select string_agg(p.oid::text,',') from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public'");
   const b1Catalog=scalar("select md5(string_agg(concat_ws('|',p.oid,p.proowner,p.proacl,p.provolatile,p.prosecdef,p.proconfig,pg_get_function_arguments(p.oid),pg_get_function_result(p.oid)),'' order by p.oid)) from pg_proc p where p.oid in ("+b1Oids+")");
   sql(read('tests/fixtures/web-control-centers-b2-cron-stubs.sql'));
-  sql(read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql'));
+  const b2Migration = read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql');
+  if (process.argv.includes('--release-v2-recovery-proof')) {
+    assert.ok(dockerMode && process.argv.includes('--authority-evidence'), 'recovery proof requires reviewed Docker');
+    const { execFileSync } = await import('node:child_process');
+    const { prepareB2ReleaseMaterialScope, B2_AUTHORITY_INTEGRATION_BASE_SHA } = await import('./nelyon-private-authority-issuer.mjs');
+    const { proveB2V2DisposableRecovery } = await import('../tests/fixtures/nelyonB2V2DisposableRecovery.mjs');
+    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', env: inheritedEnvironment }).trim();
+    const material = prepareB2ReleaseMaterialScope({ repositoryRoot: repo, approvedSha: git('rev-parse', 'HEAD'),
+      approvedTreeSha: git('rev-parse', 'HEAD^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+    sql('create schema supabase_migrations; create table supabase_migrations.schema_migrations (version text primary key)');
+    const recovery = await proveB2V2DisposableRecovery({ material, scratch, read,
+      docker: args => host(dockerBin, args, undefined, false, 180_000),
+      applyMigration: () => {
+        sql(b2Migration);
+        sql("insert into supabase_migrations.schema_migrations values ('20261108061946')");
+      },
+      readMigration: () => scalar(`select to_regclass('private.publication_schedules') is not null
+        and (select count(*) from supabase_migrations.schema_migrations where version = '20261108061946') = 1
+        and (select count(*) from cron.job where jobname = 'process-scheduled-publications-b2'
+          and active and schedule = '* * * * *' and command = 'select public.wake_scheduled_publications_b2_v1()') = 1`) === 't' });
+    console.log('B2_V2_DISPOSABLE_RECOVERY ' + JSON.stringify(recovery));
+  } else {
+    sql(b2Migration);
+  }
   runB2PostgresQueryProof();
   if (!process.argv.includes('--source-parity-proof')) {
   const service=source=>sql(`begin;set local role service_role;${source};commit;`);
