@@ -252,19 +252,27 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
   packagedEdge = compilePackage({ read, docker, scratch });
   const packageSha256 = sha256(packagedEdge.packageBytes);
   const edge = input('function:ai-handoff', packageSha256, '99907');
+  let edgeWrites = 0;
   await assert.rejects(next.executeStage(verifiedApproval, edge, restartedRenewal, async permit => {
     await next.verifyActiveDispatch(permit, restartedRenewal);
     writeFileSync(deployedPackage, packagedEdge.packageBytes, { flag: 'wx' });
-    throw new Error('disposable Edge acknowledgment lost');
-  }), /Edge acknowledgment lost/u);
-  const recoveredEdge = await open().executeStage(verifiedApproval, { ...edge, runId: '99909' }, restartedRenewal,
+    edgeWrites += 1;
+    journal.setLockAvailable(false);
+  }), /provider rejected/u);
+  await assert.rejects(open().executeStage(authenticateEvidence(ownerEvidence), { ...edge, runId: '99909' },
+    restartedRenewal, () => assert.fail('lock loss must block another Edge write')), /provider rejected/u);
+  journal.setLockAvailable(true);
+  const edgeRecovery = open();
+  const recoveredEdge = await edgeRecovery.executeStage(await authenticateFromJournal(edgeRecovery),
+    { ...edge, runId: '99910' }, restartedRenewal,
     () => assert.fail('the Edge package must not be written twice'));
+  assert.equal(edgeWrites, 1);
   assert.equal(recoveredEdge.status, 'VERIFIED');
   assert.equal(Object.isFrozen(recoveredEdge), true);
   assert.match(recoveredEdge.providerReceiptSha256, /^[0-9a-f]{64}$/u);
   assert.equal(githubReads, initialGithubReads, 'cold recovery must use signed journal evidence without GitHub history');
   assert.equal(freshBackupReads, 2, 'expired evidence was renewed without another review');
-  return { releaseId, applies, approvals: 1, freshBackupReads, packageSha256,
+  return { releaseId, applies, edgeWrites, approvals: 1, freshBackupReads, packageSha256,
     providerReceiptSha256: recoveredEdge.providerReceiptSha256, ownerEvidenceSha256,
     journalRevisions: journal.entries.size, hostedVersionObserved: false };
 }

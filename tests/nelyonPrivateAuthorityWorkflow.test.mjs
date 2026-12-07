@@ -319,6 +319,7 @@ test('provider configuration is step-scoped only to closed private runtime invoc
     'NELYON_PRIVATE_AUTHORITY_DESCRIPTOR_SHA256',
     'NELYON_PRIVATE_AUTHORITY_SHA256',
     'NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN',
+    'NELYON_RELEASE_OWNER_EVIDENCE_SIGNER',
   ];
   const plan = workflowJob(text, 'plan');
   assert.doesNotMatch(plan, new RegExp(reserved.join('|')));
@@ -331,7 +332,7 @@ test('provider configuration is step-scoped only to closed private runtime invoc
       const after = text.indexOf('\n      - name: ', before + 1);
       const owningStep = text.slice(before, after === -1 ? text.length : after);
       if (owningStep.startsWith('      - name: Authenticate and record completed B2 review')) {
-        assert.match(owningStep, /authenticatePersistentOwnerDecision[\s\S]*createProtectedB2JournalStore[\s\S]*control\.record\(review\)/u);
+        assert.match(owningStep, /await observer\.authenticatePersistentOwnerDecision[\s\S]*signB2PersistentOwnerDecision\(review,[\s\S]*authenticateArchivedB2PersistentOwnerDecision\([\s\S]*createProtectedB2JournalStore[\s\S]*control\.record\(attested, evidence\)/u);
         assert.doesNotMatch(owningStep, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|executeB2ProtectedMutation|\bauthority-issue\b/u);
       } else {
         assert.match(owningStep, /- name: (?:Verify exact B2 migration plan with persistent consent|Verify protected R2 runtime access|Issue exact immutable B2 private authority|Resolve protected private authority|Revalidate protected release|Preflight protected release|Stage exact protected B2 recovery source|Verify B2 Admin recovery gate)/);
