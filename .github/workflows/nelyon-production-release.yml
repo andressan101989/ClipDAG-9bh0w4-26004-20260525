@@ -28,6 +28,8 @@ on:
           - release_v2_plan
           - release_v2_gate
           - release_v2_authority
+          - release_v2_migrations
+          - release_v2_functions
           - r2_access_probe
           - authority_observe
           - authority_issue
@@ -77,10 +79,10 @@ env:
 
 jobs:
   release-v2-consent:
-    name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || inputs.mode == 'release_v2_authority' && 'Prepare B2 technical authority with persistent consent' || 'Register protected B2 owner decision' }}
-    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
+    name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || inputs.mode == 'release_v2_authority' && 'Prepare B2 technical authority with persistent consent' || inputs.mode == 'release_v2_migrations' && 'Apply reviewed B2 migration with persistent consent' || inputs.mode == 'release_v2_functions' && 'Deploy reviewed B2 functions with persistent consent' || 'Register protected B2 owner decision' }}
+    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.mode == 'release_v2_authority' && 25 || 10 }}
+    timeout-minutes: ${{ (inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_functions') && 25 || 10 }}
     environment: production
     concurrency:
       group: ${{ inputs.mode == 'release_v2_record' && format('nelyon-owner-decision-{0}', github.run_id) || 'nelyon-supabase-production' }}
@@ -140,6 +142,8 @@ jobs:
           INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
           OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
           NELYON_RELEASE_DISPATCHER_ID: ${{ vars.NELYON_RELEASE_DISPATCHER_ID }}
+          NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY: ${{ vars.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY }}
+          NELYON_RELEASE_OWNER_EVIDENCE_SIGNER: ${{ secrets.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER }}
           GITHUB_TOKEN: ${{ github.token }}
           NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
           NELYON_PRIVATE_AUTHORITY_R2_BUCKET: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_BUCKET }}
@@ -152,9 +156,11 @@ jobs:
           node --input-type=module <<'NODE'
           import { execFileSync } from 'node:child_process';
           import { B2_AUTHORITY_INTEGRATION_BASE_SHA, createB2ReleaseConsentControl,
-            createB2AuthorityIssuanceGithubObserver, prepareB2ReleaseMaterialScope } from './scripts/nelyon-private-authority-issuer.mjs';
+            authenticateArchivedB2PersistentOwnerDecision, createB2AuthorityIssuanceGithubObserver,
+            prepareB2ReleaseMaterialScope, signB2PersistentOwnerDecision } from './scripts/nelyon-private-authority-issuer.mjs';
           import { createProtectedB2JournalStore } from './scripts/nelyon-private-authority-cli.mjs';
-          const env = process.env;
+          const env = { ...process.env };
+          delete process.env.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER;
           const decision = new Map([['RELEASE_V2_RECORD_APPROVAL', 'approve'], ['RELEASE_V2_RECORD_REVOCATION', 'revoke']])
             .get(env.INPUT_CONFIRMATION);
           const approvedSha = env.INPUT_MATERIAL_SHA;
@@ -171,16 +177,26 @@ jobs:
           const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
           const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl: fetch, githubToken: env.GITHUB_TOKEN,
             repository: env.GITHUB_REPOSITORY, workflowPath: material.scope.workflowPath, apiOrigin: 'https://api.github.com' });
-          const review = await observer.authenticatePersistentOwnerDecision({ materialInput,
+          const reviewInput = { materialInput,
             runId: env.INPUT_REVIEW_RUN, environmentId: env.OWNER_CONSENT_ENVIRONMENT_ID,
-            dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID, decision });
+            dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID, decision };
+          const review = await observer.authenticatePersistentOwnerDecision(reviewInput);
+          const evidence = signB2PersistentOwnerDecision(review, env.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER);
+          const attested = authenticateArchivedB2PersistentOwnerDecision({ ...reviewInput, bytes: evidence,
+            publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
           const control = createB2ReleaseConsentControl(createProtectedB2JournalStore({ environment: env }));
-          const row = await control.record(review);
+          const row = await control.record(attested, evidence);
           console.log(JSON.stringify({ releaseId: row.releaseId, status: row.status }));
           NODE
 
+      - name: Set up pinned Supabase CLI for B2 V2 mutations
+        if: ${{ inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' }}
+        uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359
+        with:
+          version: '2.120.0'
+
       - name: Verify exact B2 migration plan with persistent consent
-        if: ${{ inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' }}
+        if: ${{ inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' }}
         shell: bash
         env:
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
@@ -189,6 +205,7 @@ jobs:
           INPUT_MODE: ${{ inputs.mode }}
           NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
           NELYON_RELEASE_DISPATCHER_ID: ${{ vars.NELYON_RELEASE_DISPATCHER_ID }}
+          NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY: ${{ vars.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY }}
           SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED: ${{ vars.SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED }}
           PROTECTED_CLOSURE: ${{ vars.NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256 }}
           NELYON_RELEASE_POLICY_SHA256: ${{ vars.NELYON_RELEASE_POLICY_SHA256 }}
@@ -200,18 +217,26 @@ jobs:
           NELYON_RELEASE_JOURNAL_GENESIS_SHA256: ${{ vars.NELYON_RELEASE_JOURNAL_GENESIS_SHA256 }}
           NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN: ${{ secrets.NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          NELYON_SUPABASE_CLI_SHA256: ${{ vars.NELYON_SUPABASE_CLI_SHA256 }}
           NELYON_B2_DOCKER_BIN: /usr/bin/docker
         run: |
           set -euo pipefail
+          case "$INPUT_MODE" in
+            release_v2_migrations|release_v2_functions) export NELYON_SUPABASE_CLI_SHIM="$(command -v supabase)" ;;
+          esac
           node --input-type=module <<'NODE'
-          import { executeProtectedB2PersistentPlan, executeProtectedB2PersistentGate, executeProtectedB2PersistentAuthority } from './scripts/nelyon-private-authority-cli.mjs';
+          import { executeProtectedB2PersistentPlan, executeProtectedB2PersistentGate, executeProtectedB2PersistentAuthority,
+            executeProtectedB2PersistentMigrations, executeProtectedB2PersistentFunctions } from './scripts/nelyon-private-authority-cli.mjs';
           const execute = new Map([['release_v2_plan', executeProtectedB2PersistentPlan],
             ['release_v2_gate', executeProtectedB2PersistentGate],
-            ['release_v2_authority', executeProtectedB2PersistentAuthority]]).get(process.env.INPUT_MODE);
+            ['release_v2_authority', executeProtectedB2PersistentAuthority],
+            ['release_v2_migrations', executeProtectedB2PersistentMigrations],
+            ['release_v2_functions', executeProtectedB2PersistentFunctions]]).get(process.env.INPUT_MODE);
           if (!execute) throw new Error('B2 readiness mode rejected');
           const result = await execute({ environment: process.env, repositoryRoot: process.cwd() });
-          console.log(JSON.stringify({ releaseId: result.releaseId, fence: result.checkpoint.fence,
-            stage: result.checkpoint.stage, checkpointSha256: result.checkpoint.expectedPostStateSha256 }));
+          console.log(JSON.stringify({ releaseId: result.releaseId, fence: result.checkpoint?.fence,
+            stage: result.checkpoint?.stage, checkpointSha256: result.checkpoint?.expectedPostStateSha256,
+            complete: result.complete }));
           NODE
 
   release-v2-material:
@@ -951,7 +976,7 @@ jobs:
 
   plan:
     name: Build immutable release plan
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && inputs.mode != 'release_v2_authority' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && inputs.mode != 'release_v2_authority' && inputs.mode != 'release_v2_migrations' && inputs.mode != 'release_v2_functions' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

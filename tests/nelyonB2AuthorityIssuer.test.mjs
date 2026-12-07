@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, sign as signRaw, verify as verifyRaw } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -177,6 +177,90 @@ test('persistent consent requires the exact protected review and remains revocab
   assert.equal(grant.runId, runId);
   assert.equal(grant.decision, 'approve');
   assert.equal(Object.hasOwn(grant, 'expiresAt'), false);
+
+  await t.test('durable Ed25519 owner evidence authenticates exact claims without the original GitHub run', async () => {
+    const signEvidence = issuerModule.signB2PersistentOwnerDecision;
+    const authenticate = issuerModule.authenticateArchivedB2PersistentOwnerDecision;
+    assert.equal(typeof signEvidence, 'function');
+    assert.equal(typeof authenticate, 'function');
+    const pair = generateKeyPairSync('ed25519');
+    const privateKeyDerBase64 = pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+    const publicKeyDerBase64 = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+    const wrongPublic = generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+    const bytes = signEvidence(authenticated, privateKeyDerBase64);
+    const options = { bytes, materialInput, dispatcherId: '913', environmentId: '713',
+      runId, decision: 'approve', publicKeyDerBase64 };
+    const archived = authenticate(options);
+    assert.deepEqual(issuerModule.readTrustedB2PersistentOwnerDecision(archived), grant);
+    assert.throws(() => signEvidence(archived, privateKeyDerBase64), { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED' });
+    assert.throws(() => signEvidence(structuredClone(authenticated), privateKeyDerBase64));
+    const document = JSON.parse(bytes);
+    assert.deepEqual(bytes, canonicalBytes(document));
+    const signedPayload = Buffer.concat([Buffer.from('nelyon:b2:persistent-owner-decision:v1\0'), canonicalBytes(document.payload)]);
+    assert.equal(verifyRaw(null, signedPayload, pair.publicKey, Buffer.from(document.signatureBase64, 'base64')), true);
+    assert.equal(verifyRaw(null, canonicalBytes(document.payload), pair.publicKey, Buffer.from(document.signatureBase64, 'base64')), false);
+    const blocked = override => assert.throws(() => authenticate({ ...options, ...override }),
+      { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED' });
+    for (const override of [{ publicKeyDerBase64: wrongPublic }, { dispatcherId: '914' },
+      { environmentId: '714' }, { runId: '9021' }, { decision: 'revoke' },
+      { materialInput: { ...materialInput, reviewedSourceSha: TREE } },
+      { materialInput: { ...materialInput, runtimeClosureSha256: 'a'.repeat(64) } },
+      { bytes: Buffer.from(JSON.stringify(document)) }, { bytes: Buffer.concat([bytes, Buffer.from('\n')]) },
+      { bytes: Buffer.alloc(16 * 1024 + 1) }, { publicKeyDerBase64: publicKeyDerBase64 + '\n' }]) blocked(override);
+    const resign = value => {
+      value.signatureBase64 = signRaw(null, Buffer.concat([
+        Buffer.from('nelyon:b2:persistent-owner-decision:v1\0'), canonicalBytes(value.payload),
+      ]), pair.privateKey).toString('base64');
+      return canonicalBytes(value);
+    };
+    for (const [key, value] of [['schemaVersion', 3], ['kind', 'other'], ['decision', 'other'],
+      ['runAttempt', 2], ['runId', 9020], ['jobId', '0'], ['dispatcherId', String(OWNER_ID)],
+      ['decisionSourceSha', TREE], ['recordedAt', '2026-02-31T00:00:00.000Z']]) {
+      const changed = structuredClone(document); changed.payload.decision[key] = value;
+      blocked({ bytes: resign(changed) });
+    }
+    for (const mutate of [
+      value => { value.payload.decision.reviewer.login = 'attacker'; },
+      value => { value.payload.decision.extra = true; },
+      value => { value.payload.scope.owner = 'attacker'; },
+      value => { value.payload.extra = true; },
+      value => { value.algorithm = 'HS256'; },
+      value => { value.extra = true; },
+      value => { value.signatureBase64 = Buffer.alloc(64).toString('base64'); },
+    ]) {
+      const changed = structuredClone(document); mutate(changed);
+      blocked({ bytes: canonicalBytes(changed) });
+      if (changed.signatureBase64 === document.signatureBase64) blocked({ bytes: resign(changed) });
+    }
+    const duplicate = bytes.toString().replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1');
+    blocked({ bytes: Buffer.from(duplicate) });
+    const malformed = Buffer.from(bytes); malformed[0] = 0xff; blocked({ bytes: malformed });
+    const ec = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    assert.throws(() => signEvidence(authenticated, ec.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64')));
+    blocked({ publicKeyDerBase64: ec.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') });
+    assert.throws(() => signEvidence(authenticated, privateKeyDerBase64 + '\n'));
+    const trailingPublic = Buffer.concat([pair.publicKey.export({ format: 'der', type: 'spki' }), Buffer.from([0])]).toString('base64');
+    blocked({ publicKeyDerBase64: trailingPublic });
+    const wrongDomain = structuredClone(document);
+    wrongDomain.signatureBase64 = signRaw(null, canonicalBytes(document.payload), pair.privateKey).toString('base64');
+    blocked({ bytes: canonicalBytes(wrongDomain) });
+    for (const key of ['reviewedSourceTreeSha', 'baselineSha', 'publicContractSha256', 'manifestSha256', 'policySha256']) {
+      blocked({ materialInput: { ...materialInput, [key]: 'a'.repeat(materialInput[key].length) } });
+    }
+    const invalidSignature = structuredClone(document); invalidSignature.signatureBase64 += '\n';
+    blocked({ bytes: canonicalBytes(invalidSignature) });
+    assert.throws(() => authenticate({ ...options, unexpected: true }));
+    assert.throws(() => authenticate({ ...options, dispatcherId: 913 }));
+
+    const revoked = await observer({ record: { ...approval, comment: 'NELYON_RELEASE_V2_REVOKE ' + releaseId },
+      decision: 'revoke', reviewSha: TREE, currentMain: '8'.repeat(40) })
+      .authenticatePersistentOwnerDecision({ ...input, decision: 'revoke' });
+    const revokeBytes = signEvidence(revoked, privateKeyDerBase64);
+    const restoredRevoke = authenticate({ ...options, bytes: revokeBytes, decision: 'revoke' });
+    assert.deepEqual(issuerModule.readTrustedB2PersistentOwnerDecision(restoredRevoke),
+      issuerModule.readTrustedB2PersistentOwnerDecision(revoked));
+    blocked({ bytes: revokeBytes });
+  });
   assert.throws(() => issuerModule.readTrustedB2PersistentOwnerDecision(structuredClone(authenticated)));
   for (const options of [{ attempt: 2 }, { reviewSha: TREE }, { canBypass: true }, { actorId: OWNER_ID },
     { record: { ...approval, comment: approval.comment.replace('APPROVE', 'REVOKE') } },
@@ -554,7 +638,7 @@ test('persistent consent requires the exact protected review and remains revocab
       }
       assert.equal(ready.applied(), 1);
     });
-    await cases.test('a verified no-launch failure retires even a claimed intent', async () => {
+    await cases.test('a preparation failure retires the still-unstamped SQL intent', async () => {
       const ready = await prepared();
       let claimed;
       await assert.rejects(executeMigrations({ ...ready.options, applyMigration: async ({ verifyMutation, dispatchApply }) => {
@@ -564,7 +648,7 @@ test('persistent consent requires the exact protected review and remains revocab
           throw new Error('credential budget expired before launch');
         }, { minimumValidityMs: 125_000 });
       } }), /credential budget expired before launch/u);
-      assert.ok(claimed.dispatchedAt);
+      assert.equal(claimed.dispatchedAt, null);
       assert.equal(ready.consent().checkpoints.at(-1).stage, 'authority');
       assert.equal(ready.applied(), 0);
       const resumed = await executeMigrations(restart(ready.options));
@@ -674,7 +758,14 @@ test('persistent consent requires the exact protected review and remains revocab
   const recoveryReference = await resumed.readReconciliationReference(materialInput);
   const recoveryApproval = await observer().authenticatePersistentOwnerDecision({ materialInput, ...recoveryReference });
   observedEffect = edge.expectedPostStateSha256;
-  assert.equal((await afterTimeout.reconcile(recoveryApproval)).status, 'VERIFIED', 'an admitted effect can be reconciled after revocation');
+  await assert.rejects(afterTimeout.reconcile(recoveryApproval), 'provider evidence must be archived before advancing');
+  const providerReceiptSha256 = 'c'.repeat(64);
+  observedEffect = { postStateSha256: edge.expectedPostStateSha256, providerReceiptSha256 };
+  const recoveredEdge = await afterTimeout.reconcile(recoveryApproval);
+  assert.equal(recoveredEdge.status, 'VERIFIED', 'an admitted effect can be reconciled after revocation');
+  assert.equal(recoveredEdge.providerReceiptSha256, providerReceiptSha256);
+  observedEffect = { ...observedEffect, providerReceiptSha256: 'd'.repeat(64) };
+  await assert.rejects(afterTimeout.reconcile(recoveryApproval, recoveredEdge), 'a verified receipt cannot be replaced');
   await assert.rejects(resumed.readReconciliationReference(materialInput));
   await assert.rejects(resumed.admit(reauthenticated, { ...baseIntent, stage: 'function:cleanup-stale-media-uploads', evidence: renewed }));
   await assert.rejects(restartedControl.readApprovalReference(materialInput));

@@ -2921,6 +2921,96 @@ test('protected B2 plan rejects drift in earlier migration names with the same c
   await assert.rejects(capture([...rows, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
 });
 
+test('V2 Finance predecessor fixes exact GENERAL evidence without retaining protected row data', async () => {
+  const adapter = await loadAdapter();
+  const controlled = structuredClone(installedPolicy);
+  const functions = new Map(controlled.finance_authority.f3_foundation.functions.map(row => [row.identity, row]));
+  for (const phase of ['f3_c2', 'f4_general', 'f5_autonomous']) {
+    for (const row of [...controlled.finance_authority[phase].function_overrides,
+      ...controlled.finance_authority[phase].function_additions]) functions.set(row.identity, row);
+  }
+  const authority = { schema_version: 1, complete: true, phase: 'f5_autonomous',
+    relations: controlled.finance_authority.f5_autonomous.relations,
+    functions: [...functions.values()].sort((left, right) => left.identity.localeCompare(right.identity)),
+    legacy_functions: controlled.finance_authority.f3_foundation.legacy_function_identities
+      .map(identity => ({ identity, sha256: sha256(identity) })),
+    legacy_relations: ['public.financial_transactions', 'public.ledger_accounts', 'public.ledger_entries']
+      .map(identity => ({ identity, sha256: sha256(identity) })) };
+  const financeAuthority = { ...authority, sha256: sha256(canonicalJson(authority)) };
+  const financePolicy = { purchase_enabled: true, subscription_enabled: true, refunds_enabled: true, platform_fee_bps: 2000 };
+  const finance = financeSnapshot({ policy: { ...financePolicy, policy_version: 'creator-premium-f4-general-v1' },
+    schema_sha256: controlled.finance_authority.f5_autonomous.schema_sha256 });
+  const authorizationId = 'f4000000-0000-4000-8000-000000000001';
+  const digest = sha256('synthetic finance evidence');
+  const generalNullFields = ['buyer_id','creator_id','buyer_account_id','creator_account_id','purchase_content_id',
+    'purchase_offer_version_id','subscription_plan_id','purchase_amount_bdag','subscription_amount_bdag',
+    'max_purchase_count','max_subscription_count','max_refund_count','max_gross_bdag','charge_expires_at','refund_expires_at'];
+  const binding = { configuration_digest: digest, approval_digest: digest, fact_sha256: digest };
+  const financeFacts = { schema_version: 1, complete: true, phase: 'f5_autonomous',
+    policy: { ...financePolicy, activation_mode: 'general', active_authorization_id: authorizationId },
+    attestations: [binding], authorizations: [{ ...binding, id: sha256(authorizationId),
+      authorization_scope: 'GENERAL', client_contract: 'creator-premium-f3-v2', status: 'OPEN', platform_fee_bps: 2000,
+      ...Object.fromEntries(generalNullFields.map(field => [field, null])) }],
+    receipts: [], periods: [], subscriptions: [], transactions: [], mandates: [], attempts: [],
+    acquisition_exposure_bdag: '0.00000000', release_movement_bdag: '0.00000000',
+    reconciliation: { purchase_binding_mismatches: 0, period_binding_mismatches: 0, orphan_premium_transactions: 0,
+      orphan_premium_ledger_entries: 0, subscriptions_without_period: 0, multiple_periods_per_relationship: 0,
+      duplicate_open_relationships: 0 } };
+  controlled.baseline.evidence_digests.finance = sha256(canonicalJson(
+    adapter.projectProductionBaselineFinance(finance, controlled.baseline.latest_migration)));
+  const releaseId = 'nelyon-b2-v2-' + 'e'.repeat(64);
+  const input = { policy: controlled, releaseId, runId: '719', ledgerSha256: '8'.repeat(64), finance, financeAuthority, financeFacts };
+  const verified = adapter.projectB2ReleaseFinancePrestate(input);
+  assert.equal(verified.authoritySha256, financeAuthority.sha256);
+  assert.equal(verified.ledgerSha256, input.ledgerSha256);
+  assert.equal(verified.releaseMovementBdag, '0.00000000');
+  assert.equal(verified.ledgerAccounts[0].identitySha256, sha256(finance.ledger_accounts.items[0].id));
+  assert.doesNotMatch(JSON.stringify(verified), /11111111-1111-4111-8111-111111111111|f4000000-0000-4000-8000-000000000001/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, financeFacts: { ...financeFacts, release_movement_bdag: '1.00000000' },
+  }), /FINANCE_FACTS_REJECTED/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, finance: { ...finance, policy: { ...finance.policy, policy_version: 'changed-runtime-policy' } },
+  }), /REMOTE_BASELINE_MISMATCH/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, finance: { ...finance, premium_transaction_count: 1 },
+  }), /FINANCE_FACTS_REJECTED/u);
+});
+
+test('V2 Finance predecessor queries only the reviewed ledger and read-only finance transport', async () => {
+  const adapter = await loadAdapter();
+  const controlled = structuredClone(installedPolicy);
+  const latest = { version: '20261026072512', name: 'creator_premium_f5_autonomous_subscriptions' };
+  const rows = [
+    { version: '20261025011000', name: 'creator_premium_f3_bounded_financial_activation' },
+    { version: '20261025160452', name: 'creator_premium_f3_c2_isolated_canary_governance' },
+    { version: '20261026030000', name: 'creator_premium_f4_general_bdag_activation' },
+    latest,
+  ];
+  controlled.baseline.migration_count = rows.length;
+  controlled.baseline.latest_migration = latest.version + '_' + latest.name;
+  controlled.baseline.evidence_digests.migrations = sha256(canonicalJson(rows.map(row => row.version + '_' + row.name)));
+  const releaseId = 'nelyon-b2-v2-' + 'e'.repeat(64);
+  const methods = [];
+  await assert.rejects(adapter.captureB2ReleaseFinancePrestate({ policy: controlled,
+    releaseId, runId: '719', ledgerSha256: sha256(canonicalJson(rows)), token: 'synthetic-finance-only',
+    fetchImpl: async (url, options) => {
+      methods.push(options.method);
+      assert.equal(url.origin, 'https://api.supabase.com');
+      if (options.method === 'GET') return jsonResponse(rows);
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      const body = JSON.parse(options.body);
+      if (body.query === adapter.FINANCE_SNAPSHOT_SQL) {
+        assert.deepEqual(body.parameters, [releaseId, '719']);
+        return jsonResponse([{ snapshot: financeSnapshot() }], 201);
+      }
+      assert.equal(body.query, adapter.FINANCE_AUTHORITY_SQL);
+      return jsonResponse([{ snapshot: { schema_version: 1, complete: true, relations: [], functions: [] } }], 201);
+    },
+  }), /FINANCE_AUTHORITY_MISMATCH/u);
+  assert.deepEqual(methods, ['GET', 'POST', 'POST']);
+});
+
 test('F5 post-release facts forbid retroactive enrollment and any release-window financial delta', async () => {
   const adapter = await loadAdapter();
   const pre = {

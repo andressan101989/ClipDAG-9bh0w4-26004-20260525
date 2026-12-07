@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { resolve } from 'node:path';
 import * as explicitConnection from '../scripts/nelyon-b2-explicit-connection.mjs';
 const {runB2ExplicitConnection} = explicitConnection;
 const ref='aewwdlvbwpczqyvkwvvj';
@@ -883,3 +884,95 @@ for(const stdout of ['not-json','x'.repeat(65537),`[{"ok":true,"echo":"${secret}
   assert.equal(pushes,0);
  });
 }
+
+test('B2 single-function launch calls the existing closed CLI exactly once', async () => {
+  const calls = [];
+  const binaryPath = resolve('fixture-binary');
+  const repositoryRoot = resolve('fixture-repository');
+  const request = { projectRef: ref, binaryPath, repositoryRoot, token, name: 'ai-handoff',
+    execute: async specification => { calls.push(specification); return { exitCode: 0 }; } };
+  const launch = explicitConnection.prepareB2FunctionLaunch(request);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await launch(), { exitCode: 0 });
+  assert.deepEqual(calls, [{ executable: binaryPath, cwd: repositoryRoot,
+    args: ['functions', 'deploy', 'ai-handoff', '--project-ref', ref, '--use-api'],
+    env: { SUPABASE_ACCESS_TOKEN: token }, shell: false, timeoutMs: 120_000, maxBuffer: 1_048_576 }]);
+  await assert.rejects(launch, { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  for (const invalid of [{ name: '../ai-handoff' }, { projectRef: 'q'.repeat(20) }, { binaryPath: 'untrusted-cli' }]) {
+    assert.throws(() => explicitConnection.prepareB2FunctionLaunch({ ...request, ...invalid }),
+      { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+  assert.equal(calls.length, 1);
+});
+
+function individualFunctionFixture() {
+  const name = 'ai-handoff';
+  const contract = { name, verify_jwt: false, source_sha256: 'a'.repeat(64), config_sha256: 'b'.repeat(64) };
+  const before = { slug: name, status: 'ACTIVE', verify_jwt: false, version: 4, ezbr_sha256: '1'.repeat(64) };
+  const collateral = { slug: 'another-reviewed-function', status: 'ACTIVE', verify_jwt: true,
+    version: 9, ezbr_sha256: '2'.repeat(64) };
+  const after = { ...before, version: 5, ezbr_sha256: '3'.repeat(64) };
+  const providerRow = { ...after, id: '01010101-0202-0303-0404-050505050505' };
+  const plan = explicitConnection.planB2FunctionStage({ beforeRows: [collateral, before], contract });
+  const proof = { name, version: 5, verifyJwt: false, sourceSha256: contract.source_sha256,
+    providerPackageSha256: after.ezbr_sha256 };
+  return { plan, contract, before, collateral, after, providerRow, proof };
+}
+
+test('B2 per-function recovery reads the exact provider version and package before issuing a receipt', async () => {
+  const { plan, contract, before, collateral, after, providerRow, proof } = individualFunctionFixture();
+  assert.equal(plan.expectedVersion, 5);
+  let fetches = 0;
+  let readbacks = 0;
+  const result = await explicitConnection.reconcileB2FunctionStage({ plan, readRows: async () => {
+    fetches += 1;
+    return fetches === 1 ? [providerRow, collateral] : [collateral, providerRow];
+  }, readback: async input => {
+    readbacks += 1;
+    assert.strictEqual(input.inventoryRow, providerRow);
+    assert.equal(input.expectedVersion, 5);
+    return proof;
+  } });
+  assert.deepEqual(result, { state: 'VERIFIED', receipt: { name: contract.name, before, after,
+    sourceSha256: contract.source_sha256, configSha256: contract.config_sha256 } });
+  assert.equal(readbacks, 1);
+  assert.equal(fetches, 2);
+});
+
+test('B2 per-function recovery keeps an unchanged provider state unresolved', async () => {
+  const { plan, before, collateral } = individualFunctionFixture();
+  const result = await explicitConnection.reconcileB2FunctionStage({ plan, readRows: async () => [before, collateral],
+    readback: async () => assert.fail('unchanged target must not produce a readback receipt') });
+  assert.deepEqual(result, { state: 'UNCHANGED' });
+});
+
+test('B2 per-function recovery rejects collateral drift and unreviewed target changes', async () => {
+  const { plan, before, collateral, after, proof } = individualFunctionFixture();
+  for (const rows of [[after], [after, { ...collateral, verify_jwt: false }], [after, collateral, collateral],
+    [after, collateral, { ...collateral, slug: 'undeclared-function' }],
+    [{ ...after, version: 6 }, collateral], [{ ...after, ezbr_sha256: before.ezbr_sha256 }, collateral]]) {
+    await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, readRows: async () => rows,
+      readback: async () => assert.fail('divergent inventory must not reach package readback') }),
+    { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+  for (const invalid of [{ version: 6 }, { providerPackageSha256: '4'.repeat(64) }, { sourceSha256: '5'.repeat(64) }]) {
+    await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, readRows: async () => [after, collateral],
+      readback: async () => ({ ...proof, ...invalid }) }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+  let requests = 0;
+  await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan,
+    readRows: async () => [after, requests++ === 0 ? collateral : { ...collateral, version: 10 }],
+    readback: async () => proof }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+});
+
+test('B2 per-function plan permits one initial worker deployment and rejects any other unplanned enrollment', () => {
+  const { before, collateral, contract } = individualFunctionFixture();
+  const worker = explicitConnection.planB2FunctionStage({ beforeRows: [before, collateral],
+    contract: { ...contract, name: 'process-scheduled-publications' } });
+  assert.equal(worker.expectedVersion, 1);
+  assert.equal(worker.before, null);
+  assert.throws(() => explicitConnection.planB2FunctionStage({ beforeRows: [collateral], contract }),
+    { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  assert.throws(() => explicitConnection.planB2FunctionStage({ beforeRows: [before, before], contract }),
+    { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+});

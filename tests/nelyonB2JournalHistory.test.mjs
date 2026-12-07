@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
 import { createProtectedB2JournalStore } from '../scripts/nelyon-private-authority-cli.mjs';
+import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
+import { createLockedB2JournalTransport } from './fixtures/nelyonB2LockedJournalTransport.mjs';
 
 const stages = ['plan', 'gate', 'authority', 'migrations', 'function:ai-handoff',
   'function:cleanup-stale-media-uploads', 'function:content-safety-scan', 'function:create-media-upload',
@@ -24,6 +28,8 @@ const checkpoint = (index = 0, status = 'PENDING') => ({
   verifiedAt: status === 'VERIFIED' ? at(index * 3 + 2) : null,
   intentId: (index + 1).toString(16).padStart(64, '0'), evidenceSha256: 'e'.repeat(64),
   expectedPostStateSha256: 'f'.repeat(64),
+  ...(status === 'VERIFIED' && stages[index].startsWith('function:')
+    ? { providerReceiptSha256: '9'.repeat(64) } : {}),
 });
 const pending = () => { const value = approved(); value.revision = 2; value.consents[0].checkpoints = [checkpoint()]; return value; };
 const dispatched = () => { const value = pending(); value.revision = 3; value.consents[0].checkpoints[0].dispatchedAt = at(1); return value; };
@@ -189,4 +195,206 @@ test('protected journal stops before reading state if retention is missing or re
   const store = createProtectedB2JournalStore({ environment, fetchImpl });
   await assert.rejects(store.readHead(), /provider rejected/u);
   assert.deepEqual(calls, [['GET', `/client/v4/accounts/${'a'.repeat(32)}/r2/buckets/nelyon-b2-release-authority-prod/lock`]]);
+});
+
+const TEST_REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
+const TEST_WORKFLOW = '.github/workflows/nelyon-production-release.yml';
+const TEST_SHA = '1'.repeat(40);
+const TEST_TREE = '2'.repeat(40);
+const TEST_OWNER_ID = 1_234_567;
+
+function jsonResponse(value) {
+  const bytes = Buffer.from(JSON.stringify(value));
+  return new Response(bytes, { status: 200, headers: { 'content-type': 'application/json',
+    'content-length': String(bytes.length) } });
+}
+
+function materialIdentityInput() {
+  return { repository: TEST_REPOSITORY, workflowPath: TEST_WORKFLOW, environment: 'production',
+    projectRef: 'aewwdlvbwpczqyvkwvvj', reviewedSourceSha: TEST_SHA, reviewedSourceTreeSha: TEST_TREE,
+    integrationBaseSha: issuer.B2_AUTHORITY_INTEGRATION_BASE_SHA, baselineSha: '3'.repeat(40),
+    publicContractSha256: '4'.repeat(64), manifestSha256: '5'.repeat(64), policySha256: '6'.repeat(64),
+    runtimeClosureSha256: '7'.repeat(64) };
+}
+
+async function trustedOwnerApproval() {
+  const materialInput = materialIdentityInput();
+  const { releaseId } = issuer.computeB2ReleaseMaterialScope(materialInput);
+  const runId = '9020';
+  const environment = { name: 'nelyon-release-owner-consent', id: 713 };
+  const endpoints = new Map([
+    ['', { full_name: TEST_REPOSITORY, owner: { login: 'andressan101989', id: TEST_OWNER_ID } }],
+    [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: 1, head_sha: TEST_SHA, head_branch: 'main',
+      path: TEST_WORKFLOW, event: 'workflow_dispatch', status: 'completed', conclusion: 'success',
+      display_title: `Nelyon B2 consent | approve | ${releaseId}`, actor: { id: 913 },
+      triggering_actor: { id: 913 }, repository: { full_name: TEST_REPOSITORY },
+      updated_at: '2026-12-06T11:32:00Z' }],
+    [`/actions/runs/${runId}/approvals`, [{ state: 'approved',
+      comment: `NELYON_RELEASE_V2_APPROVE ${releaseId}`,
+      user: { login: 'andressan101989', id: TEST_OWNER_ID }, environments: [environment] }]],
+    [`/actions/runs/${runId}/attempts/1/jobs`, { total_count: 1, jobs: [{ id: 9030,
+      run_id: Number(runId), run_attempt: 1, head_sha: TEST_SHA, status: 'completed', conclusion: 'success',
+      name: 'Record persistent B2 owner consent' }] }],
+    [`/git/commits/${TEST_SHA}`, { sha: TEST_SHA, tree: { sha: TEST_TREE } }],
+    [`/environments/${environment.name}`, { ...environment, can_admins_bypass: false,
+      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+      protection_rules: [{ type: 'required_reviewers', prevent_self_review: true,
+        reviewers: [{ type: 'User', reviewer: { login: 'andressan101989', id: TEST_OWNER_ID } }] }] }],
+    [`/environments/${environment.name}/deployment-branch-policies`,
+      { total_count: 1, branch_policies: [{ name: 'main', type: 'branch' }] }],
+  ]);
+  const observer = issuer.createB2AuthorityIssuanceGithubObserver({ githubToken: 'fixture-token',
+    repository: TEST_REPOSITORY, workflowPath: TEST_WORKFLOW, apiOrigin: 'https://api.github.com',
+    fetchImpl: async (url, init) => {
+      assert.equal(init.method, 'GET');
+      const key = new URL(url).pathname.slice(`/repos/${TEST_REPOSITORY}`.length);
+      return endpoints.has(key) ? jsonResponse(endpoints.get(key)) : new Response(null, { status: 404 });
+    } });
+  return Object.freeze({ materialInput,
+    approval: await observer.authenticatePersistentOwnerDecision({ materialInput, runId,
+      environmentId: String(environment.id), decision: 'approve' }) });
+}
+
+function evidenceRenewal(releaseId) {
+  return createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: TEST_SHA, approvedTreeSha: TEST_TREE,
+    repository: TEST_REPOSITORY, token: 'fixture-token',
+    backupPolicy: { required_status: 'COMPLETED', require_physical: true, max_age_seconds: 86_400 },
+    fetchImpl: async (url, init) => {
+      const secretDigest = 'c'.repeat(64);
+      if (url.pathname.endsWith('/database/backups')) return jsonResponse({ backups: [{ id: 'fixture',
+        inserted_at: new Date(Date.now() - 60_000).toISOString(), status: 'COMPLETED',
+        is_physical_backup: true }] });
+      if (url.pathname.endsWith('/secrets')) return jsonResponse([{ name: 'CALL_DISPATCH_SECRET', value: secretDigest }]);
+      assert.ok(url.pathname.endsWith('/database/query'));
+      const nonce = Buffer.from(JSON.parse(init.body).parameters[0], 'hex');
+      const tag = createHmac('sha256', Buffer.from(secretDigest, 'hex')).update(nonce).digest('hex');
+      return new Response(JSON.stringify([{ snapshot: { schema_version: 1, complete: true, hmac_tag: tag } }]),
+        { status: 201, headers: { 'content-type': 'application/json' } });
+    } });
+}
+
+async function lockedControlFixture() {
+  const network = createLockedB2JournalTransport();
+  const { materialInput, approval } = await trustedOwnerApproval();
+  const effects = new Map();
+  const verifyEffect = async entry => effects.get(entry.stage) ?? null;
+  const control = issuer.createB2ReleaseConsentControl(network.makeStore(), { verifyEffect });
+  await control.record(approval);
+  const { releaseId } = issuer.computeB2ReleaseMaterialScope(materialInput);
+  return { network, materialInput, approval, effects, verifyEffect, control,
+    renewal: evidenceRenewal(releaseId) };
+}
+
+function stageInput(stage, runId, expectedPostStateSha256) {
+  return { stage, runId, runAttempt: 1, minimumValidityMs: 10_000, expectedPostStateSha256 };
+}
+
+async function prepareLockedMigration(fixture) {
+  let runId = 9_100;
+  for (const [stage, marker] of [['plan', '8'], ['gate', '9'], ['authority', 'a']]) {
+    const expected = marker.repeat(64);
+    await fixture.control.executeStage(fixture.approval, stageInput(stage, String(runId++), expected), fixture.renewal,
+      async () => { fixture.effects.set(stage, expected); });
+  }
+}
+
+test('locked journal blocks before an effect while indefinite retention is unavailable', async () => {
+  const fixture = await lockedControlFixture();
+  fixture.network.setLockAvailable(false);
+  let effects = 0;
+  await assert.rejects(fixture.control.executeStage(fixture.approval,
+    stageInput('plan', '9200', 'b'.repeat(64)), fixture.renewal, async () => { effects += 1; }));
+  assert.equal(effects, 0);
+  fixture.network.setLockAvailable(true);
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  assert.deepEqual((await restarted.readReleaseProgress(fixture.approval)).checkpoints, []);
+});
+
+test('completed mutation survives lock outage and a new control reconciles exact provider state without replay', async () => {
+  const fixture = await lockedControlFixture();
+  await prepareLockedMigration(fixture);
+  const expected = 'b'.repeat(64);
+  let mutations = 0;
+  await assert.rejects(fixture.control.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9201', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => {
+        mutations += 1;
+        fixture.effects.set('migrations', expected);
+        fixture.network.setLockAvailable(false);
+      });
+    }));
+  assert.equal(mutations, 1);
+  let blockedMutation = 0;
+  const blockedControl = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  await assert.rejects(blockedControl.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9202', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => { blockedMutation += 1; });
+    }));
+  assert.equal(blockedMutation, 0);
+  fixture.network.setLockAvailable(true);
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  const recovered = await restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9203', expected), fixture.renewal,
+    async () => assert.fail('verified provider state must not replay the mutation'));
+  assert.equal(recovered.status, 'VERIFIED');
+  assert.equal(mutations, 1);
+});
+
+test('divergent provider effect is rejected after lock recovery and is never replayed', async () => {
+  const fixture = await lockedControlFixture();
+  await prepareLockedMigration(fixture);
+  const expected = 'b'.repeat(64);
+  let mutations = 0;
+  await assert.rejects(fixture.control.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9301', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => {
+        mutations += 1;
+        fixture.effects.set('migrations', 'd'.repeat(64));
+        fixture.network.setLockAvailable(false);
+      });
+    }));
+  fixture.network.setLockAvailable(true);
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  await assert.rejects(restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9302', expected), fixture.renewal,
+    async () => assert.fail('a divergent provider effect must not replay')),
+  { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED' });
+  assert.equal(mutations, 1);
+  const progress = await restarted.readReleaseProgress(fixture.approval);
+  assert.equal(progress.checkpoints.at(-1).stage, 'migrations');
+  assert.equal(progress.checkpoints.at(-1).status, 'PENDING');
+  assert.notEqual(progress.checkpoints.at(-1).dispatchedAt, null);
+  await assert.rejects(restarted.executeStage(fixture.approval,
+    stageInput('function:ai-handoff', '9303', 'e'.repeat(64)), fixture.renewal,
+    async () => assert.fail('later mutation must remain fenced by divergent state')));
+});
+
+test('locked-store pre-launch failure retires the unstamped migration reservation and leaves no replay hazard', async () => {
+  const fixture = await lockedControlFixture();
+  await prepareLockedMigration(fixture);
+  const expected = 'b'.repeat(64);
+  let mutations = 0;
+  let failure;
+  await assert.rejects(fixture.control.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9401', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => { throw new Error('credential budget expired before launch'); });
+    }), error => { failure = error; return true; });
+  const restarted = issuer.createB2ReleaseConsentControl(fixture.network.makeStore(), { verifyEffect: fixture.verifyEffect });
+  const progress = await restarted.readReleaseProgress(fixture.approval);
+  assert.equal(progress.checkpoints.at(-1).stage, 'authority');
+  assert.equal(progress.checkpoints.length, 3);
+  assert.match(failure.message, /credential budget expired before launch/u);
+  const completed = await restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9402', expected), fixture.renewal, async (_permit, dispatch) => {
+      await dispatch(async () => async () => {
+        mutations += 1;
+        fixture.effects.set('migrations', expected);
+      });
+    });
+  assert.equal(completed.status, 'VERIFIED');
+  const replay = await restarted.executeMigrationStage(fixture.approval,
+    stageInput('migrations', '9403', expected), fixture.renewal,
+    async () => assert.fail('verified migration must not replay'));
+  assert.equal(replay.status, 'VERIFIED');
+  assert.equal(mutations, 1);
 });

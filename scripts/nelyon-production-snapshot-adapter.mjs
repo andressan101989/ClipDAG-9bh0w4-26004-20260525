@@ -5209,6 +5209,23 @@ export function validateFinanceAuthority(snapshot, policy, phase) {
   return true;
 }
 
+function validateFinanceEvidenceCoverage(finance, financeAuthority, financeFacts, policy, phase) {
+  validateFinanceAuthority(financeAuthority, policy, phase);
+  validateFinanceFacts(financeFacts, phase);
+  if (finance.schema_sha256 !== effectiveFinanceAuthority(policy, phase).schema_sha256) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'finance schema differs from exact phase catalog');
+  }
+  const expectedCounts = ['f4_general', 'f5_autonomous'].includes(phase)
+    ? finance.premium_transaction_count === financeFacts.transactions.length
+      && finance.premium_bindings.purchase_receipts.count === financeFacts.receipts.length
+      && finance.premium_bindings.subscription_periods.count === financeFacts.periods.length
+    : finance.premium_transaction_count === 0
+      && Object.values(finance.premium_bindings).every(value => value.count === 0);
+  if (!expectedCounts || RECONCILIATION_KEYS.some(key => finance.reconciliation[key] !== 0)) {
+    fail('FINANCE_FACTS_REJECTED', 'finance facts, bindings, or reconciliation differ from the active authority');
+  }
+}
+
 function validateCapturedEvidence({ evidence, phase, policy, request, manifest, adapterSourceSha256, authorityContext, recoveryAuthorization, requestedAt = new Date().toISOString() }) {
   const b2 = isB2Snapshot(manifest, authorityContext);
   if (b2) requireB2Captured(evidence, phase === 'pre' ? 'pre_snapshot' : phase === 'post' ? 'post_snapshot' : 'recovery',
@@ -5420,20 +5437,7 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
       && policy.baseline.latest_migration < expectedBaselineMigration)) {
       fail('FINANCE_AUTHORITY_MISMATCH', 'migration/catalog/release phase differs');
     }
-    validateFinanceAuthority(evidence.finance_authority, policy, expectedPhase);
-    validateFinanceFacts(evidence.finance_facts, expectedPhase);
-    if (evidence.finance.schema_sha256 !== effectiveFinanceAuthority(policy, expectedPhase).schema_sha256) {
-      fail('FINANCE_AUTHORITY_MISMATCH', 'finance schema differs from exact phase catalog');
-    }
-    const expectedCounts = ['f4_general','f5_autonomous'].includes(expectedPhase)
-      ? evidence.finance.premium_transaction_count === evidence.finance_facts.transactions.length
-        && evidence.finance.premium_bindings.purchase_receipts.count === evidence.finance_facts.receipts.length
-        && evidence.finance.premium_bindings.subscription_periods.count === evidence.finance_facts.periods.length
-      : evidence.finance.premium_transaction_count === 0
-        && Object.values(evidence.finance.premium_bindings).every(value => value.count === 0);
-    if (!expectedCounts || RECONCILIATION_KEYS.some(key => evidence.finance.reconciliation[key] !== 0)) {
-      fail('FINANCE_FACTS_REJECTED', 'finance facts, bindings, or reconciliation differ from the active authority');
-    }
+    validateFinanceEvidenceCoverage(evidence.finance, evidence.finance_authority, evidence.finance_facts, policy, expectedPhase);
   }
   const phaseExceptions = advisorExceptionsForPhase(policy, manifest, phase, {
     request,
@@ -8427,6 +8431,86 @@ export async function captureProductionSnapshot(options) {
   } catch (error) { b2SnapshotReject(error); }
 }
 
+async function captureFinanceAuthorityAndFacts({ sql, financeQueries, policy, releaseId, runId,
+  validateStage = async (_category, operation) => operation() }) {
+  assertReadOnlySql(financeQueries.authority);
+  assertReadOnlySql(financeQueries.facts);
+  const financeAuthority = await validateStage('FINANCE_AUTHORITY_NORMALIZATION', async () =>
+    singleSnapshot(await sql(financeQueries.authority, null, 'finance static authority'),
+      value => normalizeFinanceAuthority(value, financeQueries.phase), 'finance static authority'));
+  const financeFacts = await validateStage('FINANCE_FACTS_NORMALIZATION', async () =>
+    singleSnapshot(await sql(financeQueries.facts, [releaseId, runId], 'finance fact envelope'),
+      value => validateFinanceFacts(value, financeQueries.phase), 'finance fact envelope'));
+  validateFinanceAuthority(financeAuthority, policy, financeQueries.phase);
+  return { financeAuthority, financeFacts };
+}
+
+function validateB2FinancePrestateIdentity({ policy, releaseId, runId, ledgerSha256 }) {
+  if (policy?.supabase?.project_ref !== PRODUCTION_PROJECT_REF
+    || typeof releaseId !== 'string' || !/^nelyon-b2-v2-[a-f0-9]{64}$/u.test(releaseId)
+    || typeof runId !== 'string' || !/^[1-9][0-9]{0,19}$/u.test(runId)
+    || typeof ledgerSha256 !== 'string' || !HASH_PATTERN.test(ledgerSha256)) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'B2 finance predecessor identity is invalid');
+  }
+}
+
+/** Produce a private checkpoint from verified inventories without retaining
+ * account identifiers, commerce amounts, or balances. This is a projection,
+ * not release authority or a substitute for live provider capture. */
+export function projectB2ReleaseFinancePrestate({ policy, releaseId, runId, ledgerSha256,
+  finance, financeAuthority, financeFacts }) {
+  validateB2FinancePrestateIdentity({ policy, releaseId, runId, ledgerSha256 });
+  const phase = 'f5_autonomous';
+  validateFinanceSnapshot(finance);
+  validateFinanceEvidenceCoverage(finance, financeAuthority, financeFacts, policy, phase);
+  const digestOf = value => sha256(canonicalJson(value));
+  const baselineFinanceSha256 = digestOf(projectProductionBaselineFinance(finance, policy.baseline.latest_migration));
+  if (baselineFinanceSha256 !== policy.baseline.evidence_digests?.finance) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 Finance differs from the owner-reviewed baseline');
+  }
+  const inventoryCommitment = ({ count, items }) => Object.freeze({ count, sha256: digestOf(items) });
+  const ledgerAccounts = finance.ledger_accounts.items.map(account => Object.freeze({
+    identitySha256: sha256(account.id), recordSha256: digestOf(account),
+  })).sort((left, right) => left.identitySha256.localeCompare(right.identitySha256));
+  return Object.freeze({
+    schemaVersion: 1, kind: 'nelyon-b2-finance-prestate', projectRef: PRODUCTION_PROJECT_REF,
+    releaseId, runId, ledgerSha256, phase, databaseTime: finance.database_time,
+    baselineFinanceSha256, schemaSha256: finance.schema_sha256, authoritySha256: financeAuthority.sha256,
+    factsSha256: digestOf(financeFacts), policySha256: digestOf(finance.policy),
+    premiumBindingsSha256: digestOf(finance.premium_bindings),
+    transactions: inventoryCommitment(finance.transactions),
+    ledgerEntries: inventoryCommitment(finance.ledger_entries),
+    ledgerAccounts: Object.freeze(ledgerAccounts), releaseMovementBdag: financeFacts.release_movement_bdag,
+  });
+}
+
+/** Collect the exact Finance predecessor before the first productive mutation. */
+export async function captureB2ReleaseFinancePrestate({ token, fetchImpl, policy, releaseId, runId, ledgerSha256 }) {
+  const identity = { policy, releaseId, runId, ledgerSha256 };
+  validateB2FinancePrestateIdentity(identity);
+  const migrations = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline: policy.baseline });
+  const financeQueries = selectFinanceSnapshotQueries(migrations);
+  if (migrations.sha256 !== ledgerSha256 || financeQueries.phase !== 'f5_autonomous') {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'B2 Finance ledger differs from the reviewed predecessor');
+  }
+  async function sql(query, parameters, label) {
+    assertReadOnlySql(query);
+    const { body } = await fixedRequest({ fetchImpl, token,
+      path: `/v1/projects/${PRODUCTION_PROJECT_REF}/database/query/read-only`,
+      method: 'POST', body: { query, ...(parameters ? { parameters } : {}) },
+      expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label });
+    return body;
+  }
+  const finance = singleSnapshot(await sql(FINANCE_SNAPSHOT_SQL, [releaseId, runId], 'finance snapshot'),
+    validateFinanceSnapshot, 'finance snapshot');
+  const details = await captureFinanceAuthorityAndFacts({ sql, financeQueries, policy, releaseId, runId });
+  const confirmed = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline: policy.baseline });
+  if (confirmed.sha256 !== ledgerSha256) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'B2 Finance ledger changed during predecessor capture');
+  }
+  return projectB2ReleaseFinancePrestate({ ...identity, finance, ...details });
+}
+
 async function captureLegacyProductionSnapshot({
   phase,
   policy,
@@ -8546,15 +8630,8 @@ async function captureLegacyProductionSnapshot({
   let financeAuthority;
   let financeFacts;
   if (requireFinanceAuthority) {
-    assertReadOnlySql(financeQueries.authority);
-    assertReadOnlySql(financeQueries.facts);
-    financeAuthority = await validateAsyncStage('FINANCE_AUTHORITY_NORMALIZATION', async () =>
-      singleSnapshot(await sql(financeQueries.authority, null, 'finance static authority'),
-        value => normalizeFinanceAuthority(value, financeQueries.phase), 'finance static authority'));
-    financeFacts = await validateAsyncStage('FINANCE_FACTS_NORMALIZATION', async () =>
-      singleSnapshot(await sql(financeQueries.facts, [identity.release_id, identity.run_id], 'finance fact envelope'),
-        value => validateFinanceFacts(value, financeQueries.phase), 'finance fact envelope'));
-    validateFinanceAuthority(financeAuthority, policy, financeQueries.phase);
+    ({ financeAuthority, financeFacts } = await captureFinanceAuthorityAndFacts({ sql, financeQueries, policy,
+      releaseId: identity.release_id, runId: identity.run_id, validateStage: validateAsyncStage }));
   }
   const storiesB1State = storiesRequirement.required
     ? await validateAsyncStage('STORIES_B1_NORMALIZATION', async () => singleSnapshot(

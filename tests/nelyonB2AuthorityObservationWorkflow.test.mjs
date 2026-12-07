@@ -80,6 +80,9 @@ test('V2 registration authenticates an already completed review and cannot enter
   const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');
   assert.ok(planBoundary > 0);
   assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
+  assert.match(registrar.slice(0, planBoundary), /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER:.*secrets\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
+  assert.match(registrar.slice(0, planBoundary), /signB2PersistentOwnerDecision\(review, env\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER\)/u);
+  assert.match(registrar.slice(0, planBoundary), /control\.record\(attested, evidence\)/u);
   assert.doesNotMatch(registrar, /deployments:\s*write|id-token:\s*write|cancel-in-progress:\s*true/u);
   assert.match(registrar, /group:.*release_v2_record.*nelyon-owner-decision.*\|\| 'nelyon-supabase-production'/u);
   assert.match(registrar, /queue:\s*max/u);
@@ -87,6 +90,8 @@ test('V2 registration authenticates an already completed review and cannot enter
     assert.match(group[1], /queue:\s*max/u);
   }
   const controlledPlan = registrar.slice(planBoundary);
+  assert.match(controlledPlan, /NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY:.*vars\.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY/u);
+  assert.doesNotMatch(controlledPlan, /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
   assert.match(controlledPlan, /inputs\.mode == 'release_v2_plan'/u);
   assert.match(controlledPlan, /executeProtectedB2PersistentPlan/u);
   assert.match(controlledPlan, /NELYON_RELEASE_DISPATCHER_ID/u);
@@ -106,6 +111,13 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(controlledPlan, /executeProtectedB2PersistentAuthority/u);
   assert.match(controlledPlan, /NELYON_B2_DOCKER_BIN: \/usr\/bin\/docker/u);
   assert.match(plan, /inputs\.mode != 'release_v2_authority'/u);
+  for (const [mode, executor] of [['migrations', 'executeProtectedB2PersistentMigrations'],
+    ['functions', 'executeProtectedB2PersistentFunctions']]) {
+    assert.ok(registrar.includes(`['release_v2_${mode}', ${executor}]`));
+    assert.ok(plan.includes(`inputs.mode != 'release_v2_${mode}'`));
+  }
+  assert.match(registrar, /supabase\/setup-cli@[a-f0-9]{40}\n\s*with:\n\s*version: '2\.120\.0'/u);
+  assert.match(controlledPlan, /NELYON_SUPABASE_CLI_SHA256:.*vars\.NELYON_SUPABASE_CLI_SHA256/u);
 });
 
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {

@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, randomBytes, sign as signEd25519, verify as verifyEd25519 } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
 import { TextDecoder, types } from 'node:util';
@@ -50,6 +50,7 @@ const OWNER_APPROVAL_READ_DELAY_MS = 250;
 const observationCapabilities = new WeakMap();
 const approvalCapabilities = new WeakMap();
 const persistentDecisionCapabilities = new WeakMap();
+const reviewedB2FunctionManifests = new WeakMap();
 const preparationCapabilities = new WeakMap();
 const issuanceCapabilities = new WeakMap();
 const issuanceDiagnostics = new WeakMap();
@@ -357,6 +358,7 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
         ['gate', 'Verify B2 admission with persistent consent'],
         ['authority', 'Prepare B2 technical authority with persistent consent'],
         ['migrations', 'Apply reviewed B2 migration with persistent consent'],
+        ['functions', 'Deploy reviewed B2 functions with persistent consent'],
       ]).get(stage);
       if (!jobName) reject();
       const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
@@ -593,19 +595,136 @@ export function readTrustedB2PersistentOwnerDecision(capability) {
   return capabilityState(persistentDecisionCapabilities, capability).decision;
 }
 
+
+const archivedPersistentDecisionCapabilities = new WeakSet();
+const OWNER_DECISION_EVIDENCE_DOMAIN = Buffer.from('nelyon:b2:persistent-owner-decision:v1\0', 'utf8');
+const OWNER_DECISION_EVIDENCE_KIND = 'nelyon-b2-persistent-owner-decision-evidence';
+const MAX_OWNER_DECISION_EVIDENCE_BYTES = 16 * 1024;
+
+function ownerDecisionEvidenceKey(value, privateKey) {
+  text(value, /^[A-Za-z0-9+/]+={0,2}$/u, 256);
+  const bytes = Buffer.from(value, 'base64');
+  try {
+    if (bytes.length === 0 || bytes.toString('base64') !== value) reject();
+    const type = privateKey ? 'pkcs8' : 'spki';
+    const key = privateKey ? createPrivateKey({ key: bytes, format: 'der', type })
+      : createPublicKey({ key: bytes, format: 'der', type });
+    if (key.asymmetricKeyType !== 'ed25519' || !key.export({ format: 'der', type }).equals(bytes)) reject();
+    return key;
+  } finally { bytes.fill(0); }
+}
+
+function validateArchivedOwnerDecision(decision, scope) {
+  exact(decision, ['schemaVersion', 'kind', 'decision', 'releaseId', 'materialSha256', 'environmentId',
+    'runId', 'runAttempt', 'jobId', 'decisionSourceSha', 'dispatcherId', 'recordedAt', 'reviewer']);
+  exact(decision.reviewer, ['login', 'id']);
+  for (const value of [decision.environmentId, decision.runId, decision.jobId, decision.dispatcherId, decision.reviewer.id]) {
+    if (typeof value !== 'string' || positiveIntegerString(value) !== value) reject();
+  }
+  const { releaseId, sha256 } = computeB2ReleaseMaterialScope(scope);
+  if (decision.schemaVersion !== 2 || decision.kind !== 'nelyon-b2-persistent-owner-decision'
+    || !['approve', 'revoke'].includes(decision.decision) || decision.releaseId !== releaseId
+    || decision.materialSha256 !== sha256 || decision.runAttempt !== 1
+    || decision.reviewer.login !== OWNER || decision.dispatcherId === decision.reviewer.id
+    || typeof decision.decisionSourceSha !== 'string' || !SHA40.test(decision.decisionSourceSha)
+    || (decision.decision === 'approve' && decision.decisionSourceSha !== scope.reviewedSourceSha)
+    || githubTime(decision.recordedAt) !== decision.recordedAt) reject();
+}
+
+function ownerDecisionMaterialInput(scope) {
+  exact(scope, ['schemaVersion', 'kind', 'owner', 'branch', 'repository', 'workflowPath', 'environment',
+    'projectRef', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'integrationBaseSha', 'baselineSha',
+    'publicContractSha256', 'manifestSha256', 'policySha256', 'runtimeClosureSha256', 'operations']);
+  const { schemaVersion, kind, owner, branch, operations, ...materialInput } = scope;
+  const computed = computeB2ReleaseMaterialScope(materialInput);
+  if (canonicalJson(scope) !== canonicalJson(computed.scope)) reject();
+  return materialInput;
+}
+
+/** Attest only facts authenticated by the live GitHub observer. Archived
+ * capabilities cannot be re-signed into a new capture provenance. No key is
+ * generated, provisioned, retained or logged by this pure boundary. */
+export function signB2PersistentOwnerDecision(capability, privateKeyDerBase64) {
+  try {
+    const state = capabilityState(persistentDecisionCapabilities, capability);
+    if (archivedPersistentDecisionCapabilities.has(capability)) reject();
+    const materialInput = ownerDecisionMaterialInput(state.scope);
+    validateArchivedOwnerDecision(state.decision, materialInput);
+    const payload = { scope: state.scope, decision: state.decision };
+    const signatureBase64 = signEd25519(null, Buffer.concat([
+      OWNER_DECISION_EVIDENCE_DOMAIN, canonicalBytes(payload),
+    ]), ownerDecisionEvidenceKey(privateKeyDerBase64, true)).toString('base64');
+    const bytes = canonicalBytes({ schemaVersion: 1, kind: OWNER_DECISION_EVIDENCE_KIND,
+      algorithm: 'Ed25519', payload, signatureBase64 });
+    if (bytes.length > MAX_OWNER_DECISION_EVIDENCE_BYTES) reject();
+    return bytes;
+  } catch { reject(); }
+}
+
+/** The caller supplies an independently pinned key and the exact expected
+ * reference. This authenticates historical claims, not current journal status,
+ * retention, live execution authority or permission to dispatch. */
+export function authenticateArchivedB2PersistentOwnerDecision(input) {
+  try {
+    exact(input, ['bytes', 'materialInput', 'dispatcherId', 'environmentId', 'runId', 'decision', 'publicKeyDerBase64']);
+    const { bytes, materialInput, dispatcherId, environmentId, runId, decision, publicKeyDerBase64 } = input;
+    if (types.isProxy(bytes) || !Buffer.isBuffer(bytes) || bytes.length < 2
+      || bytes.length > MAX_OWNER_DECISION_EVIDENCE_BYTES) reject();
+    for (const value of [dispatcherId, environmentId, runId]) {
+      if (typeof value !== 'string' || positiveIntegerString(value) !== value) reject();
+    }
+    if (!['approve', 'revoke'].includes(decision)) reject();
+    const document = parseJson(bytes);
+    exact(document, ['schemaVersion', 'kind', 'algorithm', 'payload', 'signatureBase64']);
+    exact(document.payload, ['scope', 'decision']);
+    if (!canonicalBytes(document).equals(bytes) || document.schemaVersion !== 1
+      || document.kind !== OWNER_DECISION_EVIDENCE_KIND || document.algorithm !== 'Ed25519') reject();
+    const computed = computeB2ReleaseMaterialScope(materialInput);
+    ownerDecisionMaterialInput(document.payload.scope);
+    if (canonicalJson(document.payload.scope) !== canonicalJson(computed.scope)) reject();
+    const archivedDecision = document.payload.decision;
+    validateArchivedOwnerDecision(archivedDecision, materialInput);
+    if (archivedDecision.dispatcherId !== dispatcherId || archivedDecision.environmentId !== environmentId
+      || archivedDecision.runId !== runId || archivedDecision.decision !== decision) reject();
+    text(document.signatureBase64, /^[A-Za-z0-9+/]{86}==$/u, 88);
+    const signature = Buffer.from(document.signatureBase64, 'base64');
+    if (signature.length !== 64 || signature.toString('base64') !== document.signatureBase64
+      || !verifyEd25519(null, Buffer.concat([OWNER_DECISION_EVIDENCE_DOMAIN, canonicalBytes(document.payload)]),
+        ownerDecisionEvidenceKey(publicKeyDerBase64, false), signature)) reject();
+    Object.freeze(archivedDecision.reviewer);
+    Object.freeze(archivedDecision);
+    const capability = Object.freeze({ schemaVersion: 2, result: 'AUTHENTICATED_PERSISTENT_OWNER_DECISION' });
+    archivedPersistentDecisionCapabilities.add(capability);
+    persistentDecisionCapabilities.set(capability, Object.freeze({ decision: archivedDecision, scope: computed.scope }));
+    return capability;
+  } catch { reject(); }
+}
+
 const MATERIAL_RELEASE_ID = /^nelyon-b2-v2-([0-9a-f]{64})$/u;
 const B2_READINESS_STAGES = Object.freeze(['plan', 'gate', 'authority']);
 const B2_RELEASE_STAGES = Object.freeze([...B2_READINESS_STAGES, 'migrations',
   ...B2_AUTHORITY_EDGE_FUNCTION_SCOPE.map(item => `function:${item.name}`), 'postcheck', 'baseline', 'final-plan']);
 
-function ownerDecisionReference(decision) {
-  return { runId: decision.runId, environmentId: decision.environmentId };
+function ownerDecisionReference(decision, evidence) {
+  const reference = { runId: decision.runId, environmentId: decision.environmentId };
+  if (evidence !== undefined) {
+    if (!Buffer.isBuffer(evidence) || evidence.length === 0 || evidence.length > 16 * 1024) reject();
+    reference.evidence = evidence.toString('base64');
+  }
+  return reference;
 }
 
 function validateDecisionReference(value) {
-  exact(value, ['runId', 'environmentId']);
+  const keys = ['runId', 'environmentId'];
+  if (Object.hasOwn(plain(value), 'evidence')) keys.push('evidence');
+  exact(value, keys);
   if (positiveIntegerString(value.runId) !== value.runId
     || positiveIntegerString(value.environmentId) !== value.environmentId) reject();
+  if (keys.includes('evidence')) {
+    if (typeof value.evidence !== 'string' || value.evidence.length === 0 || value.evidence.length > 21848) reject();
+    const bytes = Buffer.from(value.evidence, 'base64');
+    if (bytes.length > 16 * 1024 || bytes.toString('base64') !== value.evidence) reject();
+  }
 }
 
 function validateReleaseCheckpoints(row, revision, fences) {
@@ -614,8 +733,12 @@ function validateReleaseCheckpoints(row, revision, fences) {
   let priorFence = 0;
   let priorVerifiedAt = null;
   for (const [index, entry] of row.checkpoints.entries()) {
-    exact(entry, ['stage', 'fence', 'status', 'runId', 'runAttempt', 'enteredAt', 'verifiedAt',
-      'dispatchedAt', 'intentId', 'evidenceSha256', 'expectedPostStateSha256']);
+    const keys = ['stage', 'fence', 'status', 'runId', 'runAttempt', 'enteredAt', 'verifiedAt',
+      'dispatchedAt', 'intentId', 'evidenceSha256', 'expectedPostStateSha256'];
+    const recordsReceipt = B2_RELEASE_STAGES[index].startsWith('function:') && entry?.status === 'VERIFIED';
+    if (recordsReceipt) keys.push('providerReceiptSha256');
+    exact(entry, keys);
+    if (recordsReceipt && (typeof entry.providerReceiptSha256 !== 'string' || !HEX64.test(entry.providerReceiptSha256))) reject();
     if (entry.stage !== B2_RELEASE_STAGES[index] || !Number.isSafeInteger(entry.fence)
       || entry.fence <= priorFence || entry.fence > revision || fences.has(entry.fence)
       || positiveIntegerString(entry.runId) !== entry.runId || entry.runAttempt !== 1
@@ -777,7 +900,8 @@ export function validateB2JournalTransition(previous, next) {
       return true;
     }
     if (entry.status !== 'VERIFIED'
-      || !same(except(oldEntry, ['status', 'verifiedAt']), except(entry, ['status', 'verifiedAt']))
+      || !same(except(oldEntry, ['status', 'verifiedAt']),
+        except(entry, ['status', 'verifiedAt', 'providerReceiptSha256']))
       || current.status !== (prior.status === 'OPEN' && entries.length === B2_RELEASE_STAGES.length ? 'COMPLETED' : prior.status)) reject();
     return true;
   } catch { reject(); }
@@ -826,6 +950,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       const latest = await readApproval(capability, ['OPEN', 'REVOKED']);
       const pending = latest.row.checkpoints.at(-1);
       const ours = pending?.intentId === intentId && pending.status === 'PENDING';
+      if (ours && pending.dispatchedAt !== null) return;
       if (!ours && latest.current.etag !== originalEtag) return;
       // Either retire our positive readback or invalidate the original PUT's
       // precondition before a delayed provider commit can reserve the stage.
@@ -859,13 +984,27 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       || pending.expectedPostStateSha256 !== permit.expectedPostStateSha256) reject();
     verifyFreshB2ReleaseEvidence(evidence, { ...admission.window, minimumValidityMs: minimum, requestedAt: checkedTime() });
     admission.evidence = evidence;
+    admission.minimumValidityMs = Math.max(admission.minimumValidityMs ?? admission.window.minimumValidityMs, minimum);
   }
-  async function executeStage(capability, input, renewal, { effect, prepareReadinessReceipt, prepareMigration }) {
+  function verifiedEffect(intent, observed) {
+    if (!intent.stage.startsWith('function:')) {
+      if (observed !== intent.expectedPostStateSha256) reject();
+      return {};
+    }
+    exact(observed, ['postStateSha256', 'providerReceiptSha256']);
+    if (observed.postStateSha256 !== intent.expectedPostStateSha256
+      || typeof observed.providerReceiptSha256 !== 'string' || !HEX64.test(observed.providerReceiptSha256)
+      || (intent.status === 'VERIFIED' && observed.providerReceiptSha256 !== intent.providerReceiptSha256)) reject();
+    return { providerReceiptSha256: observed.providerReceiptSha256 };
+  }
+  async function executeStage(capability, input, renewal, { effect, prepareReadinessReceipt, prepareProvider, providerStage }) {
     exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256']);
-    const executor = prepareMigration ?? effect;
+    const executor = prepareProvider ?? effect;
     if (!verifyEffect || typeof renewal?.current !== 'function' || typeof executor !== 'function'
       || types.isProxy(executor)
-      || (prepareMigration !== undefined && input.stage !== 'migrations')
+      || typeof input.stage !== 'string'
+      || (providerStage === 'migrations' && input.stage !== 'migrations')
+      || (providerStage === 'functions' && !input.stage.startsWith('function:'))
       || (prepareReadinessReceipt !== undefined && (!B2_READINESS_STAGES.includes(input.stage)
         || typeof prepareReadinessReceipt !== 'function' || types.isProxy(prepareReadinessReceipt)))) reject();
     const { row, scope } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
@@ -874,7 +1013,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       if (checkpoint.expectedPostStateSha256 !== input.expectedPostStateSha256) reject();
       if (checkpoint.status === 'VERIFIED') {
         const verified = Object.freeze({ releaseId: row.releaseId, ...checkpoint });
-        if (await verifyEffect(verified, scope) !== checkpoint.expectedPostStateSha256) reject();
+        verifiedEffect(verified, await verifyEffect(verified, scope));
         return verified;
       }
       if (checkpoint.dispatchedAt !== null) return control.reconcile(capability, checkpoint);
@@ -884,13 +1023,24 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     const evidence = await renewal.current(input.minimumValidityMs);
     const permit = await control.admit(capability, { ...input, evidence });
     if (prepareReadinessReceipt) await prepareReadinessReceipt(permit);
-    if (prepareMigration) {
+    if (prepareProvider) {
       let dispatch;
       let preparationEnded = false;
       try {
-        await prepareMigration(permit, prepareLaunch => {
+        await prepareProvider(permit, prepareLaunch => {
           if (preparationEnded || dispatch) reject();
-          dispatch = control.dispatch(permit, prepareLaunch, true);
+          dispatch = (async () => {
+            let launch;
+            try {
+              launch = await prepareLaunch();
+              if (typeof launch !== 'function' || types.isProxy(launch)) reject();
+            } catch (error) {
+              permits.delete(permit);
+              await discardUndispatched(capability, permit.intentId);
+              throw error;
+            }
+            return control.dispatch(permit, launch);
+          })();
           return dispatch;
         });
       } finally {
@@ -952,38 +1102,25 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     verifyActiveDispatch(permit, renewal, minimumValidityMs) {
       return verifyLivePermit(activeDispatches, permit, renewal, minimumValidityMs);
     },
-    async dispatch(permit, effect, prepareLaunch = false) {
+    async dispatch(permit, effect) {
       const admission = permits.get(permit);
-      if (!admission || typeof effect !== 'function' || types.isProxy(effect)
-        || typeof prepareLaunch !== 'boolean' || (prepareLaunch && permit.stage !== 'migrations')) reject();
+      if (!admission || typeof effect !== 'function' || types.isProxy(effect)) reject();
       permits.delete(permit);
       const { capability, evidence, window } = admission;
-      let dispatchEtag;
-      let dispatchedAt;
-      let launch;
+      const minimumValidityMs = admission.minimumValidityMs ?? window.minimumValidityMs;
+      const { current, state, row } = await readApproval(capability, ['OPEN']);
+      const pending = row.checkpoints.at(-1);
+      if (pending?.intentId !== permit.intentId || pending.fence !== permit.fence || pending.dispatchedAt !== null) reject();
+      const dispatchedAt = now();
+      if (dispatchedAt < admission.checkedAt || dispatchedAt < pending.enteredAt) reject();
+      verifyFreshB2ReleaseEvidence(evidence, { ...window, minimumValidityMs, requestedAt: dispatchedAt });
+      // Once this claim might have persisted, only provider reconciliation may advance the intent.
+      await writeRow(current, state, { ...row,
+        checkpoints: [...row.checkpoints.slice(0, -1), { ...pending, dispatchedAt, evidenceSha256: evidence.evidenceSha256 }] });
+      activeDispatches.set(permit, { ...admission, dispatchedAt, checkedAt: dispatchedAt });
       try {
-        const { current, state, row } = await readApproval(capability, ['OPEN']);
-        const pending = row.checkpoints.at(-1);
-        if (pending?.intentId !== permit.intentId || pending.fence !== permit.fence || pending.dispatchedAt !== null) reject();
-        dispatchedAt = now();
-        if (dispatchedAt < admission.checkedAt || dispatchedAt < pending.enteredAt) reject();
-        verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: dispatchedAt });
-        dispatchEtag = current.etag;
-        await writeRow(current, state, { ...row,
-          checkpoints: [...row.checkpoints.slice(0, -1), { ...pending, dispatchedAt, evidenceSha256: evidence.evidenceSha256 }] });
-        verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: now() });
-        activeDispatches.set(permit, { capability, dispatchedAt, window, checkedAt: dispatchedAt });
-        launch = prepareLaunch ? await effect(permit) : () => effect(permit);
-        if (typeof launch !== 'function' || types.isProxy(launch)) reject();
-      } catch (error) {
-        // The SQL launcher has not been called, even if the dispatch write succeeded.
-        activeDispatches.delete(permit);
-        await discardUndispatched(capability, permit.intentId, dispatchEtag);
-        throw error;
-      }
-      // A lost outcome after the conditional claim can only be reconciled from provider state.
-      try {
-        return await launch();
+        await verifyLivePermit(activeDispatches, permit, { current: () => evidence }, minimumValidityMs);
+        return await effect(permit);
       } finally {
         activeDispatches.delete(permit);
       }
@@ -1001,7 +1138,10 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       return executeStage(capability, input, renewal, { effect, prepareReadinessReceipt });
     },
     executeMigrationStage(capability, input, renewal, prepareMigration) {
-      return executeStage(capability, input, renewal, { prepareMigration });
+      return executeStage(capability, input, renewal, { prepareProvider: prepareMigration, providerStage: 'migrations' });
+    },
+    executeFunctionStage(capability, input, renewal, prepareFunction) {
+      return executeStage(capability, input, renewal, { prepareProvider: prepareFunction, providerStage: 'functions' });
     },
     async reconcile(capability, expected = null) {
       if (!verifyEffect) reject();
@@ -1013,22 +1153,23 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       if (!last) return null;
       const entry = Object.freeze({ releaseId: row.releaseId, ...last });
       if (last.status === 'VERIFIED') {
-        if (expected !== null && await verifyEffect(entry, scope) !== last.expectedPostStateSha256) reject();
+        if (expected !== null) verifiedEffect(entry, await verifyEffect(entry, scope));
         return entry;
       }
       if (last.dispatchedAt === null) return entry;
       const observed = await verifyEffect(entry, scope);
       if (observed === null) return entry;
-      if (observed !== last.expectedPostStateSha256) reject();
+      const receipt = verifiedEffect(entry, observed);
       const verifiedAt = now();
       if (githubTime(verifiedAt) !== verifiedAt || verifiedAt < last.dispatchedAt) reject();
-      const verified = { ...last, status: 'VERIFIED', verifiedAt };
+      const verified = { ...last, ...receipt, status: 'VERIFIED', verifiedAt };
       const status = row.status === 'OPEN' && last.stage === B2_RELEASE_STAGES.at(-1) ? 'COMPLETED' : row.status;
       await writeRow(current, state, { ...row, status, checkpoints: [...row.checkpoints.slice(0, -1), verified] });
       return Object.freeze({ releaseId: row.releaseId, ...verified });
     },
-    async record(capability) {
+    async record(capability, evidence) {
       const decision = readTrustedB2PersistentOwnerDecision(capability);
+      const reference = ownerDecisionReference(decision, evidence);
       const current = await readHead();
       const state = consentHeadState(current);
       const previous = state.consents.find(row => row.releaseId === decision.releaseId);
@@ -1036,6 +1177,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       const approval = decision.decision === 'approve';
       if (previous && previous.reviewerId !== decision.reviewer.id) reject();
       if (approval && previous?.status === 'OPEN' && previous.approvalSha256 === decisionSha256) {
+        if (canonicalJson(previous.approvalReference) !== canonicalJson(reference)) reject();
         return Object.freeze(previous);
       }
       if (!approval && ['REVOKED', 'COMPLETED'].includes(previous?.status)) return Object.freeze(previous);
@@ -1044,9 +1186,9 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       const row = { releaseId: decision.releaseId, materialSha256: decision.materialSha256,
         status: approval ? 'OPEN' : 'REVOKED', reviewerId: decision.reviewer.id,
         approvalSha256: approval ? decisionSha256 : previous?.approvalSha256 ?? null,
-        approvalReference: approval ? ownerDecisionReference(decision) : previous?.approvalReference ?? null,
+        approvalReference: approval ? reference : previous?.approvalReference ?? null,
         revocationSha256: approval ? null : decisionSha256,
-        revocationReference: approval ? null : ownerDecisionReference(decision), checkpoints: previous?.checkpoints ?? [] };
+        revocationReference: approval ? null : reference, checkpoints: previous?.checkpoints ?? [] };
       return writeRow(current, state, row);
     },
   });
@@ -1261,7 +1403,7 @@ function buildB2AuthorityMaterial(input, functionCount, allowHistorical = false)
   const manifestSha256 = digest(Buffer.from(canonicalJson(resourceManifest), 'utf8'));
   return Object.freeze({ descriptor: { ...candidate, contract, public_contract_sha256: publicContractSha256 },
     descriptorInputSha256: digest(descriptorBytes), descriptorInputState: candidate.contract.state,
-    contract, publicContractSha256, functionInventory, resourceManifest,
+    contract, publicContractSha256, functionInventory, functionContracts, resourceManifest,
     manifestSha256, policySha256, runtimeClosureSha256: closure.closure_sha256 });
 }
 
@@ -1298,7 +1440,17 @@ export function prepareB2ReleaseMaterialScope(input) {
   manifest.functions.forEach(Object.freeze);
   Object.freeze(manifest.functions);
   Object.freeze(manifest.cron);
-  return Object.freeze({ ...identity, manifest: Object.freeze(manifest) });
+  const prepared = Object.freeze({ ...identity, manifest: Object.freeze(manifest) });
+  reviewedB2FunctionManifests.set(prepared, {
+    baseline: { sha: contract.baseline_sha }, delta: { files: contract.productive_changes },
+    resources: { functions: manifest.functions.map(row => row.name), function_contracts: material.functionContracts },
+  });
+  return prepared;
+}
+
+/** The public approval stays concise; the executor uses the Git-built contract. */
+export function readReviewedB2FunctionManifest(material) {
+  return structuredClone(capabilityState(reviewedB2FunctionManifests, material));
 }
 
 function reviewedSecurityEvidence(prepared, observedAdvisor, proofs) {

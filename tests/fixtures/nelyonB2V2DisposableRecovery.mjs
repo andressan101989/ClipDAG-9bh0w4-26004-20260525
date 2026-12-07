@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
-import { createB2AuthorityIssuanceGithubObserver, createB2ReleaseConsentControl } from '../../scripts/nelyon-private-authority-issuer.mjs';
+import { authenticateArchivedB2PersistentOwnerDecision, createB2AuthorityIssuanceGithubObserver,
+  createB2ReleaseConsentControl, signB2PersistentOwnerDecision } from '../../scripts/nelyon-private-authority-issuer.mjs';
 import { captureReviewedB2FunctionReadback, createB2ReleaseEvidenceRenewal } from '../../scripts/nelyon-production-snapshot-adapter.mjs';
 import { canonicalJson } from '../../scripts/nelyon-production-release.mjs';
 import { runB2ExplicitConnection } from '../../scripts/nelyon-b2-explicit-connection.mjs';
+import { createLockedB2JournalTransport } from './nelyonB2LockedJournalTransport.mjs';
 
 const runtime = 'supabase/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -70,6 +72,7 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
   const reviewRun = '99901';
   const environmentId = '99902';
   const reviewer = { login: owner, id: 99903 };
+  const dispatcherId = '99904';
   const environment = { name: 'nelyon-release-owner-consent', id: Number(environmentId) };
   const completed = { status: 'completed', conclusion: 'success', head_sha: scope.reviewedSourceSha, run_attempt: 1 };
   const apiResponses = new Map([
@@ -80,7 +83,8 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
     ['/environments/' + environment.name + '/deployment-branch-policies',
       { total_count: 1, branch_policies: [{ name: 'main', type: 'branch' }] }],
     ['/actions/runs/' + reviewRun, { ...completed, id: Number(reviewRun), event: 'workflow_dispatch', head_branch: 'main',
-      path: scope.workflowPath, repository: { full_name: scope.repository }, actor: { id: 99904 }, triggering_actor: { id: 99904 },
+      path: scope.workflowPath, repository: { full_name: scope.repository }, actor: { id: Number(dispatcherId) },
+      triggering_actor: { id: Number(dispatcherId) },
       display_title: 'Nelyon B2 consent | approve | ' + releaseId, updated_at: '2026-12-01T04:00:00Z' }],
     ['/actions/runs/' + reviewRun + '/attempts/1/jobs', { total_count: 1, jobs: [
       { ...completed, id: 99905, run_id: Number(reviewRun), name: 'Record persistent B2 owner consent' }] }],
@@ -88,25 +92,29 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
       comment: 'NELYON_RELEASE_V2_APPROVE ' + releaseId }]],
     ['/git/commits/' + scope.reviewedSourceSha, { sha: scope.reviewedSourceSha, tree: { sha: scope.reviewedSourceTreeSha } }],
   ]);
+  let githubAvailable = true;
+  let githubReads = 0;
   const observer = createB2AuthorityIssuanceGithubObserver({ repository: scope.repository, workflowPath: scope.workflowPath,
     apiOrigin: 'https://api.github.com', githubToken: 'disposable-only', fetchImpl: async (url, init) => {
+      assert.equal(githubAvailable, true, 'cold recovery must not re-read the historical GitHub run');
+      githubReads += 1;
       assert.equal(init.method, 'GET');
       const value = apiResponses.get(new URL(url).pathname.slice(('/repos/' + scope.repository).length));
       return value === undefined ? new Response(null, { status: 404 }) : Response.json(value);
     } });
   const approval = await observer.authenticatePersistentOwnerDecision({ materialInput, runId: reviewRun,
-    environmentId, decision: 'approve' }).catch(error => { throw new Error('Disposable owner review rejected', { cause: error }); });
+    environmentId, dispatcherId, decision: 'approve' })
+    .catch(error => { throw new Error('Disposable owner review rejected', { cause: error }); });
+  const ownerPair = generateKeyPairSync('ed25519');
+  const ownerPrivateKey = ownerPair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const ownerPublicKey = ownerPair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const ownerEvidence = signB2PersistentOwnerDecision(approval, ownerPrivateKey);
+  const ownerEvidenceSha256 = sha256(ownerEvidence);
+  const initialGithubReads = githubReads;
+  githubAvailable = false;
   let time = Date.parse('2026-12-01T08:00:00.000Z');
   const now = () => new Date(time).toISOString();
-  let revision = 0;
-  const body = Buffer.from('{"consents":[],"revision":0,"schemaVersion":2}\n');
-  const entry = (bytes, etag) => ({ bytes, etag, sha256: sha256(bytes) });
-  let head = entry(body, '"' + '0'.repeat(32) + '"');
-  const store = { readHead: async () => head, compareAndSwap: async (etag, bytes) => {
-    if (etag !== head.etag) return null;
-    head = entry(bytes, '"' + (++revision).toString(16).padStart(32, '0') + '"');
-    return head;
-  } };
+  const journal = createLockedB2JournalTransport();
   let freshBackupReads = 0;
   const renewalConfig = { releaseId, approvedSha: scope.reviewedSourceSha, approvedTreeSha: scope.reviewedSourceTreeSha,
     repository: scope.repository, token: 'disposable-only', now,
@@ -158,11 +166,25 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
         return new Response(form);
       } });
     assert.equal(output.version, version);
-    return output.providerPackageSha256;
+    return { postStateSha256: output.providerPackageSha256,
+      providerReceiptSha256: sha256(canonicalJson(output)) };
   };
-  const open = () => createB2ReleaseConsentControl(store, { now, verifyEffect });
+  const open = () => createB2ReleaseConsentControl(journal.makeStore(), { now, verifyEffect });
+  const authenticateEvidence = bytes => authenticateArchivedB2PersistentOwnerDecision({
+    bytes, materialInput, dispatcherId, environmentId, runId: reviewRun, decision: 'approve',
+    publicKeyDerBase64: ownerPublicKey,
+  });
+  const authenticateFromJournal = async control => {
+    const reference = await control.readApprovalReference(materialInput);
+    assert.deepEqual({ runId: reference.runId, environmentId: reference.environmentId, decision: reference.decision },
+      { runId: reviewRun, environmentId, decision: 'approve' });
+    const bytes = Buffer.from(reference.evidence, 'base64');
+    assert.equal(sha256(bytes), ownerEvidenceSha256);
+    return authenticateEvidence(bytes);
+  };
   const first = open();
-  await first.record(approval).catch(error => { throw new Error('Disposable journal registration rejected', { cause: error }); });
+  await first.record(approval, ownerEvidence)
+    .catch(error => { throw new Error('Disposable journal registration rejected', { cause: error }); });
   let applies = 0;
   const input = (stage, expectedPostStateSha256, runId = '99906') =>
     ({ stage, runId, runAttempt: 1, minimumValidityMs: 30_000, expectedPostStateSha256 });
@@ -173,40 +195,59 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
       () => hashes.set(stage, digest)).catch(error => { throw new Error('Disposable ' + stage + ' rejected', { cause: error }); });
     assert.equal(checkpoint.status, 'VERIFIED');
   }
-  await assert.rejects(first.executeStage(approval, input('migrations', migrationSha), renewal, async permit => {
-    const projectRef = scope.projectRef;
-    const pooler = 'aws-0-us-east-1.pooler.supabase.com';
-    const dsn = `postgresql://postgres.${projectRef}:[YOUR-PASSWORD]@${pooler}:6543/postgres`;
-    await runB2ExplicitConnection({ phase: 'apply', projectRef, host: `db.${projectRef}.supabase.co`,
-      token: 'disposable-only', cwd: scratch, manifest: material.manifest, clock: () => time,
-      verifyContext: async () => ({ cliVersion: '2.120.0', effectiveConfigVerified: true }),
-      verifyMutation: ({ minimumValidityMs }) => first.verifyActiveDispatch(permit, renewal, minimumValidityMs),
-      request: async ({ method, url }) => {
-        if (method === 'GET' && url.endsWith('/config/database/pooler')) {
-          return [{ database_type: 'PRIMARY', db_user: `postgres.${projectRef}`, db_host: pooler,
-            db_port: 6543, db_name: 'postgres', pool_mode: 'transaction', connection_string: dsn }];
-        }
-        assert.equal(method, 'POST');
-        assert.ok(url.endsWith('/cli/login-role'));
-        return { role: 'cli_login_postgres', password: 'disposable-only-credential', ttl_seconds: 300 };
-      },
-      execute: async ({ args }) => {
-        if (args[1] === 'query') return { exitCode: 0, stdout: '[{"ok":true}]' };
-        assert.equal(args[1], 'push');
-        applies++;
-        applyMigration();
-        return { exitCode: 0, stdout: '' };
-      },
-    });
-    throw new Error('disposable runner interrupted after PostgreSQL effect');
-  }), /runner interrupted/u);
+  await assert.rejects(first.executeMigrationStage(approval, input('migrations', migrationSha), renewal,
+    async (permit, dispatch) => {
+      const projectRef = scope.projectRef;
+      const pooler = 'aws-0-us-east-1.pooler.supabase.com';
+      const dsn = `postgresql://postgres.${projectRef}:[YOUR-PASSWORD]@${pooler}:6543/postgres`;
+      const verifyMutation = async ({ minimumValidityMs }) => {
+        assert.equal(readMigration(), false, 'the disposable migration must remain unchanged before dispatch');
+        await first.verifyActiveReservation(permit, renewal, minimumValidityMs);
+      };
+      const dispatchApply = (prepareLaunch, { minimumValidityMs }) => dispatch(async () => {
+        await first.verifyActiveReservation(permit, renewal, minimumValidityMs);
+        const launch = await prepareLaunch();
+        return async () => {
+          const result = await launch();
+          journal.setLockAvailable(false);
+          return result;
+        };
+      });
+      await runB2ExplicitConnection({ phase: 'apply', projectRef, host: `db.${projectRef}.supabase.co`,
+        token: 'disposable-only', cwd: scratch, manifest: material.manifest, clock: () => time,
+        verifyContext: async () => ({ cliVersion: '2.120.0', effectiveConfigVerified: true }),
+        verifyMutation, dispatchApply,
+        request: async ({ method, url }) => {
+          if (method === 'GET' && url.endsWith('/config/database/pooler')) {
+            return [{ database_type: 'PRIMARY', db_user: `postgres.${projectRef}`, db_host: pooler,
+              db_port: 6543, db_name: 'postgres', pool_mode: 'transaction', connection_string: dsn }];
+          }
+          assert.equal(method, 'POST');
+          assert.ok(url.endsWith('/cli/login-role'));
+          return { role: 'cli_login_postgres', password: 'disposable-only-credential', ttl_seconds: 300 };
+        },
+        execute: async ({ args }) => {
+          if (args[1] === 'query') return { exitCode: 0, stdout: '[{"ok":true}]' };
+          assert.equal(args[1], 'push');
+          applies++;
+          applyMigration();
+          return { exitCode: 0, stdout: '' };
+        },
+      });
+    }), /provider rejected/u);
+  assert.equal(applies, 1);
+  let blockedMigrationLaunches = 0;
+  await assert.rejects(open().executeMigrationStage(authenticateEvidence(ownerEvidence),
+    input('migrations', migrationSha, '99907'), renewal,
+    async () => { blockedMigrationLaunches += 1; }), /provider rejected/u);
+  assert.equal(blockedMigrationLaunches, 0, 'lock loss must block before another disposable migration launch');
   time += 3 * 3_600_000;
+  journal.setLockAvailable(true);
   const next = open();
-  const reference = await next.readApprovalReference(materialInput);
-  const verifiedApproval = await observer.authenticatePersistentOwnerDecision({ materialInput, ...reference });
+  const verifiedApproval = await authenticateFromJournal(next);
   const restartedRenewal = createB2ReleaseEvidenceRenewal(renewalConfig);
-  assert.equal((await next.executeStage(verifiedApproval, input('migrations', migrationSha, '99907'),
-    restartedRenewal, () => assert.fail('the physical migration must not be replayed'))).status, 'VERIFIED');
+  assert.equal((await next.executeMigrationStage(verifiedApproval, input('migrations', migrationSha, '99908'),
+    restartedRenewal, async () => assert.fail('the physical migration must not be replayed'))).status, 'VERIFIED');
   assert.equal(applies, 1);
   packagedEdge = compilePackage({ read, docker, scratch });
   const packageSha256 = sha256(packagedEdge.packageBytes);
@@ -216,9 +257,14 @@ export async function proveB2V2DisposableRecovery({ material, applyMigration, re
     writeFileSync(deployedPackage, packagedEdge.packageBytes, { flag: 'wx' });
     throw new Error('disposable Edge acknowledgment lost');
   }), /Edge acknowledgment lost/u);
-  assert.equal((await open().executeStage(verifiedApproval, { ...edge, runId: '99908' }, restartedRenewal,
-    () => assert.fail('the Edge package must not be written twice'))).status, 'VERIFIED');
+  const recoveredEdge = await open().executeStage(verifiedApproval, { ...edge, runId: '99909' }, restartedRenewal,
+    () => assert.fail('the Edge package must not be written twice'));
+  assert.equal(recoveredEdge.status, 'VERIFIED');
+  assert.equal(Object.isFrozen(recoveredEdge), true);
+  assert.match(recoveredEdge.providerReceiptSha256, /^[0-9a-f]{64}$/u);
+  assert.equal(githubReads, initialGithubReads, 'cold recovery must use signed journal evidence without GitHub history');
   assert.equal(freshBackupReads, 2, 'expired evidence was renewed without another review');
   return { releaseId, applies, approvals: 1, freshBackupReads, packageSha256,
-    hostedVersionObserved: false };
+    providerReceiptSha256: recoveredEdge.providerReceiptSha256, ownerEvidenceSha256,
+    journalRevisions: journal.entries.size, hostedVersionObserved: false };
 }
