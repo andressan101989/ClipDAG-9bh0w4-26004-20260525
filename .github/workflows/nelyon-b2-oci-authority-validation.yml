@@ -120,6 +120,10 @@ jobs:
       - name: Run protected pooler fallback regressions
         shell: bash
         run: node --test --test-concurrency=1 tests/nelyonB2ConcreteAdapters.test.mjs tests/nelyonB2ExplicitConnection.test.mjs tests/nelyonB2HermeticWorkspace.test.mjs tests/nelyonB2MigrationProofRetention.test.mjs tests/nelyonB2RecoveryProvenanceLoader.test.mjs tests/nelyonB2SnapshotRecovery.test.mjs tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs tests/nelyonSnapshotDiagnostics.test.mjs
+      - name: Pull pinned Edge runtime for the recovery proof
+        shell: bash
+        timeout-minutes: 7
+        run: /usr/bin/docker pull --platform=linux/amd64 supabase/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e
       - name: Run real Docker OCI index proof
         shell: bash
         env:

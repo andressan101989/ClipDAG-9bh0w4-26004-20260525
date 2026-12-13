@@ -25,7 +25,7 @@ function compilePackage({ read, docker, scratch }) {
   }
   mkdirSync(outputRoot);
   const containerUser = process.platform === 'win32' ? '1000:1000' : `${process.getuid()}:${process.getgid()}`;
-  const command = ['run', '--rm', '--platform=linux/amd64', '--workdir', '/reviewed',
+  const command = ['run', '--pull=never', '--rm', '--platform=linux/amd64', '--workdir', '/reviewed',
     '--user', containerUser, '--env', 'HOME=/proof', '--env', 'DENO_DIR=/proof/deno-cache',
     '--mount', `type=bind,src=${sourceRoot},dst=/reviewed,readonly`,
     '--mount', `type=bind,src=${outputRoot},dst=/proof`];

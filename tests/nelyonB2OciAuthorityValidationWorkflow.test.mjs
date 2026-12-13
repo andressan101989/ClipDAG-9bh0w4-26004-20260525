@@ -81,7 +81,7 @@ test('workflow is PR-only, scoped to the corrective, and read-only', () => {
     /environment/u,
     /secrets\./u,
     /upload-artifact/u,
-    /supabase/u,
+    /supabase(?!\/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e)/u,
     /wrangler/u,
     /authority[_ -]issue\b/iu,
     /\bdeploy(?:ment)?\b/iu,
@@ -125,6 +125,10 @@ test('each job is independent, pinned to the exact PR head, and uses minimal per
 test('OCI index proof runs the canonical real-Docker catalog proof and negative contracts', () => {
   const job = jobs['docker-oci-index-proof'];
   const proof = step(job, 'Run real Docker OCI index proof');
+  const pull = step(job, 'Pull pinned Edge runtime for the recovery proof');
+  assert.equal(pull.run, '/usr/bin/docker pull --platform=linux/amd64 supabase/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e');
+  assert.equal(pull['timeout-minutes'], 7);
+  assert.ok(job.steps.indexOf(pull) < job.steps.indexOf(proof));
   assert.deepEqual(proof.env, {
     CI: 'true',
     NO_COLOR: '1',
