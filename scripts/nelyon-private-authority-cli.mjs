@@ -101,6 +101,7 @@ import {
   createR2PrivateAuthorityAccessProbe,
   createR2PrivateAuthorityProvider,
   createR2PrivateAuthorityPublisher,
+  createR2B2JournalGenesisInitializer,
   createR2B2ReleaseJournalStore,
   createR2B2JournalRetentionVerifier,
 } from './nelyon-private-authority-provider.mjs';
@@ -1447,8 +1448,7 @@ function b2ReadinessCheckpointBytes({ releaseId, sha256: materialSha256 }, stage
   }));
 }
 
-/** A protected V2 release never falls back to a mutable consent head. */
-function createProtectedB2JournalRuntime({ environment, fetchImpl = fetch }) {
+function protectedB2JournalConfiguration({ environment, fetchImpl = fetch }) {
   const env = (name, pattern) => environmentText(environment, name, pattern);
   const r2Config = { fetch: fetchImpl,
     accountId: env('NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID', /^[0-9a-f]{32}$/u),
@@ -1461,11 +1461,22 @@ function createProtectedB2JournalRuntime({ environment, fetchImpl = fetch }) {
     verifyRetention: createR2B2JournalRetentionVerifier({ fetch: fetchImpl, accountId: r2Config.accountId,
       bucket: r2Config.bucket, apiToken: env('NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN', /^[A-Za-z0-9_-]{1,512}$/u) }),
   };
+  return { r2Config, lockedHistory };
+}
+
+/** A protected V2 release never falls back to a mutable consent head. */
+function createProtectedB2JournalRuntime(options) {
+  const { r2Config, lockedHistory } = protectedB2JournalConfiguration(options);
   return Object.freeze({ r2Config, store: createR2B2ReleaseJournalStore({ ...r2Config, lockedHistory }) });
 }
 
 export function createProtectedB2JournalStore(options) {
   return createProtectedB2JournalRuntime(options).store;
+}
+
+export async function initializeProtectedB2JournalGenesis(options) {
+  const { r2Config, lockedHistory } = protectedB2JournalConfiguration(options);
+  return createR2B2JournalGenesisInitializer({ ...r2Config, lockedHistory })();
 }
 
 async function readB2ReadinessCheckpoint(archive, material, stage, sha256) {

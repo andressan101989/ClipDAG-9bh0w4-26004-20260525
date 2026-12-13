@@ -158,7 +158,7 @@ function lockedJournalFixture({ seedGenesis = true, verifyRetention = async () =
     entries.set(revisionKey(revision), { bytes: Buffer.from(bytes), writeId });
   }
   if (seedGenesis) setRevision(0, lockedGenesisBytes, genesisEnvelope.writeId);
-  const makeStore = (genesisSha256 = lockedGenesisSha256) => providerModule.createR2B2ReleaseJournalStore({
+  const options = (genesisSha256 = lockedGenesisSha256) => ({
     ...config(async request => {
       const url = new URL(request.url);
       assert.equal(url.hostname, 'a'.repeat(32) + '.r2.cloudflarestorage.com');
@@ -219,7 +219,9 @@ function lockedJournalFixture({ seedGenesis = true, verifyRetention = async () =
     bucket, timeoutMs: 1000,
     lockedHistory: { genesisSha256, verifyRetention, verifyTransition },
   });
-  return { makeStore, entries, puts, gets, setRevision,
+  const makeStore = genesisSha256 => providerModule.createR2B2ReleaseJournalStore(options(genesisSha256));
+  const makeInitializer = genesisSha256 => providerModule.createR2B2JournalGenesisInitializer(options(genesisSha256));
+  return { makeStore, makeInitializer, entries, puts, gets, setRevision,
     setOutcome: value => { outcome = value; },
     setConflictStatus: value => { conflictStatus = value; },
     setListResponse: body => { nextListBody = body; } };
@@ -230,13 +232,13 @@ const bootstrapBucket = 'nelyon-b2-release-authority-prod';
 test('locked journal bootstrap creates only the pinned genesis and verifies an identical repeat without writing', async () => {
   const fixture = lockedJournalFixture({ bucket: bootstrapBucket, seedGenesis: false });
   const store = fixture.makeStore();
-  assert.equal(typeof store.initializeGenesis, 'function');
-  const result = await store.initializeGenesis();
+  assert.deepEqual(Object.keys(store).sort(), ['compareAndSwap', 'readHead']);
+  const result = await fixture.makeInitializer()();
   assert.deepEqual(result, { bucket: bootstrapBucket, key: revisionKey(0), sha256: lockedGenesisSha256, revision: 0 });
   assert.deepEqual(fixture.puts, [revisionKey(0)]);
   assert.ok(fixture.gets.length >= 2);
   assert.deepEqual(fixture.entries.get(revisionKey(0)), { bytes: lockedGenesisBytes, writeId: genesisEnvelope.writeId });
-  assert.deepEqual(await fixture.makeStore().initializeGenesis(), result);
+  assert.deepEqual(await fixture.makeInitializer()(), result);
   assert.deepEqual(fixture.puts, [revisionKey(0)]);
   assert.deepEqual((await fixture.makeStore().readHead()).bytes, journalCanonicalBytes(genesisState));
 });
@@ -256,11 +258,13 @@ test('locked journal bootstrap rejects other buckets, pins, caller inputs and in
     assert.deepEqual(scope, expectedScope);
     return ++lockChecks === 1;
   } });
-  await rejected(() => wrongBucket.makeStore().initializeGenesis());
-  await rejected(() => protectedBucket.makeStore('a'.repeat(64)).initializeGenesis());
-  await rejected(() => protectedBucket.makeStore().initializeGenesis({ key: revisionKey(1) }));
-  await rejected(() => unprotected.makeStore().initializeGenesis());
-  await rejected(() => lockChanged.makeStore().initializeGenesis());
+  assert.throws(() => providerModule.createR2B2JournalGenesisInitializer(config(async () =>
+    assert.fail('initializer must reject legacy storage before contacting the provider'))));
+  await rejected(() => wrongBucket.makeInitializer()());
+  await rejected(() => protectedBucket.makeInitializer('a'.repeat(64))());
+  await rejected(() => protectedBucket.makeInitializer()({ key: revisionKey(1) }));
+  await rejected(() => unprotected.makeInitializer()());
+  await rejected(() => lockChanged.makeInitializer()());
   assert.equal(lockChecks, 2);
   for (const fixture of [wrongBucket, protectedBucket, unprotected, lockChanged]) assert.deepEqual(fixture.puts, []);
 });
@@ -278,7 +282,7 @@ test('locked journal bootstrap refuses a divergent genesis, invalid metadata and
     revision: 1, state: admittedJournalState(1), writeId: differentWriteId });
   for (const fixture of [successor, orphan]) fixture.setRevision(1, validSuccessor, differentWriteId);
   for (const fixture of [divergent, metadata, successor, orphan]) {
-    await rejected(() => fixture.makeStore().initializeGenesis());
+    await rejected(() => fixture.makeInitializer()());
     assert.deepEqual(fixture.puts, []);
   }
   assert.deepEqual(divergent.entries.get(revisionKey(0)).bytes, differentBytes);
@@ -296,7 +300,7 @@ test('locked journal bootstrap reconciles competing cold initializers on one imm
     } });
     fixture.setConflictStatus(status);
     const [first, second] = await Promise.all([
-      fixture.makeStore().initializeGenesis(), fixture.makeStore().initializeGenesis(),
+      fixture.makeInitializer()(), fixture.makeInitializer()(),
     ]);
     assert.deepEqual(first, second);
     assert.equal(first.sha256, lockedGenesisSha256);
@@ -309,15 +313,15 @@ test('locked journal bootstrap reconciles competing cold initializers on one imm
 test('locked journal bootstrap resolves uncertain results only by exact readback and never sends a second PUT', async () => {
   const fixture = lockedJournalFixture({ bucket: bootstrapBucket, seedGenesis: false });
   fixture.setOutcome('lost-after-storage');
-  const result = await fixture.makeStore().initializeGenesis();
+  const result = await fixture.makeInitializer()();
   assert.equal(result.sha256, lockedGenesisSha256);
-  assert.deepEqual(await fixture.makeStore().initializeGenesis(), result);
+  assert.deepEqual(await fixture.makeInitializer()(), result);
   assert.deepEqual(fixture.puts, [revisionKey(0)]);
 
   for (const outcome of ['lost-before-storage', 'ack-without-storage', 'lost-to-another-writer']) {
     const unconfirmed = lockedJournalFixture({ bucket: bootstrapBucket, seedGenesis: false });
     unconfirmed.setOutcome(outcome);
-    await rejected(() => unconfirmed.makeStore().initializeGenesis());
+    await rejected(() => unconfirmed.makeInitializer()());
     assert.deepEqual(unconfirmed.puts, [revisionKey(0)]);
   }
 });
@@ -326,9 +330,9 @@ test('locked journal bootstrap requires retention on readback after the write an
   let lockChecks = 0;
   const fixture = lockedJournalFixture({ bucket: bootstrapBucket, seedGenesis: false,
     verifyRetention: async () => ++lockChecks !== 3 });
-  await rejected(() => fixture.makeStore().initializeGenesis());
+  await rejected(() => fixture.makeInitializer()());
   assert.deepEqual(fixture.puts, [revisionKey(0)]);
-  const verified = await fixture.makeStore().initializeGenesis();
+  const verified = await fixture.makeInitializer()();
   assert.equal(verified.sha256, lockedGenesisSha256);
   assert.deepEqual(fixture.puts, [revisionKey(0)]);
 });

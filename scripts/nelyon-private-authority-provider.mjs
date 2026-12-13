@@ -333,7 +333,7 @@ export function createR2B2JournalRetentionVerifier(options) {
 
 /** Immutable revision slots have exactly one commit point per transition. The
  * runtime must independently verify provider retention on the exact prefix. */
-function createLockedR2Journal({ bucket, accountId, base, request, history }) {
+function createLockedR2Journal({ bucket, accountId, base, request, history, genesisOnly }) {
   const data = ownData(history);
   if (Object.keys(data).sort().join(',') !== 'genesisSha256,verifyRetention,verifyTransition') throw INVALID;
   const { genesisSha256, verifyRetention, verifyTransition } =
@@ -443,8 +443,8 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
     return conflict;
   }
 
-  return Object.freeze({
-    async initializeGenesis() {
+  if (genesisOnly) {
+    return async function initializeGenesis() {
       try {
         if (arguments.length !== 0 || bucket !== B2_JOURNAL_BUCKET || sha256(genesisBytes) !== genesisSha256) throw INVALID;
         await verifyLock();
@@ -460,7 +460,9 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
         if (!observed || !observed.bytes.equals(genesisBytes) || observed.sha !== genesisSha256) throw INVALID;
         return Object.freeze({ bucket, key: revisionKey(0), sha256: observed.sha, revision: 0 });
       } catch { throw failure(INVALID); }
-    },
+    };
+  }
+  return Object.freeze({
     async readHead() {
       try { return snapshot(await loadTip()); } catch { throw failure(INVALID); }
     },
@@ -494,8 +496,7 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
   });
 }
 
-/** Project-scoped conditional journal head, separate from immutable authority objects. */
-export function createR2B2ReleaseJournalStore(options) {
+function createR2B2ReleaseJournal(options, genesisOnly) {
   try {
     const values = Object.fromEntries(Object.entries(ownData(options)).map(([key, descriptor]) => [key, descriptor.value]));
     const { lockedHistory, ...transportOptions } = values;
@@ -512,8 +513,9 @@ export function createR2B2ReleaseJournalStore(options) {
       }, accept);
     }
     if (Object.hasOwn(values, 'lockedHistory')) return createLockedR2Journal({
-      bucket, accountId, base, request, history: lockedHistory,
+      bucket, accountId, base, request, history: lockedHistory, genesisOnly,
     });
+    if (genesisOnly) throw INVALID;
     const requestHead = (options, accept) => request(endpoint, options, accept);
 
     async function readHead() {
@@ -565,6 +567,16 @@ export function createR2B2ReleaseJournalStore(options) {
   } catch {
     throw failure(INVALID);
   }
+}
+
+/** Revision-zero initialization is separate from the release store capability. */
+export function createR2B2JournalGenesisInitializer(options) {
+  return createR2B2ReleaseJournal(options, true);
+}
+
+/** Project-scoped conditional journal head, separate from immutable authority objects. */
+export function createR2B2ReleaseJournalStore(options) {
+  return createR2B2ReleaseJournal(options, false);
 }
 
 /** Protected read-only credential probe. It signs exactly one S3 HeadBucket

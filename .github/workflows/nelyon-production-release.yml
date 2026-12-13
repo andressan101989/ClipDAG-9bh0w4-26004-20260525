@@ -164,8 +164,8 @@ jobs:
           [[ "$INPUT_RELEASE_ID" == nelyon-b2-journal-genesis && "$INPUT_CONFIRMATION" == RELEASE_V2_JOURNAL_GENESIS_ONLY ]]
           [[ -z "$INPUT_REVIEW_RUN$INPUT_MATERIAL_SHA" ]]
           node --input-type=module <<'NODE'
-          import { createProtectedB2JournalStore } from './scripts/nelyon-private-authority-cli.mjs';
-          const result = await createProtectedB2JournalStore({ environment: process.env }).initializeGenesis();
+          import { initializeProtectedB2JournalGenesis } from './scripts/nelyon-private-authority-cli.mjs';
+          const result = await initializeProtectedB2JournalGenesis({ environment: process.env });
           console.log(JSON.stringify({ result: 'B2_JOURNAL_GENESIS_VERIFIED', ...result,
             sha: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID }));
           NODE

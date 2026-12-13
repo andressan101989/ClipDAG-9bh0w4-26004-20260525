@@ -56,10 +56,10 @@ test('journal bootstrap is isolated to the protected V2 workflow and its R2 cred
   assert.match(initialization, /git rev-parse --verify refs\/remotes\/origin\/main/);
   assert.match(initialization, /NELYON_RELEASE_JOURNAL_GENESIS_SHA256: .*vars\.NELYON_RELEASE_JOURNAL_GENESIS_SHA256/);
   assert.match(initialization, /NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN: .*secrets\.NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN/);
-  assert.match(initialization, /createProtectedB2JournalStore\(\{ environment: process\.env \}\)\.initializeGenesis\(\)/);
-  assert.doesNotMatch(initialization, /SUPABASE_|GITHUB_TOKEN|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|executeProtectedB2Persistent/);
+  assert.match(initialization, /initializeProtectedB2JournalGenesis\(\{ environment: process\.env \}\)/);
+  assert.doesNotMatch(initialization, /SUPABASE_|GITHUB_TOKEN|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|executeProtectedB2Persistent|createProtectedB2JournalStore/);
   assert.match(workflowJob(text, 'plan'), /inputs\.mode != 'release_v2_journal_initialize'/);
-  assert.equal([...text.matchAll(/\.initializeGenesis\(\)/g)].length, 1);
+  assert.equal([...text.matchAll(/initializeProtectedB2JournalGenesis\(/g)].length, 1);
 });
 
 test('protected recovery steps carry the fixed authorization root only on the selected B2 plane and exact Admin evidence', () => {
@@ -358,7 +358,7 @@ test('provider configuration is step-scoped only to closed private runtime invoc
         assert.match(owningStep, /await observer\.authenticatePersistentOwnerDecision[\s\S]*signB2PersistentOwnerDecision\(review,[\s\S]*authenticateArchivedB2PersistentOwnerDecision\([\s\S]*createProtectedB2JournalStore[\s\S]*control\.record\(attested, evidence\)/u);
         assert.doesNotMatch(owningStep, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|executeB2ProtectedMutation|\bauthority-issue\b/u);
       } else if (owningStep.startsWith('      - name: Initialize only the protected B2 journal genesis')) {
-        assert.match(owningStep, /inputs\.mode == 'release_v2_journal_initialize'[\s\S]*createProtectedB2JournalStore[\s\S]*\.initializeGenesis\(\)/u);
+        assert.match(owningStep, /inputs\.mode == 'release_v2_journal_initialize'[\s\S]*initializeProtectedB2JournalGenesis\(/u);
         assert.doesNotMatch(owningStep, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|executeB2ProtectedMutation/u);
       } else {
         assert.match(owningStep, /- name: (?:Verify exact B2 migration plan with persistent consent|Verify protected R2 runtime access|Issue exact immutable B2 private authority|Resolve protected private authority|Revalidate protected release|Preflight protected release|Stage exact protected B2 recovery source|Verify B2 Admin recovery gate)/);

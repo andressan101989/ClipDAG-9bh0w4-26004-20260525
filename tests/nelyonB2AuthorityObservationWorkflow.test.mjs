@@ -88,10 +88,10 @@ test('V2 registration authenticates an already completed review and cannot enter
   const [initialize, record] = journalStepNames.map(name => steps.find(step => step.startsWith(name + '\n')));
   assert.ok(initialize && record);
   assert.match(initialize, /if:.*inputs\.mode == 'release_v2_journal_initialize' \}\}/u);
-  assert.match(initialize, /createProtectedB2JournalStore\(\{ environment: process\.env \}\)\.initializeGenesis\(\)/u);
-  assert.doesNotMatch(initialize, /SUPABASE_|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|control\.record|executeProtectedB2Persistent/u);
+  assert.match(initialize, /initializeProtectedB2JournalGenesis\(\{ environment: process\.env \}\)/u);
+  assert.doesNotMatch(initialize, /SUPABASE_|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|control\.record|executeProtectedB2Persistent|createProtectedB2JournalStore/u);
   assert.match(record, /if:.*inputs\.mode == 'release_v2_record' \}\}/u);
-  assert.doesNotMatch(record, /initializeGenesis|executeProtectedB2Persistent/u);
+  assert.doesNotMatch(record, /initializeProtectedB2JournalGenesis|executeProtectedB2Persistent/u);
   assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
   assert.match(record, /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER:.*secrets\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
   assert.match(record, /signB2PersistentOwnerDecision\(review, env\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER\)/u);
