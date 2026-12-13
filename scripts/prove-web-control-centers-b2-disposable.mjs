@@ -712,7 +712,7 @@ $b2_relation_acl_query$;
     active: true,
   }, 'B2 cron row is active and has the exact query projection');
 
-  qeq(relationRows.length, 7, 'relation ACL query returns the exact fixed relation scope');
+  qeq(relationRows.length, B2_QUERY_RELATIONS.length, 'relation ACL query returns the exact fixed relation scope');
   const observedRelationIdentities = [];
   const catalogRelations = new Map(catalogRows.filter(row => row.kind === 'relation').map(row => [row.value.identity, row.value]));
   for (const [index, row] of relationRows.entries()) {
@@ -736,7 +736,7 @@ $b2_relation_acl_query$;
       q(row.acl.every(entry => !new Set(['PUBLIC', 'anon', 'authenticated', 'service_role']).has(entry.grantee)), `${label} private ACL has no denied-role grant`);
     }
   }
-  qeq(new Set(observedRelationIdentities).size, 7, 'relation ACL query contains no duplicate identity');
+  qeq(new Set(observedRelationIdentities).size, B2_QUERY_RELATIONS.length, 'relation ACL query contains no duplicate identity');
   qeq([...observedRelationIdentities].sort(), [...B2_QUERY_RELATIONS].sort(), 'relation ACL query contains no missing or extra identity');
   qeq([...observedRelationIdentities].sort(), [...catalogIdentities.get('relation')].sort(), 'catalog and ACL relation identities are identical');
   const hostedPublicMediaAcl = [

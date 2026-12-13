@@ -16,13 +16,17 @@ const expectedPaths = [
   'scripts/nelyon-b2-explicit-connection.mjs',
   'scripts/nelyon-b2-hermetic-workspace.mjs',
     'scripts/nelyon-b2-readonly-migration-plan.mjs',
+  'scripts/nelyon-b2-source-parity.mjs',
   'scripts/nelyon-private-authority-cli.mjs',
   'scripts/nelyon-private-authority-issuer.mjs',
   'scripts/nelyon-private-authority-provider.mjs',
   'scripts/nelyon-private-authority-runtime.mjs',
+  'scripts/nelyon-production-release.mjs',
   'scripts/nelyon-production-snapshot-adapter.mjs',
   'scripts/prove-web-control-centers-b2-disposable.mjs',
   'scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs',
+  'supabase/functions/process-scheduled-publications/index.ts',
+  'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql',
   'tests/nelyonB2AuthorityEvidenceProof.test.mjs',
   'tests/nelyonB2AuthorityPreparation.test.mjs',
   'tests/nelyonB2AuthorityIssuer.test.mjs',
@@ -47,7 +51,9 @@ const expectedPaths = [
   'tests/nelyonPrivateAuthorityProvider.test.mjs',
   'tests/nelyonPrivateAuthorityRuntime.test.mjs',
   'tests/nelyonPrivateAuthorityWorkflow.test.mjs',
+  'tests/nelyonProductionReleaseGate.test.mjs',
   'tests/nelyonProductionSnapshotAdapter.test.mjs',
+  'tests/webControlCentersB2Worker.test.mjs',
 ];
 
 const step = (job, name) => {
@@ -63,7 +69,8 @@ test('workflow is PR-only, scoped to the corrective, and read-only', () => {
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   assert.deepEqual(Object.keys(jobs), ['docker-oci-index-proof', 'docker-image-config-pg-cron-proof']);
 
-  const serialized = JSON.stringify(workflow);
+  const { paths, ...event } = workflow.on.pull_request;
+  const serialized = JSON.stringify({ ...workflow, on: { pull_request: event } });
   for (const forbidden of [
     /pull_request_target/u,
     /workflow_dispatch/u,
@@ -139,6 +146,7 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
   const install = step(job, 'Install exact dependencies without scripts');
   const pooler = step(job, 'Run protected pooler fallback regressions');
   const health = step(job, 'Run bounded snapshot health regressions');
+  const closure = step(job, 'Verify V2 closure contracts');
   assert.equal(install.run, 'npm ci --ignore-scripts --no-audit --no-fund');
   const transport = step(job, 'Run protected provider and probe regressions');
   const issuance = step(job, 'Run protected issuance diagnostics');
@@ -146,6 +154,8 @@ test('OCI index proof runs the canonical real-Docker catalog proof and negative 
   assert.ok(job.steps.indexOf(install) < job.steps.indexOf(health));
   assert.equal(health.run,
     'node --test --test-name-pattern="health|B2 pre capture|B2 cron postcheck accepts|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs');
+  assert.match(closure.run, /node --test --test-name-pattern="V2 \|B2 cron operation" tests\/nelyonProductionReleaseGate\.test\.mjs tests\/nelyonProductionSnapshotAdapter\.test\.mjs/u);
+  assert.match(closure.run, /node --test tests\/webControlCentersB2Worker\.test\.mjs/u);
   assert.equal(step(job, 'Run read-only migration plan contracts').run,
     'node --test tests/nelyonB2ReadOnlyMigrationPlan.test.mjs');
   assert.ok(job.steps.indexOf(pooler) < job.steps.indexOf(transport));

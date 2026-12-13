@@ -17,13 +17,17 @@ on:
       - scripts/nelyon-b2-explicit-connection.mjs
       - scripts/nelyon-b2-hermetic-workspace.mjs
       - scripts/nelyon-b2-readonly-migration-plan.mjs
+      - scripts/nelyon-b2-source-parity.mjs
       - scripts/nelyon-private-authority-cli.mjs
       - scripts/nelyon-private-authority-issuer.mjs
       - scripts/nelyon-private-authority-provider.mjs
       - scripts/nelyon-private-authority-runtime.mjs
+      - scripts/nelyon-production-release.mjs
       - scripts/nelyon-production-snapshot-adapter.mjs
       - scripts/prove-web-control-centers-b2-disposable.mjs
       - scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs
+      - supabase/functions/process-scheduled-publications/index.ts
+      - supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql
       - tests/nelyonB2AuthorityEvidenceProof.test.mjs
       - tests/nelyonB2AuthorityPreparation.test.mjs
       - tests/nelyonB2AuthorityIssuer.test.mjs
@@ -48,7 +52,9 @@ on:
       - tests/nelyonPrivateAuthorityProvider.test.mjs
       - tests/nelyonPrivateAuthorityRuntime.test.mjs
       - tests/nelyonPrivateAuthorityWorkflow.test.mjs
+      - tests/nelyonProductionReleaseGate.test.mjs
       - tests/nelyonProductionSnapshotAdapter.test.mjs
+      - tests/webControlCentersB2Worker.test.mjs
 
 permissions:
   contents: read
@@ -100,6 +106,12 @@ jobs:
       - name: Run bounded snapshot health regressions
         shell: bash
         run: node --test --test-name-pattern="health|B2 pre capture|B2 cron postcheck accepts|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs
+      - name: Verify V2 closure contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --test-name-pattern="V2 |B2 cron operation" tests/nelyonProductionReleaseGate.test.mjs tests/nelyonProductionSnapshotAdapter.test.mjs
+          node --test tests/webControlCentersB2Worker.test.mjs
       - name: Run read-only migration plan contracts
         shell: bash
         run: node --test tests/nelyonB2ReadOnlyMigrationPlan.test.mjs

@@ -115,7 +115,7 @@ test('B2 worker: service-only claims, materialization and shared B1 publication 
   t.diagnostic(result.stdout.trim());
 });
 test('B2 concurrency: deterministic PostgreSQL sessions, fencing, recovery and real Content Safety', {timeout:650_000}, t => {
-  const result=spawnSync(process.execPath,['scripts/prove-web-control-centers-b2-disposable.mjs'],{encoding:'utf8',windowsHide:true,timeout:600_000});
+  const result=spawnSync(process.execPath,['scripts/prove-web-control-centers-b2-disposable.mjs','--catalog-v2'],{encoding:'utf8',windowsHide:true,timeout:600_000});
   assert.equal(result.status,0,result.stdout+'\n'+result.stderr);
   assert.match(result.stdout,/B2_CONCURRENCY_DISPOSABLE_PASS/);
   assert.match(result.stdout,/"serverStopped":true,"directoryRemoved":true/);

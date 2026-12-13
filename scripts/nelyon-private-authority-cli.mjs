@@ -1761,8 +1761,10 @@ async function readB2TerminalReceipt({ archive, material, checkpoint, expected, 
 /** Close one stage with a receipt from the same chain as the provider mutations.
  * Observations may be repeated. A pending read never authorizes another effect. */
 export async function executeB2PersistentTerminalCheckpoint({ stage, material, store, archive, approval, execution,
-  renewal, verifyExecution, verifyPrerequisites, readRows, readback, observe }) {
+  renewal, verifyExecution, verifyPrerequisites, readRows, readback, observe,
+  preview = false, requireDispatched = false }) {
   if (!Object.hasOwn(B2_TERMINAL_RESULTS, stage)
+    || (preview && stage !== 'baseline') || (requireDispatched && stage !== 'baseline')
     || [verifyExecution, verifyPrerequisites, readRows, readback, observe]
       .some(callback => typeof callback !== 'function' || types.isProxy(callback))) throw new Error('blocked');
   const { releaseId, scope } = material;
@@ -1802,18 +1804,29 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
     terminal[kind] = { proof, receiptSha256: checkpoint.providerReceiptSha256 };
   }
   const prior = release.checkpoints.find(item => item.stage === stage);
+  const minimumValidityMs = 30_000;
+  const verifyCurrentEvidence = evidence => verifyFreshB2ReleaseEvidence(evidence, {
+    releaseId, approvedSha: scope.reviewedSourceSha, approvedTreeSha: scope.reviewedSourceTreeSha,
+    minimumValidityMs, requestedAt: new Date().toISOString(),
+  });
   async function capture() {
     await verifyB2PersistentRun(material, execution, verifyExecution);
-    const minimumValidityMs = 30_000;
     const evidence = await renewal.current(minimumValidityMs);
-    verifyFreshB2ReleaseEvidence(evidence, { releaseId, approvedSha: scope.reviewedSourceSha,
-      approvedTreeSha: scope.reviewedSourceTreeSha, minimumValidityMs, requestedAt: new Date().toISOString() });
+    verifyCurrentEvidence(evidence);
     const observation = await observe({ ...chain, binding, terminal, runIds, lastMutationAt: checkpoints.at(-1).verifiedAt });
+    verifyCurrentEvidence(evidence);
     if (observation === null) return null;
     if (observation?.result !== B2_TERMINAL_RESULTS[stage]) throw new Error('blocked');
     const { result, ...proof } = observation;
-    return { result, proof, evidenceSha256: evidence.evidenceSha256 };
+    return { result, proof, evidence };
   }
+  if (preview) {
+    await readControl.readActive(approval);
+    if (prior || await capture() !== null) throw new Error('blocked');
+    await readControl.readActive(approval);
+    return Object.freeze({ releaseId, result: 'PENDING_EVIDENCE' });
+  }
+  if (requireDispatched && (prior?.dispatchedAt == null || prior.expectedPostStateSha256 !== expected)) throw new Error('blocked');
   if (release.status === 'REVOKED') {
     if (stage !== 'postcheck') throw new Error('blocked');
     return Object.freeze({ releaseId, result: 'REVOKED', observation: (await capture())?.result ?? 'PENDING_EVIDENCE' });
@@ -1826,18 +1839,20 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
     }
     const observed = await capture();
     if (observed === null) return null;
+    const { evidence, ...payload } = observed;
     const bytes = b2ReadinessCheckpointBytes(material, b2TerminalReceiptKind(stage), {
-      intentId: intent.intentId, fence: intent.fence, binding, ...observed,
+      intentId: intent.intentId, fence: intent.fence, binding, ...payload, evidenceSha256: evidence.evidenceSha256,
     });
     const providerReceiptSha256 = sha256Hex(bytes);
     await archive.publishBySha256(providerReceiptSha256, bytes);
     const saved = await archive.getBySha256(providerReceiptSha256);
     if (!Buffer.isBuffer(saved) || !saved.equals(bytes)) throw new Error('blocked');
+    verifyCurrentEvidence(evidence);
     return { postStateSha256: expected, providerReceiptSha256 };
   } });
   if (prior && prior.expectedPostStateSha256 !== expected) throw new Error('blocked');
   const checkpoint = await control.executeStage(approval, { stage, expectedPostStateSha256: expected,
-    runId: execution.runId, runAttempt: execution.runAttempt, minimumValidityMs: 30_000 }, renewal, () => {});
+    runId: execution.runId, runAttempt: execution.runAttempt, minimumValidityMs }, renewal, () => {});
   return Object.freeze({ releaseId, checkpoint, result: checkpoint.status === 'VERIFIED'
     ? B2_TERMINAL_RESULTS[stage] : 'PENDING_EVIDENCE' });
 }
@@ -2094,6 +2109,8 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     if (isTerminal) {
       let baselineProposal;
       const result = await executeB2PersistentTerminalCheckpoint({ ...stages, stage,
+        preview: stage === 'baseline' && !hasSuccessor,
+        requireDispatched: stage === 'baseline' && hasSuccessor,
         observe: context => observeProtectedB2Closure({ ...context, stage, material, policy, policyBytes,
           runtimePolicy, runtimePolicyBytes, runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles,
           prepareBaseline: proposal => { baselineProposal = proposal; } }),

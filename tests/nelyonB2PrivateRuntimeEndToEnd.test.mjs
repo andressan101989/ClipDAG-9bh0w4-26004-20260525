@@ -1950,6 +1950,12 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     ready.archives.set(key, Buffer.from('{}'));
     await assert.rejects(terminalRun('baseline', '9943', () => assert.fail('divergent postcheck receipt')));
     ready.archives.set(key, saved);
+    const beforePreview = ready.consent();
+    const preview = await terminal({ ...ready.options('9944'), stage: 'baseline', preview: true, observe: async () => null });
+    assert.equal(preview.result, 'PENDING_EVIDENCE');
+    assert.deepEqual(ready.consent(), beforePreview, 'a policy proposal cannot record a dispatch');
+    await assert.rejects(terminal({ ...ready.options('9944'), stage: 'baseline', requireDispatched: true,
+      observe: () => assert.fail('a successor without a fenced dispatch cannot complete baseline') }));
     const baseline = await terminalRun('baseline', '9944', async ({ terminal: prior }) => {
       assert.equal(prior.postcheck.receiptSha256, key);
       return { result: 'BASELINE_VERIFIED', marker: 'disposable baseline' };
@@ -1975,5 +1981,19 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     assert.match(ready.consent().checkpoints.at(-1).stage, /^function:/u);
     await assert.rejects(terminal({ ...ready.options('9951'), stage: 'baseline',
       observe: () => assert.fail('revoked baseline was attempted') }));
+  });
+  await t.test('terminal evidence expiring during observation cannot finalize the stage', async () => {
+    const ready = await completeFunctions();
+    const before = ready.archives.size;
+    await assert.rejects(terminal({ ...ready.options('9960'), stage: 'postcheck',
+      observe: async () => {
+        t.mock.timers.tick(2 * 60 * 60 * 1000 + 1);
+        return postcheck;
+      } }));
+    assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
+    assert.equal(ready.archives.size, before);
+    const recovered = await terminal({ ...ready.options('9961'), stage: 'postcheck', observe: async () => postcheck });
+    assert.equal(recovered.result, 'POSTCHECK_VERIFIED');
+    assert.equal(ready.launches.length, functions.length);
   });
 });

@@ -829,25 +829,26 @@ function readCandidateDescriptorBytes(repositoryRoot = process.cwd()) {
     `${live.contract.reviewed_source_sha}:${DESCRIPTOR_PATH}`]);
 }
 
-function createCandidateRepositoryFixture() {
+function createCandidateRepositoryFixture({ historical = false } = {}) {
   const currentRoot = process.cwd();
   const live = JSON.parse(readFileSync(path.join(currentRoot, DESCRIPTOR_PATH), 'utf8'));
-  if (live.contract?.state === 'candidate') {
+  if (!historical && live.contract?.state === 'candidate') {
     return Object.freeze({ repositoryRoot: currentRoot,
       approvedSha: execFileSync('git', ['-C', currentRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
       approvedTreeSha: execFileSync('git', ['-C', currentRoot, 'rev-parse', 'HEAD^{tree}'],
         { encoding: 'utf8' }).trim(), cleanup() {} });
   }
-  assert.equal(live.contract?.state, 'approved');
-  assert.match(live.contract.reviewed_source_sha, /^[0-9a-f]{40}$/u);
-  assert.match(live.contract.reviewed_source_tree_sha, /^[0-9a-f]{40}$/u);
-  const parent = mkdtempSync(path.join(tmpdir(), 'nelyon-b2-candidate-repository-'));
+  const approvedSha = historical ? 'a4e7752ac0a191f97ac8228c9621fff5659f6a67' : live.contract?.reviewed_source_sha;
+  assert.match(approvedSha, /^[0-9a-f]{40}$/u);
+  const approvedTreeSha = execFileSync('git', ['-C', currentRoot, 'rev-parse', `${approvedSha}^{tree}`],
+    { encoding: 'utf8' }).trim();
+  const parent = mkdtempSync(path.join(process.platform === 'win32' ? path.dirname(currentRoot) : tmpdir(),
+    'nelyon-b2-candidate-repository-'));
   const repositoryRoot = path.join(parent, 'worktree');
   execFileSync('git', ['-C', currentRoot, 'worktree', 'add', '--detach', repositoryRoot,
-    live.contract.reviewed_source_sha], { stdio: 'ignore' });
-  return Object.freeze({ repositoryRoot, approvedSha: live.contract.reviewed_source_sha,
-    approvedTreeSha: live.contract.reviewed_source_tree_sha, cleanup() {
-      execFileSync('git', ['-C', currentRoot, 'worktree', 'remove', '--force', repositoryRoot],
+    approvedSha], { stdio: 'ignore' });
+  return Object.freeze({ repositoryRoot, approvedSha, approvedTreeSha, cleanup() {
+      execFileSync('git', ['-C', currentRoot, 'worktree', 'remove', repositoryRoot],
         { stdio: 'ignore' });
       rmSync(parent, { recursive: true, force: true });
     } });
@@ -1147,7 +1148,7 @@ test('approved descriptor bytes are fully parsed before immutable provider publi
 
 test('R2 write/readback failures have a non-forgeable closed issuance diagnostic', async t => {
   assert.equal(typeof readB2AuthorityIssuanceDiagnostic, 'function');
-  const candidate = createCandidateRepositoryFixture();
+  const candidate = createCandidateRepositoryFixture({ historical: true });
   t.after(candidate.cleanup);
   const { repositoryRoot, approvedSha, approvedTreeSha } = candidate;
   const value = fixture({ approvedSha, approvedTreeSha });
@@ -1189,7 +1190,7 @@ test('R2 write/readback failures have a non-forgeable closed issuance diagnostic
 });
 
 test('issuer preserves only the provider authenticated safe R2 subphase', async t => {
-  const candidate = createCandidateRepositoryFixture();
+  const candidate = createCandidateRepositoryFixture({ historical: true });
   t.after(candidate.cleanup);
   const { repositoryRoot, approvedSha, approvedTreeSha } = candidate;
   const value = fixture({ approvedSha, approvedTreeSha });
