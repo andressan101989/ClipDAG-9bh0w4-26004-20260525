@@ -79,10 +79,23 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(registrar, /prepareB2ReleaseMaterialScope/u);
   const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');
   assert.ok(planBoundary > 0);
+  const steps = registrar.split('\n      - name: ');
+  const journalStepNames = [
+    'Initialize only the protected B2 journal genesis',
+    'Authenticate and record completed B2 review',
+    'Verify exact B2 migration plan with persistent consent',
+  ];
+  const [initialize, record] = journalStepNames.map(name => steps.find(step => step.startsWith(name + '\n')));
+  assert.ok(initialize && record);
+  assert.match(initialize, /if:.*inputs\.mode == 'release_v2_journal_initialize' \}\}/u);
+  assert.match(initialize, /createProtectedB2JournalStore\(\{ environment: process\.env \}\)\.initializeGenesis\(\)/u);
+  assert.doesNotMatch(initialize, /SUPABASE_|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|control\.record|executeProtectedB2Persistent/u);
+  assert.match(record, /if:.*inputs\.mode == 'release_v2_record' \}\}/u);
+  assert.doesNotMatch(record, /initializeGenesis|executeProtectedB2Persistent/u);
   assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
-  assert.match(registrar.slice(0, planBoundary), /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER:.*secrets\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
-  assert.match(registrar.slice(0, planBoundary), /signB2PersistentOwnerDecision\(review, env\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER\)/u);
-  assert.match(registrar.slice(0, planBoundary), /control\.record\(attested, evidence\)/u);
+  assert.match(record, /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER:.*secrets\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
+  assert.match(record, /signB2PersistentOwnerDecision\(review, env\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER\)/u);
+  assert.match(record, /control\.record\(attested, evidence\)/u);
   assert.doesNotMatch(registrar, /deployments:\s*write|id-token:\s*write|cancel-in-progress:\s*true/u);
   assert.match(registrar, /group:.*release_v2_record.*nelyon-owner-decision.*\|\| 'nelyon-supabase-production'/u);
   assert.match(registrar, /queue:\s*max/u);
@@ -95,14 +108,22 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(controlledPlan, /inputs\.mode == 'release_v2_plan'/u);
   assert.match(controlledPlan, /executeProtectedB2PersistentPlan/u);
   assert.match(controlledPlan, /NELYON_RELEASE_DISPATCHER_ID/u);
-  assert.doesNotMatch(controlledPlan, /db push|functions deploy|authority-issue/u);
+  assert.doesNotMatch(controlledPlan, /db push|functions deploy|authority-issue|release_v2_record|release_v2_journal_initialize/u);
   assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY:'));
   assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN:'));
-  assert.equal([...registrar.matchAll(/NELYON_RELEASE_JOURNAL_GENESIS_SHA256:/gu)].length, 2);
-  assert.equal([...registrar.matchAll(/NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN:/gu)].length, 2);
+  for (const [binding, source] of [
+    ['NELYON_RELEASE_JOURNAL_GENESIS_SHA256', 'vars'],
+    ['NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN', 'secrets'],
+  ]) {
+    const assignment = new RegExp(`^[ \t]+${binding}: (.*)$`, 'gmu');
+    const scopedBindings = steps.flatMap(step => [...step.matchAll(assignment)].map(([, value]) =>
+      [step.split('\n', 1)[0], value]));
+    assert.deepEqual(scopedBindings, journalStepNames.map(name => [name, `\${{ ${source}.${binding} }}`]), binding);
+  }
   assert.doesNotMatch(registrar, /createR2B2ReleaseJournalStore/u);
   const plan = job('plan', 'private-authority-check');
   assert.match(plan, /inputs\.mode != 'release_v2_record'/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_journal_initialize'/u);
   assert.match(plan, /inputs\.mode != 'release_v2_plan'/u);
   assert.match(plan, /inputs\.mode != 'release_v2_gate'/u);
   assert.match(controlledPlan, /executeProtectedB2PersistentGate/u);
