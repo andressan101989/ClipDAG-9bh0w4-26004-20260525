@@ -27,6 +27,7 @@ import { createB2Executor, createB2HttpAdapter, runB2HermeticConnection, runB2Pr
   planB2FunctionStage, prepareB2FunctionLaunch, reconcileB2FunctionStage, runB2ProtectedFunctions,
   runB2ProtectedMigration } from './nelyon-b2-explicit-connection.mjs';
 import { canonicalB2FunctionDeploymentProof } from './nelyon-b2-function-deployment-proof.mjs';
+import { B2_AUTHORITY_CATALOG_RECORD_COUNT_V2, B2_AUTHORITY_DATABASE_RECORD_COUNT_V2 } from './nelyon-b2-authority-preparation.mjs';
 import {
   readTrustedB2HistoricalDescriptorBytes,
   readTrustedB2RecoveryFunctionDeploymentProof,
@@ -45,26 +46,37 @@ import {
   verifyConcurrency,
   verifyEnvironmentSnapshot,
   parseFunctionConfig,
+  proposeV2VerifiedBaseline,
   verifyFunctionContractAtRepository,
   runCli as runReleaseCli,
   validatePolicy,
   verifyAdminRecoveryPostcheckChainProvenance,
   verifyAdminRecoverySourceProvenance,
   verifyPendingB2RecoveryAuthority,
+  verifyV2BaselineSuccessor,
+  verifyV2CronOperation,
+  verifyV2FinalPlan,
 } from './nelyon-production-release.mjs';
 import {
   captureB2AuthorityObservation,
   captureB2ReleaseFinancePrestate,
+  captureB2ReleaseFinancePostcheck,
+  captureB2ReleaseClosureInfrastructure,
+  captureB2ReleaseCronOperation,
   captureB2ReleaseMigrationLedger,
   captureB2ReleaseMigrationPrestate,
   captureB2ReleaseMigrationProgress,
   captureReviewedB2FunctionReadback,
   planReadOnlyMigrations,
+  projectB2BaselineFunctions,
+  projectProductionBaselineFinance,
   captureProductionSnapshot,
   createB2ReleaseEvidenceRenewal,
   readB2EdgeArchive,
   readSnapshotDiagnostic,
   verifyB2AuthorityObservation,
+  verifyB2FunctionBaselinePrestate,
+  verifyFreshB2ReleaseEvidence,
   verifyProductionPreSnapshot,
   verifyProductionRecoverySnapshot,
   verifyProductionSnapshotPair,
@@ -1555,9 +1567,10 @@ export async function executeB2PersistentMigrationsCheckpoint({ material, store,
     || authority.value.publicContractSha256 !== material.scope.publicContractSha256
     || !/^[0-9a-f]{64}$/u.test(plan.value.remote_migration_inventory_sha256 ?? '')
     || predecessor?.ledgerSha256 !== plan.value.remote_migration_inventory_sha256
-    || successorCatalog?.schemaVersion !== 1 || !Array.isArray(records) || records.length !== 113) throw new Error('blocked');
+    || successorCatalog?.schemaVersion !== 2 || !Array.isArray(records)
+    || records.length !== B2_AUTHORITY_CATALOG_RECORD_COUNT_V2) throw new Error('blocked');
   const database = records.filter(record => record.kind !== 'function_inventory');
-  if (database.length !== 105) throw new Error('blocked');
+  if (database.length !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2) throw new Error('blocked');
   const catalogSha256 = sha256Hex(canonicalJson(database));
   const expectedPostStateSha256 = sha256Hex(b2ReadinessCheckpointBytes(material, stage, {
     authoritySha256: authority.sha256, catalogSha256,
@@ -1594,22 +1607,7 @@ export async function executeB2PersistentMigrationsCheckpoint({ material, store,
   return Object.freeze({ releaseId, checkpoint });
 }
 
-/** Deploy or reconcile exactly the next approved Edge function. Each verified
- * checkpoint pins the actual provider receipt independently of its expected plan. */
-export async function executeB2PersistentFunctionCheckpoint({ material, store, archive, approval, execution,
-  renewal, verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch }) {
-  if ([verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch]
-    .some(callback => typeof callback !== 'function' || types.isProxy(callback))) throw new Error('blocked');
-  const { releaseId } = material;
-  async function verifyRun() {
-    const run = await verifyExecution();
-    if (run?.runId !== execution.runId || run.runAttempt !== execution.runAttempt
-      || run.releaseId !== releaseId || run.runAttempt !== 1) throw new Error('blocked');
-  }
-  await verifyRun();
-  const readControl = createB2ReleaseConsentControl(store);
-  const release = await readControl.readReleaseProgress(approval);
-  if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256) throw new Error('blocked');
+async function readB2PersistentFunctionChain({ material, release, archive, verifyPrerequisites, readRows, readback }) {
   const authority = release.checkpoints.find(item => item.stage === 'authority' && item.status === 'VERIFIED');
   const migrations = release.checkpoints.find(item => item.stage === 'migrations' && item.status === 'VERIFIED');
   if (!authority || !migrations) throw new Error('blocked');
@@ -1663,16 +1661,40 @@ export async function executeB2PersistentFunctionCheckpoint({ material, store, a
     }
   }
   const prerequisites = { authority: approved, authoritySha256: authority.expectedPostStateSha256, migrations };
-  await verifyPrerequisites(prerequisites);
+  const database = await verifyPrerequisites(prerequisites);
   await verifyPriorFunctions();
   if (!selected) {
     const live = await readRows();
     const normalize = rows => rows.map(({ slug, status, version, verify_jwt, ezbr_sha256 }) =>
       ({ slug, status, version, verify_jwt, ezbr_sha256 })).sort((a, b) => a.slug.localeCompare(b.slug));
     if (!same(normalize(live), normalize(inventory))) throw new Error('blocked');
-    return Object.freeze({ releaseId, complete: true, checkpoint: null });
   }
+  return { ...prerequisites, selected, inventory, database };
+}
 
+async function verifyB2PersistentRun(material, execution, verifyExecution) {
+  const run = await verifyExecution();
+  if (run?.runId !== execution.runId || run.runAttempt !== execution.runAttempt
+    || run.releaseId !== material.releaseId || run.runAttempt !== 1) throw new Error('blocked');
+}
+
+/** Deploy or reconcile exactly the next approved Edge function. Each verified
+ * checkpoint pins the actual provider receipt independently of its expected plan. */
+export async function executeB2PersistentFunctionCheckpoint({ material, store, archive, approval, execution,
+  renewal, verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch }) {
+  if ([verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch]
+    .some(callback => typeof callback !== 'function' || types.isProxy(callback))) throw new Error('blocked');
+  const { releaseId } = material;
+  await verifyB2PersistentRun(material, execution, verifyExecution);
+  const readControl = createB2ReleaseConsentControl(store);
+  const release = await readControl.readReleaseProgress(approval);
+  if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256) throw new Error('blocked');
+  const { selected, authority, authoritySha256, migrations } = await readB2PersistentFunctionChain({
+    material, release, archive, verifyPrerequisites, readRows, readback,
+  });
+  if (!selected) return Object.freeze({ releaseId, complete: true, checkpoint: null });
+  const prerequisites = { authority, authoritySha256, migrations };
+  const receiptKind = stage => `${stage}:provider-receipt`;
   const { stage, plan, expected, checkpoint, contract } = selected;
   const inspect = () => reconcileB2FunctionStage({ plan, readRows, readback: target => readback({ contract, ...target }) });
   const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
@@ -1700,7 +1722,7 @@ export async function executeB2PersistentFunctionCheckpoint({ material, store, a
   const minimumValidityMs = 125_000;
   const result = await control.executeFunctionStage(approval, { stage, expectedPostStateSha256: expected,
     runId: execution.runId, runAttempt: execution.runAttempt, minimumValidityMs }, renewal, (permit, dispatch) => dispatch(async () => {
-    await verifyRun();
+    await verifyB2PersistentRun(material, execution, verifyExecution);
     await verifyPrerequisites(prerequisites);
     await requireBefore();
     await verifyFunction(contract);
@@ -1715,36 +1737,237 @@ export async function executeB2PersistentFunctionCheckpoint({ material, store, a
   return Object.freeze({ releaseId, complete: false, checkpoint: result });
 }
 
+const B2_TERMINAL_RESULTS = Object.freeze({
+  postcheck: 'POSTCHECK_VERIFIED',
+  baseline: 'BASELINE_VERIFIED',
+  'final-plan': 'NO_PRODUCTIVE_CHANGES',
+});
+
+function b2TerminalReceiptKind(stage) { return `${stage}:provider-receipt`; }
+
+async function readB2TerminalReceipt({ archive, material, checkpoint, expected, binding }) {
+  if (checkpoint?.status !== 'VERIFIED' || checkpoint.expectedPostStateSha256 !== expected) throw new Error('blocked');
+  const kind = b2TerminalReceiptKind(checkpoint.stage);
+  const value = await readB2ReadinessCheckpoint(archive, material, kind, checkpoint.providerReceiptSha256);
+  if (canonicalJson(value) !== canonicalJson({
+    intentId: checkpoint.intentId, fence: checkpoint.fence, binding,
+    result: B2_TERMINAL_RESULTS[checkpoint.stage], proof: value.proof,
+    evidenceSha256: value.evidenceSha256,
+  }) || !/^[0-9a-f]{64}$/u.test(value.evidenceSha256 ?? '')
+    || !value.proof || typeof value.proof !== 'object' || Array.isArray(value.proof)) throw new Error('blocked');
+  return value.proof;
+}
+
+/** Close one stage with a receipt from the same chain as the provider mutations.
+ * Observations may be repeated. A pending read never authorizes another effect. */
+export async function executeB2PersistentTerminalCheckpoint({ stage, material, store, archive, approval, execution,
+  renewal, verifyExecution, verifyPrerequisites, readRows, readback, observe }) {
+  if (!Object.hasOwn(B2_TERMINAL_RESULTS, stage)
+    || [verifyExecution, verifyPrerequisites, readRows, readback, observe]
+      .some(callback => typeof callback !== 'function' || types.isProxy(callback))) throw new Error('blocked');
+  const { releaseId, scope } = material;
+  await verifyB2PersistentRun(material, execution, verifyExecution);
+  const readControl = createB2ReleaseConsentControl(store);
+  const release = await readControl.readReleaseProgress(approval);
+  if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256
+    || sha256Hex(canonicalJson(material.manifest)) !== scope.manifestSha256) throw new Error('blocked');
+  const chain = await readB2PersistentFunctionChain({ material, release, archive, verifyPrerequisites, readRows, readback });
+  if (chain.selected) throw new Error('blocked');
+  const checkpoints = material.manifest.functions.map(item =>
+    release.checkpoints.find(checkpoint => checkpoint.stage === `function:${item.name}`));
+  const mutationRunIds = [...new Set([chain.migrations, ...checkpoints].map(item => item.runId))];
+  const originalFinanceRun = chain.authority.financePrestate?.runId;
+  const runIds = [...new Set([...mutationRunIds, ...release.checkpoints.map(item => item.runId), execution.runId,
+    ...(originalFinanceRun ? [originalFinanceRun] : [])])]
+    .sort((left, right) => left.length - right.length || left.localeCompare(right));
+  const binding = {
+    releaseId, materialSha256: material.sha256, approvedSha: scope.reviewedSourceSha,
+    approvedTreeSha: scope.reviewedSourceTreeSha, manifestSha256: scope.manifestSha256,
+    authoritySha256: chain.authoritySha256, migrationsSha256: chain.migrations.expectedPostStateSha256,
+    functionReceiptSha256s: checkpoints.map(item => item.providerReceiptSha256),
+  };
+  const terminal = {};
+  const previous = {};
+  let expected;
+  for (const kind of Object.keys(B2_TERMINAL_RESULTS)) {
+    const bound = { ...binding, previous: { ...previous } };
+    expected = sha256Hex(b2ReadinessCheckpointBytes(material, kind, bound));
+    if (kind === stage) {
+      binding.previous = bound.previous;
+      break;
+    }
+    const checkpoint = release.checkpoints.find(item => item.stage === kind);
+    const proof = await readB2TerminalReceipt({ archive, material, checkpoint, expected, binding: bound });
+    previous[kind] = checkpoint.providerReceiptSha256;
+    terminal[kind] = { proof, receiptSha256: checkpoint.providerReceiptSha256 };
+  }
+  const prior = release.checkpoints.find(item => item.stage === stage);
+  async function capture() {
+    await verifyB2PersistentRun(material, execution, verifyExecution);
+    const minimumValidityMs = 30_000;
+    const evidence = await renewal.current(minimumValidityMs);
+    verifyFreshB2ReleaseEvidence(evidence, { releaseId, approvedSha: scope.reviewedSourceSha,
+      approvedTreeSha: scope.reviewedSourceTreeSha, minimumValidityMs, requestedAt: new Date().toISOString() });
+    const observation = await observe({ ...chain, binding, terminal, runIds, lastMutationAt: checkpoints.at(-1).verifiedAt });
+    if (observation === null) return null;
+    if (observation?.result !== B2_TERMINAL_RESULTS[stage]) throw new Error('blocked');
+    const { result, ...proof } = observation;
+    return { result, proof, evidenceSha256: evidence.evidenceSha256 };
+  }
+  if (release.status === 'REVOKED') {
+    if (stage !== 'postcheck') throw new Error('blocked');
+    return Object.freeze({ releaseId, result: 'REVOKED', observation: (await capture())?.result ?? 'PENDING_EVIDENCE' });
+  }
+  const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
+    if (intent.stage !== stage || intent.releaseId !== releaseId || intent.expectedPostStateSha256 !== expected) throw new Error('blocked');
+    if (intent.status === 'VERIFIED') {
+      await readB2TerminalReceipt({ archive, material, checkpoint: intent, expected, binding });
+      return { postStateSha256: expected, providerReceiptSha256: intent.providerReceiptSha256 };
+    }
+    const observed = await capture();
+    if (observed === null) return null;
+    const bytes = b2ReadinessCheckpointBytes(material, b2TerminalReceiptKind(stage), {
+      intentId: intent.intentId, fence: intent.fence, binding, ...observed,
+    });
+    const providerReceiptSha256 = sha256Hex(bytes);
+    await archive.publishBySha256(providerReceiptSha256, bytes);
+    const saved = await archive.getBySha256(providerReceiptSha256);
+    if (!Buffer.isBuffer(saved) || !saved.equals(bytes)) throw new Error('blocked');
+    return { postStateSha256: expected, providerReceiptSha256 };
+  } });
+  if (prior && prior.expectedPostStateSha256 !== expected) throw new Error('blocked');
+  const checkpoint = await control.executeStage(approval, { stage, expectedPostStateSha256: expected,
+    runId: execution.runId, runAttempt: execution.runAttempt, minimumValidityMs: 30_000 }, renewal, () => {});
+  return Object.freeze({ releaseId, checkpoint, result: checkpoint.status === 'VERIFIED'
+    ? B2_TERMINAL_RESULTS[stage] : 'PENDING_EVIDENCE' });
+}
+
+async function observeProtectedB2Closure({ stage, material, policy, policyBytes, runtimePolicy, runtimePolicyBytes,
+  runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles, authority, database, inventory,
+  binding, terminal, runIds, lastMutationAt, prepareBaseline }) {
+  const { previous, ...identity } = binding;
+  const { releaseId, approvedSha, manifestSha256 } = identity;
+  const provider = { token, fetchImpl };
+  let tick;
+  if (stage === 'postcheck') {
+    const observed = await captureB2ReleaseCronOperation({ ...provider, cron: database.cron, after: lastMutationAt });
+    if (observed === null) return null;
+    tick = verifyV2CronOperation(observed, { cron: database.cron, after: lastMutationAt });
+  }
+  const financeEvidence = await captureB2ReleaseFinancePostcheck({ ...provider, policy, releaseId, runIds,
+    ledgerSha256: database.ledgerSha256, predecessor: authority.financePrestate });
+  const infrastructure = await captureB2ReleaseClosureInfrastructure({ ...provider, database, authority, policy });
+  const names = [...policy.supabase.managed_functions, 'process-scheduled-publications'];
+  const functions = projectB2BaselineFunctions(inventory, names, policy.baseline.blocked_resources);
+  const finance = { ...projectProductionBaselineFinance(financeEvidence.finance, infrastructure.migrations.latest),
+    premium_transaction_count: financeEvidence.finance.premium_transaction_count };
+  const poststate = { ...infrastructure, ...functions, finance };
+  const planSha = stage === 'final-plan' ? runtimeSha : approvedSha;
+  const migrationPlan = planReadOnlyMigrations({
+    projectRef: material.scope.projectRef, sourceSha: planSha, migrationsEnabled: true, localFiles,
+    remoteRows: database.ledger.items.map(({ version }) => ({ version })),
+    manifest: { identity: { approved_sha: planSha }, resources: { migrations: [] } },
+  });
+  if (migrationPlan.pending_files.length !== 0 || migrationPlan.pending_versions.length !== 0) throw new Error('blocked');
+  // All database and Edge resources have already been reconciled against the
+  // installed provider catalog and the independently reviewed source bytes.
+  const plan = { schema_version: 1, result: 'NO PRODUCTIVE CHANGES',
+    identity: { release_id: releaseId, approved_sha: planSha },
+    baseline: { sha: approvedSha, origin_main_sha: runtimeSha },
+    delta: { files: [], productive_change_count: 0 },
+    resources: { functions: [], function_contracts: [], migrations: [], config_changed: false }, blockers: [] };
+  if (stage === 'postcheck') {
+    return { schemaVersion: 1, result: 'POSTCHECK_VERIFIED', ...identity,
+      database: { ledgerSha256: database.ledgerSha256, catalog: database.catalog,
+        migrationNamesSha256: sha256Hex(canonicalJson(infrastructure.migrations.items)) },
+      operation: { tick, functions: material.manifest.functions.map(contract => {
+        const row = inventory.find(item => item.slug === contract.name);
+        return { name: row.slug, sourceSha256: contract.source_sha256, providerPackageSha256: row.ezbr_sha256,
+          verifyJwt: row.verify_jwt, version: row.version };
+      }) },
+      finance: financeEvidence.verification, baseline: { observed_at: new Date().toISOString(), ...poststate }, plan };
+  }
+  const postcheck = { result: B2_TERMINAL_RESULTS.postcheck, ...terminal.postcheck.proof };
+  verifyV2CronOperation(postcheck.operation.tick, { cron: database.cron, after: lastMutationAt });
+  const postcheckReceiptSha256 = sha256Hex(canonicalJson(postcheck));
+  const snapshot = { complete: true, candidate_sha: approvedSha, project_ref: material.scope.projectRef,
+    source: 'owner-control-plane', workflow_runtime: false, reviewed_policy_sha256: material.scope.policySha256,
+    prior_release: { kind: 'post-release', release_id: releaseId, manifest_sha256: manifestSha256,
+      postcheck_evidence_sha256: postcheckReceiptSha256 }, ...postcheck.baseline };
+  // Revalidate the static poststate. A legitimate concurrent transaction can
+  // change commerce inventory; its attribution was checked again above.
+  const stableFinance = ({ premium_transaction_count, ...stable }) => stable;
+  const { observed_at, finance: historicalFinance, ...recorded } = postcheck.baseline;
+  const { finance: currentFinance, ...current } = poststate;
+  if (canonicalJson(current) !== canonicalJson(recorded)
+    || canonicalJson(stableFinance(currentFinance)) !== canonicalJson(stableFinance(historicalFinance))) throw new Error('blocked');
+  const proposal = { policy, policyBytes, material, postcheck, postcheckReceiptSha256, snapshot, owner: material.scope.owner };
+  if (stage === 'baseline') {
+    if (runtimeSha === approvedSha) {
+      const proposed = proposeV2VerifiedBaseline({ ...proposal, currentBaseline: policy.baseline });
+      prepareBaseline(Object.freeze({ releaseId, policySha256: proposed.digest, bytes: proposed.bytes,
+        approvedSha, postcheckReceiptSha256, postcheckJournalReceiptSha256: terminal.postcheck.receiptSha256 }));
+      return null;
+    }
+    const commit = await observer.verifyPersistentBaselineCommit({ approvedSha, currentSha: runtimeSha, currentTreeSha: runtimeTreeSha });
+    return verifyV2BaselineSuccessor({ ...proposal, currentBaseline: runtimePolicy.baseline,
+      successorPolicyBytes: runtimePolicyBytes, commit });
+  }
+  verifyB2FunctionBaselinePrestate(inventory, runtimePolicy);
+  const verified = verifyV2FinalPlan({ material, postcheckReceiptSha256,
+    baselineReceipt: { result: B2_TERMINAL_RESULTS.baseline, ...terminal.baseline.proof },
+    plan, policySha256: sha256Hex(runtimePolicyBytes), currentSha: runtimeSha, currentTreeSha: runtimeTreeSha });
+  return { ...verified, result: B2_TERMINAL_RESULTS['final-plan'],
+    financeSha256: sha256Hex(canonicalJson(financeEvidence.verification)),
+    migrationPlanSha256: sha256Hex(canonicalJson(migrationPlan)) };
+}
+
 /** A protected invocation can act only on the checkpoint named by its authenticated job. */
 async function executeProtectedB2PersistentStage({ environment, repositoryRoot, fetchImpl = fetch }, stage) {
   const env = (name, pattern) => environmentText(environment, name, pattern);
   const shaPattern = /^[0-9a-f]{40}$/u;
-  const sha = env('GITHUB_SHA', shaPattern);
+  const sha = env('INPUT_APPROVED_SHA', shaPattern);
+  const runtimeSha = env('GITHUB_SHA', shaPattern);
+  const isTerminal = Object.hasOwn(B2_TERMINAL_RESULTS, stage);
   const releaseId = env('INPUT_RELEASE_ID', /^nelyon-b2-v2-[0-9a-f]{64}$/u);
   const repository = env('GITHUB_REPOSITORY', /^andressan101989\/ClipDAG-9bh0w4-26004-20260525$/u);
   const workflowPath = '.github/workflows/nelyon-production-release.yml';
   const root = realpathSync(repositoryRoot);
-  const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', root, ...args],
-    { encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const gitBytes = (...args) => execFileSync('git', ['--no-replace-objects', '-C', root, ...args],
+    { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const git = (...args) => gitBytes(...args).toString('utf8').trim();
+  const policyPath = '.github/nelyon-production-release-policy.json';
+  const hasSuccessor = runtimeSha !== sha;
+  const runtimeTreeSha = git('rev-parse', 'HEAD^{tree}');
   if (process.versions.node !== '24.21.0' || env('GITHUB_EVENT_NAME', /^workflow_dispatch$/u) !== 'workflow_dispatch'
     || env('GITHUB_REF', /^refs\/heads\/main$/u) !== 'refs/heads/main'
     || env('GITHUB_WORKFLOW_REF', /^.{1,1024}$/u) !== repository + '/' + workflowPath + '@refs/heads/main'
-    || env('INPUT_APPROVED_SHA', shaPattern) !== sha || git('rev-parse', 'HEAD') !== sha
-    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE|AUTHORITY|MIGRATIONS|FUNCTIONS)_ONLY$/u) !== `RELEASE_V2_${stage.toUpperCase()}_ONLY`) throw new Error('blocked');
+    || git('rev-parse', 'HEAD') !== runtimeSha
+    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE|AUTHORITY|MIGRATIONS|FUNCTIONS|POSTCHECK|BASELINE|FINAL_PLAN)_ONLY$/u)
+      !== `RELEASE_V2_${stage.toUpperCase().replace('-', '_')}_ONLY`) throw new Error('blocked');
+  if ((stage === 'final-plan' && !hasSuccessor)
+    || (hasSuccessor && (!['baseline', 'final-plan'].includes(stage)
+      || git('show', '-s', '--format=%P', runtimeSha) !== sha
+      || gitBytes('diff', '--name-only', '-z', sha, runtimeSha).toString('utf8') !== policyPath + '\0'))) throw new Error('blocked');
   const material = prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: sha,
-    approvedTreeSha: git('rev-parse', 'HEAD^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+    approvedTreeSha: git('rev-parse', `${sha}^{tree}`), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
   if (material.releaseId !== releaseId || material.scope.runtimeClosureSha256
     !== env('PROTECTED_CLOSURE', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
   const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
-  const policyBytes = boundedRead(path.join(root, '.github', 'nelyon-production-release-policy.json'), 2 * 1024 * 1024);
+  const policyBytes = gitBytes('show', `${sha}:${policyPath}`);
+  const runtimePolicyBytes = boundedRead(path.join(root, policyPath), 2 * 1024 * 1024);
   if (sha256Hex(policyBytes) !== material.scope.policySha256
-    || sha256Hex(policyBytes) !== env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
+    || !runtimePolicyBytes.equals(gitBytes('show', `${runtimeSha}:${policyPath}`))
+    || sha256Hex(runtimePolicyBytes) !== env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
   const policy = jsonBytes(policyBytes);
   validatePolicy(policy);
+  const runtimePolicy = hasSuccessor ? jsonBytes(runtimePolicyBytes) : policy;
+  if (hasSuccessor) validatePolicy(runtimePolicy);
   const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl, repository, workflowPath,
     githubToken: env('GITHUB_TOKEN', /^[\x21-\x7e]{1,2048}$/u), apiOrigin: 'https://api.github.com' });
   const executionInput = { materialInput, stage, runId: env('GITHUB_RUN_ID', /^[1-9][0-9]*$/u),
-    dispatcherId: env('NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u) };
+    dispatcherId: env('NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u),
+    ...(hasSuccessor ? { closureCommitSha: runtimeSha } : {}) };
   const execution = await observer.verifyPersistentExecutionRun(executionInput);
   const { r2Config, store } = createProtectedB2JournalRuntime({ environment, fetchImpl });
   const token = env('SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
@@ -1762,8 +1985,9 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     return Object.freeze({ ...plan, remote_migration_inventory_sha256: ledger.sha256 });
   }
   const control = createB2ReleaseConsentControl(store);
-  const observationOnlyAllowed = stage === 'migrations' || stage === 'functions';
+  const observationOnlyAllowed = stage === 'migrations' || stage === 'functions' || isTerminal;
   const reference = await control.readApprovalReference(materialInput).catch(error => {
+    if (isTerminal) return control.readObservationReference(materialInput);
     if (observationOnlyAllowed) return control.readReconciliationReference(materialInput);
     throw error;
   });
@@ -1831,17 +2055,10 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     if (result.checkpoint.status !== 'VERIFIED') throw new Error('blocked');
     return result;
   }
-  if (stage === 'functions') {
+  if (stage === 'functions' || isTerminal) {
     const projectRef = material.scope.projectRef;
     if (process.platform !== 'linux' || projectRef !== policy.supabase.project_ref) throw new Error('blocked');
-    const home = realpathSync(env('RUNNER_TEMP', /^.{1,4096}$/u));
-    const binaryPath = resolveInstalledLinuxCliBinary({
-      shimPath: env('NELYON_SUPABASE_CLI_SHIM', /^\/.{1,4095}$/u),
-      binarySha256: env('NELYON_SUPABASE_CLI_SHA256', /^[0-9a-f]{64}$/u),
-    });
     const functionManifest = readReviewedB2FunctionManifest(material);
-    const execute = createProtectedB2FunctionExecutor({ binary: binaryPath, repositoryRoot: root,
-      projectRef, token, home, execute: execFile });
     const verifyFunction = contract => {
       verifyFunctionContractAtRepository({ manifest: functionManifest, functionName: contract.name, repositoryRoot: root });
       const config = parseFunctionConfig(boundedRead(path.join(root, 'supabase', 'config.toml'), 2 * 1024 * 1024).toString('utf8'));
@@ -1853,14 +2070,17 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
       verifyPrerequisites: async ({ authority, authoritySha256, migrations }) => {
         const { migrationPrestate: predecessor, successorCatalog } = authority;
         const records = successorCatalog?.records;
-        if (successorCatalog?.schemaVersion !== 1 || !Array.isArray(records) || records.length !== 113) throw new Error('blocked');
+        if (successorCatalog?.schemaVersion !== 2 || !Array.isArray(records)
+          || records.length !== B2_AUTHORITY_CATALOG_RECORD_COUNT_V2) throw new Error('blocked');
         const database = records.filter(record => record.kind !== 'function_inventory');
         const catalogSha256 = sha256Hex(canonicalJson(database));
         const binding = b2ReadinessCheckpointBytes(material, 'migrations', { authoritySha256, catalogSha256 });
-        if (database.length !== 105 || sha256Hex(binding) !== migrations.expectedPostStateSha256) throw new Error('blocked');
+        if (database.length !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2
+          || sha256Hex(binding) !== migrations.expectedPostStateSha256) throw new Error('blocked');
         const observed = await captureB2ReleaseMigrationProgress({ token, fetchImpl, policy, predecessor, successorCatalog });
         if (observed.state !== 'VERIFIED' || observed.catalog?.count !== database.length
           || observed.catalog.sha256 !== catalogSha256) throw new Error('blocked');
+        return observed;
       },
       verifyFunction,
       readRows: () => deployedFunctionRows(environment, fetchImpl),
@@ -1870,9 +2090,30 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
         return captureReviewedB2FunctionReadback({ ...target, projectRef, contract: source, token, fetchImpl,
           readArchive: readB2EdgeArchive });
       },
-      prepareLaunch: contract => prepareB2FunctionLaunch({ projectRef, binaryPath, repositoryRoot: root,
-        token, name: contract.name, execute }),
     };
+    if (isTerminal) {
+      let baselineProposal;
+      const result = await executeB2PersistentTerminalCheckpoint({ ...stages, stage,
+        observe: context => observeProtectedB2Closure({ ...context, stage, material, policy, policyBytes,
+          runtimePolicy, runtimePolicyBytes, runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles,
+          prepareBaseline: proposal => { baselineProposal = proposal; } }),
+      });
+      if (!baselineProposal) return result;
+      // Proposal publication is not an authorization to merge. Check the
+      // signed consent again even when resuming a dispatched observation.
+      await control.readActive(approval);
+      await verifyB2PersistentRun(material, execution, async () => (await inspectGatePolicy()).verifiedRun);
+      return Object.freeze({ ...result, result: 'BASELINE_PROMOTION_PENDING', baselineProposal });
+    }
+    const home = realpathSync(env('RUNNER_TEMP', /^.{1,4096}$/u));
+    const binaryPath = resolveInstalledLinuxCliBinary({
+      shimPath: env('NELYON_SUPABASE_CLI_SHIM', /^\/.{1,4095}$/u),
+      binarySha256: env('NELYON_SUPABASE_CLI_SHA256', /^[0-9a-f]{64}$/u),
+    });
+    const execute = createProtectedB2FunctionExecutor({ binary: binaryPath, repositoryRoot: root,
+      projectRef, token, home, execute: execFile });
+    stages.prepareLaunch = contract => prepareB2FunctionLaunch({ projectRef, binaryPath, repositoryRoot: root,
+      token, name: contract.name, execute });
     let last = null;
     for (const ignored of material.manifest.functions) {
       const next = await executeB2PersistentFunctionCheckpoint(stages);
@@ -1891,6 +2132,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     const observation = await captureB2AuthorityObservation({ approvedSha: sha, approvedTreeSha,
       backupPolicy: policy.supabase.backup, token, fetchImpl, repository });
     const prepared = prepare(observation);
+    verifyB2FunctionBaselinePrestate(prepared.functionPrestate.items, policy);
     const migrationPrestate = await captureB2ReleaseMigrationPrestate({ token, fetchImpl, policy,
       advisorBaselineItems: observation.securityAdvisor.baselineItems });
     const freshPlan = await capturePlan();
@@ -1928,6 +2170,18 @@ export function executeProtectedB2PersistentMigrations(options) {
 
 export function executeProtectedB2PersistentFunctions(options) {
   return executeProtectedB2PersistentStage(options, 'functions');
+}
+
+export function executeProtectedB2PersistentPostcheck(options) {
+  return executeProtectedB2PersistentStage(options, 'postcheck');
+}
+
+export function executeProtectedB2PersistentBaseline(options) {
+  return executeProtectedB2PersistentStage(options, 'baseline');
+}
+
+export function executeProtectedB2PersistentFinalPlan(options) {
+  return executeProtectedB2PersistentStage(options, 'final-plan');
 }
 
 export async function executeAuthorityObservation({ invocation, environment, fetchImpl, repositoryRoot,

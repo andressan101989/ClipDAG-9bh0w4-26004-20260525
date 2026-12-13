@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 
 import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
 import { createReleaseAuthorityContext } from '../scripts/nelyon-release-authority-context.mjs';
-import { b2DatabaseFunctionMatrix } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
+import { b2DatabaseFunctionMatrix, readHistoricalB2Migration } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
 import { b2SyntheticCompleteSuccessorCatalog } from './fixtures/nelyonB2CompleteAuthorityFixture.mjs';
 import {
   B2_ADVISOR_AUTHORIZATION_CONTRACT_SHA256,
@@ -30,7 +30,7 @@ const INTEGRATION = 'c'.repeat(40);
 const TREE = 'd'.repeat(40);
 const MIGRATION_PATH = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
 const FUNCTION_PATH = 'supabase/functions/process-scheduled-publications/index.ts';
-const migrationBytes = readFileSync(new URL(`../${MIGRATION_PATH}`, import.meta.url));
+const migrationBytes = readHistoricalB2Migration();
 const hash = value => createHash('sha256').update(value).digest('hex');
 const ADVISOR_VERIFIER_SHA256 = hash(readFileSync(new URL('../scripts/nelyon-b2-authority-preparation.mjs', import.meta.url)));
 const ADVISOR_TESTS_SHA256 = hash(readFileSync(new URL('./nelyonB2AuthorityPreparation.test.mjs', import.meta.url)));

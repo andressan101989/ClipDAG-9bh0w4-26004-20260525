@@ -14,6 +14,7 @@ import {
 } from './nelyon-b2-recovery-provenance.mjs';
 import { createReleaseAuthorityContext, publicAuthorityReceipt, assertAuthorityReceiptMatch } from './nelyon-release-authority-context.mjs';
 import { assertB2CatalogSecurityCoverage } from './nelyon-b2-source-parity.mjs';
+import { B2_AUTHORITY_DATABASE_RECORD_COUNT_V2 } from './nelyon-b2-authority-preparation.mjs';
 import {
   b2FunctionManifestSha256,
   canonicalB2FunctionDeploymentProof,
@@ -8366,6 +8367,289 @@ export function proposeVerifiedBaseline({ policy, evidence, owner, source = 'own
   };
   const bytes = canonicalJson(proposed);
   return { bytes, digest: sha256Hex(bytes), policy: proposed };
+}
+
+const V2_BASELINE_POSTSTATE_KEYS = Object.freeze([
+  'observed_at', 'migrations', 'functions', 'config', 'cron_security', 'finance', 'health',
+]);
+const V2_POLICY_PATH = '.github/nelyon-production-release-policy.json';
+
+function assertV2MaterialForBaseline(material, code) {
+  const scope = material?.scope;
+  if (scope?.schemaVersion !== 2 || scope.kind !== 'nelyon-b2-release-material'
+    || scope.owner !== 'andressan101989'
+    || scope.repository !== 'andressan101989/ClipDAG-9bh0w4-26004-20260525'
+    || scope.workflowPath !== '.github/workflows/nelyon-production-release.yml'
+    || scope.environment !== 'production' || scope.branch !== 'refs/heads/main'
+    || scope.projectRef !== 'aewwdlvbwpczqyvkwvvj'
+    || ![scope.reviewedSourceSha, scope.reviewedSourceTreeSha, scope.baselineSha].every(value => SHA_PATTERN.test(value ?? ''))
+    || ![scope.policySha256, scope.manifestSha256, scope.publicContractSha256, scope.runtimeClosureSha256]
+      .every(value => B2_HEX64.test(value ?? ''))
+    || material.sha256 !== sha256Hex(canonicalJson(scope))
+    || material.releaseId !== `nelyon-b2-v2-${material.sha256}`
+    || scope.manifestSha256 !== sha256Hex(canonicalJson(material.manifest))) {
+    deny(code, 'V2 material identity or manifest differs from the pinned reviewed release');
+  }
+}
+
+function assertV2NoChangePlan(plan, { releaseId, approvedSha, baselineSha, currentSha }, code) {
+  const resources = plan?.resources;
+  if (plan?.schema_version !== 1 || plan.result !== 'NO PRODUCTIVE CHANGES'
+    || plan.identity?.release_id !== releaseId || plan.identity?.approved_sha !== approvedSha
+    || plan.baseline?.sha !== baselineSha
+    || (currentSha !== undefined && plan.baseline.origin_main_sha !== currentSha)
+    || plan.delta?.productive_change_count !== 0 || !Array.isArray(plan.delta.files)
+    || plan.delta.files.some(file => file?.path !== V2_POLICY_PATH)
+    || plan.delta.files.length > 1
+    || !Array.isArray(plan.blockers) || plan.blockers.length !== 0
+    || !resources || resources.config_changed !== false
+    || !Array.isArray(resources.functions) || resources.functions.length !== 0
+    || !Array.isArray(resources.function_contracts) || resources.function_contracts.length !== 0
+    || !Array.isArray(resources.migrations) || resources.migrations.length !== 0
+    || Object.keys(resources).some(key => !['functions', 'function_contracts', 'migrations', 'config_changed'].includes(key))) {
+    deny(code, 'V2 completion requires the exact no-drift, no-productive-change plan');
+  }
+}
+
+/** Parse only the sanitized proof produced by the adapter's exact native
+ * cron/request/HTTP join. Raw SQL provenance remains the adapter's obligation. */
+export function verifyV2CronOperation(tick, { cron, after } = {}) {
+  const code = 'INVALID_V2_CRON_OPERATION';
+  assertExactKeys(tick, ['jobId', 'runId', 'backendPid', 'requestId', 'netRequestId', 'cronStartedAt',
+    'dispatchedAt', 'workerFinishedAt', 'httpRespondedAt', 'httpStatus', 'status', 'counts', 'publicationObserved'],
+  code, 'V2 natural cron operation');
+  const counters = ['claimed', 'published', 'retried', 'terminal', 'stale'];
+  assertExactKeys(tick.counts, counters, code, 'V2 worker counters');
+  const times = ['cronStartedAt', 'dispatchedAt', 'workerFinishedAt', 'httpRespondedAt'].map(key => {
+    const value = tick[key];
+    return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) ? Date.parse(value) : NaN;
+  });
+  if (![tick.jobId, tick.runId, tick.netRequestId].every(value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value))
+    || !Number.isSafeInteger(tick.backendPid) || tick.backendPid < 1
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(tick.requestId ?? '')
+    || tick.httpStatus !== 200 || typeof tick.publicationObserved !== 'boolean'
+    || counters.some(key => !Number.isSafeInteger(tick.counts[key]) || tick.counts[key] < 0 || tick.counts[key] > 10)
+    || tick.counts.claimed !== counters.slice(1).reduce((sum, key) => sum + tick.counts[key], 0)
+    || tick.status !== (tick.counts.claimed === 0 ? 'completed_empty' : 'completed_activity')
+    || tick.publicationObserved !== (tick.counts.published > 0)
+    || times.some(value => !Number.isFinite(value))
+    || times.some((value, index) => index > 0 && value < times[index - 1])
+    || (after !== undefined && (!Number.isFinite(Date.parse(after)) || times[1] <= Date.parse(after)))) {
+    deny(code, 'natural cron execution identity, counters or chronology differs');
+  }
+  if (cron !== undefined) {
+    const items = Array.isArray(cron) ? cron : cron?.items;
+    const name = 'process-scheduled-publications-b2';
+    const jobs = Array.isArray(items) ? items.filter(row => row?.jobname === name) : [];
+    const job = jobs[0];
+    if (jobs.length !== 1 || job.jobid !== tick.jobId || job.active !== true
+      || job.schedule !== '* * * * *' || job.database !== 'postgres' || job.username !== 'postgres'
+      || job.command_sha256 !== sha256Hex('select public.wake_scheduled_publications_b2_v1()')) {
+      deny(code, 'natural worker tick does not belong to the sole active canonical cron');
+    }
+  }
+  return structuredClone(tick);
+}
+
+/** Pure validation/proposal only. The protected owner control plane must
+ * authenticate the owner and pin the postcheck receipt from the live journal
+ * before calling this helper. A caller-supplied owner/source is not consent.
+ * postcheck.baseline contains the seven complete normalized poststate sections
+ * below; snapshot adds the existing owner-baseline metadata. Neither workflow
+ * completion nor a V1 receipt is accepted as a substitute for that poststate. */
+export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postcheck,
+  postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline }) {
+  const code = 'INVALID_V2_BASELINE';
+  try {
+    assertV2MaterialForBaseline(material, code);
+    const scope = material.scope;
+    if (owner !== policy.owner || owner !== 'andressan101989' || source !== 'owner-control-plane'
+      || policy.baseline_authority?.owner !== owner || policy.baseline_authority.source !== source
+      || policy.baseline_authority.workflow_may_promote !== false
+      || policy.baseline_authority.requires_separate_policy_commit !== true
+      || policy.baseline.state !== 'verified' || policy.baseline.sha !== scope.baselineSha
+      || canonicalJson(currentBaseline) !== canonicalJson(policy.baseline)
+      || !(typeof policyBytes === 'string' || policyBytes instanceof Uint8Array)
+      || sha256Hex(policyBytes) !== scope.policySha256
+      || canonicalJson(JSON.parse(Buffer.from(policyBytes).toString('utf8'))) !== canonicalJson(policy)
+      || policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION
+      || policy.supabase.managed_functions.includes(WEB_CONTROL_CENTERS_B2_FUNCTION)) {
+      deny(code, 'owner authority, original policy bytes or compare-and-swap baseline predecessor differs');
+    }
+    validatePolicy(policy);
+    assertExactKeys(postcheck, ['schemaVersion', 'result', 'releaseId', 'materialSha256', 'approvedSha',
+      'approvedTreeSha', 'manifestSha256', 'authoritySha256', 'migrationsSha256', 'functionReceiptSha256s',
+      'database', 'operation', 'finance', 'baseline', 'plan'], code, 'V2 postcheck');
+    if (!B2_HEX64.test(postcheckReceiptSha256 ?? '')
+      || sha256Hex(canonicalJson(postcheck)) !== postcheckReceiptSha256
+      || postcheck.schemaVersion !== 1 || postcheck.result !== 'POSTCHECK_VERIFIED'
+      || postcheck.releaseId !== material.releaseId || postcheck.materialSha256 !== material.sha256
+      || postcheck.approvedSha !== scope.reviewedSourceSha || postcheck.approvedTreeSha !== scope.reviewedSourceTreeSha
+      || postcheck.manifestSha256 !== scope.manifestSha256 || !B2_HEX64.test(postcheck.authoritySha256 ?? '')
+      || !Array.isArray(postcheck.functionReceiptSha256s)
+      || postcheck.functionReceiptSha256s.length !== B2_FUNCTION_NAMES.length
+      || new Set(postcheck.functionReceiptSha256s).size !== postcheck.functionReceiptSha256s.length
+      || postcheck.functionReceiptSha256s.some(value => !B2_HEX64.test(value ?? ''))) {
+      deny(code, 'V2 verified postcheck is not the independently pinned release receipt');
+    }
+    assertExactKeys(postcheck.baseline, V2_BASELINE_POSTSTATE_KEYS, code, 'V2 normalized poststate');
+    assertExactKeys(postcheck.database, ['ledgerSha256', 'catalog', 'migrationNamesSha256'], code, 'V2 database postcheck');
+    assertExactKeys(postcheck.database.catalog, ['count', 'sha256'], code, 'V2 database catalog');
+    if (postcheck.database.catalog.count !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2
+      || ![postcheck.migrationsSha256, postcheck.database.ledgerSha256,
+        postcheck.database.catalog.sha256, postcheck.database.migrationNamesSha256]
+        .every(value => B2_HEX64.test(value ?? ''))) {
+      deny(code, 'V2 ledger or complete reviewed catalog proof is missing');
+    }
+    assertExactKeys(postcheck.operation, ['tick', 'functions'], code, 'V2 operational postcheck');
+    verifyV2CronOperation(postcheck.operation.tick, { cron: snapshot?.cron_security?.cron });
+    const finance = postcheck.finance;
+    assertExactKeys(finance, ['schemaVersion', 'kind', 'integrity', 'releaseId', 'runIds', 'countGrowth',
+      'concurrentActivity', 'predecessorSha256', 'financeSha256', 'authoritySha256', 'factsSha256',
+      'attributionSha256'], code, 'V2 Finance postcheck');
+    assertExactKeys(finance.countGrowth, ['transactions', 'ledger_entries'], code, 'V2 Finance growth');
+    if (finance.schemaVersion !== 2 || finance.kind !== 'nelyon-b2-finance-postcheck'
+      || finance.integrity !== 'PASS' || finance.releaseId !== material.releaseId
+      || typeof finance.concurrentActivity !== 'boolean'
+      || Object.values(finance.countGrowth).some(value => !Number.isSafeInteger(value) || value < 0)
+      || !Array.isArray(finance.runIds) || finance.runIds.length === 0
+      || finance.runIds.some(value => typeof value !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value))
+      || new Set(finance.runIds).size !== finance.runIds.length
+      || canonicalJson(finance.runIds) !== canonicalJson([...finance.runIds].sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1))
+      || ![finance.predecessorSha256, finance.financeSha256, finance.authoritySha256,
+        finance.factsSha256, finance.attributionSha256].every(value => B2_HEX64.test(value ?? ''))
+      || !B2_HEX64.test(snapshot?.finance?.schema_sha256 ?? '')
+      || !exactReconciliationsZero(snapshot?.finance?.reconciliation)) {
+      deny(code, 'V2 Finance integrity, attribution, identity or reconciliation proof is incomplete');
+    }
+    for (const key of V2_BASELINE_POSTSTATE_KEYS) {
+      if (canonicalJson(snapshot?.[key]) !== canonicalJson(postcheck.baseline[key])) {
+        deny(code, 'owner baseline snapshot differs from the verified V2 poststate');
+      }
+    }
+    assertV2NoChangePlan(postcheck.plan, { releaseId: material.releaseId,
+      approvedSha: scope.reviewedSourceSha, baselineSha: scope.reviewedSourceSha }, code);
+    const priorRelease = { kind: 'post-release', release_id: material.releaseId,
+      manifest_sha256: scope.manifestSha256, postcheck_evidence_sha256: postcheckReceiptSha256 };
+    if (snapshot.candidate_sha !== scope.reviewedSourceSha || snapshot.project_ref !== scope.projectRef
+      || snapshot.source !== source || snapshot.workflow_runtime !== false
+      || snapshot.reviewed_policy_sha256 !== scope.policySha256
+      || canonicalJson(snapshot.prior_release) !== canonicalJson(priorRelease)
+      || snapshot.migrations.items.length !== policy.baseline.migration_count + 1
+      || snapshot.migrations.latest !== WEB_CONTROL_CENTERS_B2_MIGRATION
+      || snapshot.migrations.items.at(-1) !== WEB_CONTROL_CENTERS_B2_MIGRATION
+      || sha256Hex(canonicalJson(snapshot.migrations.items.slice(0, -1))) !== policy.baseline.evidence_digests.migrations
+      || postcheck.database.migrationNamesSha256 !== sha256Hex(canonicalJson(snapshot.migrations.items))) {
+      deny(code, 'V2 baseline source, ledger successor or prior-release binding differs');
+    }
+    const managedNames = [...policy.supabase.managed_functions, WEB_CONTROL_CENTERS_B2_FUNCTION];
+    const sortedNames = [...managedNames].sort();
+    const managed = snapshot.functions.managed;
+    const deployed = postcheck.operation?.functions;
+    if (!Array.isArray(deployed)
+      || canonicalJson(deployed.map(row => row.name).sort()) !== canonicalJson(B2_FUNCTION_NAMES)) {
+      deny(code, 'V2 function postcheck does not contain the exact reviewed deployment set');
+    }
+    for (const row of deployed) {
+      assertExactKeys(row, ['name', 'sourceSha256', 'providerPackageSha256', 'verifyJwt', 'version'], code, 'V2 deployed function');
+      if (![row.sourceSha256, row.providerPackageSha256].every(value => B2_HEX64.test(value ?? ''))
+        || typeof row.verifyJwt !== 'boolean' || !Number.isSafeInteger(row.version) || row.version < 1) {
+        deny(code, 'V2 function postcheck identities are incomplete');
+      }
+    }
+    if (canonicalJson(managed.map(row => row.name).sort()) !== canonicalJson(sortedNames)
+      || managed.some(row => row.source_parity !== true || !B2_HEX64.test(row.source_sha256 ?? '')
+        || !Number.isSafeInteger(row.version) || row.version < 1 || typeof row.verify_jwt !== 'boolean')
+      || canonicalJson(snapshot.config.managed_functions.map(row => row.name).sort()) !== canonicalJson(sortedNames)
+      || snapshot.config.managed_functions.some(row => row.verify_jwt !== managed.find(item => item.name === row.name)?.verify_jwt)
+      || sha256Hex(canonicalJson([...snapshot.functions.unmanaged].sort((a, b) => a.name.localeCompare(b.name))))
+        !== policy.baseline.evidence_digests.unmanaged_functions
+      || canonicalJson(material.manifest.functions.map(row => row.name).sort()) !== canonicalJson(B2_FUNCTION_NAMES)
+      || material.manifest.functions.some(row => {
+        const observed = managed.find(item => item.name === row.name);
+        const operation = deployed.find(item => item.name === row.name);
+        // The baseline's canonical source_sha256 is the provider package
+        // digest, not the reviewed source-file bundle digest. Both are
+        // independently bound by the verified function operation receipt.
+        return !observed || !operation || operation.sourceSha256 !== row.source_sha256
+          || observed.source_sha256 !== operation.providerPackageSha256
+          || observed.version !== operation.version || observed.verify_jwt !== operation.verifyJwt
+          || operation.verifyJwt !== row.verify_jwt;
+      })) deny(code, 'V2 managed enrollment, exact deployed source or unmanaged inventory differs');
+    const evidence = buildBaselineEvidence(snapshot);
+    const verified = verifyBaselineEvidence({ candidate: { state: 'candidate', sha: scope.reviewedSourceSha }, evidence,
+      expected: { projectRef: scope.projectRef, sha: scope.reviewedSourceSha,
+        migrationCount: policy.baseline.migration_count + 1, latestMigration: WEB_CONTROL_CENTERS_B2_MIGRATION,
+        managedFunctions: managedNames, remoteFunctionCount: policy.supabase.expected_remote_function_count + 1,
+        financePolicy: policy.supabase.finance_policy, reviewedPolicySha256: scope.policySha256,
+        evidenceDigests: evidence.digests, blockedResources: [] } });
+    const proposal = proposeVerifiedBaseline({ policy, evidence: verified, owner, source });
+    proposal.policy.supabase.managed_functions = managedNames;
+    proposal.policy.supabase.expected_remote_function_count = policy.supabase.expected_remote_function_count + 1;
+    validatePolicy(proposal.policy);
+    const bytes = canonicalJson(proposal.policy);
+    return { bytes, digest: sha256Hex(bytes), policy: proposal.policy, evidence: verified };
+  } catch (error) {
+    if (error?.code === code) throw error;
+    deny(code, 'V2 baseline proposal failed exact poststate or policy validation');
+  }
+}
+
+/** Validates the externally authenticated, separately protected successor;
+ * never writes policy, advances a baseline, or overwrites a divergent one. */
+export function verifyV2BaselineSuccessor(options) {
+  const code = 'INVALID_V2_BASELINE';
+  // Recompute from the historical pinned predecessor, but observe only the
+  // exact installed successor. This also reconstructs an interrupted receipt
+  // without another policy write; any third baseline remains a hard conflict.
+  const proposal = proposeV2VerifiedBaseline({ ...options, currentBaseline: options.policy?.baseline });
+  const { commit, material, successorPolicyBytes, postcheckReceiptSha256 } = options;
+  if (!commit || commit.source !== 'owner-control-plane' || commit.verified !== true
+    || commit.protectedBranch !== 'main' || commit.parentSha !== material.scope.reviewedSourceSha
+    || !SHA_PATTERN.test(commit.sha ?? '') || !SHA_PATTERN.test(commit.treeSha ?? '')
+    || commit.sha === material.scope.reviewedSourceSha
+    || canonicalJson(commit.changedPaths) !== canonicalJson([V2_POLICY_PATH])
+    || canonicalJson(options.currentBaseline) !== canonicalJson(proposal.policy.baseline)
+    || !(typeof successorPolicyBytes === 'string' || successorPolicyBytes instanceof Uint8Array)
+    || sha256Hex(successorPolicyBytes) !== proposal.digest) {
+    deny(code, 'baseline successor must be the exact separate protected policy-only commit');
+  }
+  return { schemaVersion: 1, result: 'BASELINE_VERIFIED', releaseId: material.releaseId,
+    materialSha256: material.sha256, approvedSha: material.scope.reviewedSourceSha,
+    approvedTreeSha: material.scope.reviewedSourceTreeSha, baselineSha: proposal.policy.baseline.sha,
+    predecessorBaselineSha: material.scope.baselineSha, predecessorPolicySha256: material.scope.policySha256,
+    policySha256: proposal.digest, commitSha: commit.sha, treeSha: commit.treeSha,
+    postcheckReceiptSha256, baselineEvidenceSha256: proposal.evidence.evidence_sha256 };
+}
+
+/** The caller must pin baselineReceipt to the verified current journal and
+ * compile plan from fresh provider/Git observations; this pure check does not
+ * turn a retained receipt into present owner consent or mutation authority. */
+export function verifyV2FinalPlan({ material, postcheckReceiptSha256, baselineReceipt, plan,
+  policySha256, currentSha, currentTreeSha }) {
+  const code = 'INVALID_V2_FINAL_PLAN';
+  assertV2MaterialForBaseline(material, code);
+  if (baselineReceipt?.schemaVersion !== 1 || baselineReceipt.result !== 'BASELINE_VERIFIED'
+    || baselineReceipt.releaseId !== material.releaseId || baselineReceipt.materialSha256 !== material.sha256
+    || baselineReceipt.approvedSha !== material.scope.reviewedSourceSha
+    || baselineReceipt.approvedTreeSha !== material.scope.reviewedSourceTreeSha
+    || baselineReceipt.baselineSha !== material.scope.reviewedSourceSha
+    || baselineReceipt.predecessorBaselineSha !== material.scope.baselineSha
+    || baselineReceipt.predecessorPolicySha256 !== material.scope.policySha256
+    || !B2_HEX64.test(postcheckReceiptSha256 ?? '')
+    || baselineReceipt.postcheckReceiptSha256 !== postcheckReceiptSha256
+    || !B2_HEX64.test(policySha256 ?? '') || baselineReceipt.policySha256 !== policySha256
+    || !B2_HEX64.test(baselineReceipt.baselineEvidenceSha256 ?? '')
+    || !SHA_PATTERN.test(currentSha ?? '') || baselineReceipt.commitSha !== currentSha
+    || !SHA_PATTERN.test(currentTreeSha ?? '') || baselineReceipt.treeSha !== currentTreeSha) {
+    deny(code, 'final plan does not match the exact verified baseline successor and postcheck');
+  }
+  assertV2NoChangePlan(plan, { releaseId: material.releaseId, approvedSha: currentSha,
+    baselineSha: material.scope.reviewedSourceSha, currentSha }, code);
+  return { schemaVersion: 1, result: 'FINAL_PLAN_VERIFIED', releaseId: material.releaseId,
+    materialSha256: material.sha256, currentSha, currentTreeSha, policySha256,
+    baselineSha: baselineReceipt.baselineSha, postcheckReceiptSha256,
+    baselineReceiptSha256: sha256Hex(canonicalJson(baselineReceipt)), planSha256: sha256Hex(canonicalJson(plan)) };
 }
 
 const FINANCE_STATUSES = new Set(['pending', 'processing', 'completed', 'failed', 'reversed']);

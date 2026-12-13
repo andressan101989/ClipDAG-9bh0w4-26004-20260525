@@ -13,20 +13,32 @@ import { createGunzip } from 'node:zlib';
 import { proveB2PostgresSourceParity } from '../tests/fixtures/nelyonB2PostgresSourceParityProof.mjs';
 import {
   resolveB2ReviewedOciArchiveLayer,
+  readB2DisposableProofMigration,
   verifyB2ReviewedOciArchiveLayerBytes,
   verifyB2ReviewedPostgresImageIdentity,
 } from './nelyon-b2-authority-preparation.mjs';
 
 import {
-  B2_CATALOG_SQL,
-  B2_DATABASE_FUNCTION_SCOPE,
-  B2_DATABASE_RELATION_SCOPE,
-  B2_RELATION_ACL_SQL,
+  B2_CATALOG_SQL as catalogSqlV1,
+  B2_CATALOG_SQL_V2,
+  B2_DATABASE_FUNCTION_SCOPE as functionsV1,
+  B2_DATABASE_FUNCTION_SCOPE_V2,
+  B2_DATABASE_RELATION_SCOPE as relationsV1,
+  B2_DATABASE_RELATION_SCOPE_V2,
+  B2_RELATION_ACL_SQL as relationAclSqlV1,
+  B2_RELATION_ACL_SQL_V2,
   reviewedB2DatabaseFunctionRequests,
+  reviewedB2DatabaseFunctionRequestsV2,
   RPC_SECURITY_ATTESTATION_SQL,
 } from './nelyon-production-snapshot-adapter.mjs';
 
 const repo = resolve(import.meta.dirname, '..');
+const catalogVersion = process.argv.includes('--catalog-v2') ? 2 : 1;
+const b2Migration = readB2DisposableProofMigration(catalogVersion);
+const B2_CATALOG_SQL = catalogVersion === 2 ? B2_CATALOG_SQL_V2 : catalogSqlV1;
+const B2_DATABASE_FUNCTION_SCOPE = catalogVersion === 2 ? B2_DATABASE_FUNCTION_SCOPE_V2 : functionsV1;
+const B2_DATABASE_RELATION_SCOPE = catalogVersion === 2 ? B2_DATABASE_RELATION_SCOPE_V2 : relationsV1;
+const B2_RELATION_ACL_SQL = catalogVersion === 2 ? B2_RELATION_ACL_SQL_V2 : relationAclSqlV1;
 const expectedImageIndexDigest = 'sha256:80d7b27c3e8d77cfa7226eee9508671796da214781ff15a35b3670d7ad5ee453';
 const expectedAmd64ManifestDigest = 'sha256:b021e96054128399f84f24e39d29c21ee7c7169515e5d9e4e99ff15d5043d1d8';
 const expectedImageId = 'sha256:2d3ac69ad5c95d81458cc93a6cc6c31a98dfa00cd28f88a0a9358d315e1c357a';
@@ -516,7 +528,7 @@ function runB2PostgresQueryProof() {
       join pg_catalog.pg_class index_class on index_class.oid=i.indexrelid
       where n.nspname||'.'||relation_class.relname=any(array[${relationArray}]::text[])) expected`,
   }[kind]));
-  const scopeRequest = reviewedB2DatabaseFunctionRequests();
+  const scopeRequest = catalogVersion === 2 ? reviewedB2DatabaseFunctionRequestsV2() : reviewedB2DatabaseFunctionRequests();
 
   sql(`insert into cron.job(jobname,schedule,command,database,username,active)
       values('synthetic-publication-query-proof','* * * * *','select 1',current_database(),current_user,false)`);
@@ -562,7 +574,7 @@ $b2_relation_acl_query$;
   const executeKeys = ['public', 'anon', 'authenticated', 'service_role'];
   const functionAclPrivileges = new Set(['EXECUTE']);
   const tableAclPrivileges = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN']);
-  qeq(functionRows.length, 31, 'parameterized function query returns every exact identity once');
+  qeq(functionRows.length, B2_DATABASE_FUNCTION_SCOPE.length, 'parameterized function query returns every exact identity once');
   const observedFunctionIdentities = [];
   for (const [index, row] of functionRows.entries()) {
     const label = `function[${index}]`;
@@ -580,7 +592,7 @@ $b2_relation_acl_query$;
     q(/^CREATE OR REPLACE FUNCTION\s/i.test(row.definition), `${label}.definition is a PostgreSQL function definition`);
     observedFunctionIdentities.push(`${row.schema}.${row.name}(${row.argument_types.join(',').replaceAll(' ', '')})`);
   }
-  qeq(new Set(observedFunctionIdentities).size, 31, 'function query contains no duplicate identity');
+  qeq(new Set(observedFunctionIdentities).size, B2_DATABASE_FUNCTION_SCOPE.length, 'function query contains no duplicate identity');
   qeq([...observedFunctionIdentities].sort(), [...B2_DATABASE_FUNCTION_SCOPE].sort(), 'function query contains no missing or extra identity');
   const functionSecurityRows = functionRows.map(row => ({
     identity: `${row.schema}.${row.name}(${row.argument_types.join(',').replaceAll(' ', '')})`,
@@ -591,7 +603,7 @@ $b2_relation_acl_query$;
     acl: row.acl,
     execute: row.execute,
   })).sort((left, right) => left.identity < right.identity ? -1 : left.identity > right.identity ? 1 : 0);
-  qeq(functionSecurityRows.length, 31, 'function security projection preserves every exact identity once');
+  qeq(functionSecurityRows.length, B2_DATABASE_FUNCTION_SCOPE.length, 'function security projection preserves every exact identity once');
   qeq(functionSecurityRows.map(row => row.identity), [...B2_DATABASE_FUNCTION_SCOPE].sort(),
     'function security projection is exact, complete, and deterministically sorted');
   const inheritedCreateRpcAcl = [
@@ -747,8 +759,8 @@ $b2_relation_acl_query$;
     catalogRows: catalogRows.length, relations: relationRows.length, syntheticCronExcluded:true, pgCronExtension:false }));
   if (process.argv.includes('--authority-evidence')) {
     const core = {
-      schemaVersion: 1,
-      kind: 'nelyon-b2-postgres-catalog-evidence-v1',
+      schemaVersion: catalogVersion,
+      kind: `nelyon-b2-postgres-catalog-evidence-v${catalogVersion}`,
       result: 'VERIFIED',
       mintEligibility: 'CATALOG_COMPONENT_ONLY',
       provenance: {
@@ -760,7 +772,7 @@ $b2_relation_acl_query$;
         imagePlatform: 'linux/amd64',
         postgresMajor: 17,
         database: 'b2concurrency',
-        migrationSha256: sha256(read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql')),
+        migrationSha256: sha256(b2Migration),
         catalogSqlSha256: sha256(B2_CATALOG_SQL),
         rpcSecuritySqlSha256: sha256(RPC_SECURITY_ATTESTATION_SQL),
         relationAclSqlSha256: sha256(B2_RELATION_ACL_SQL),
@@ -857,17 +869,20 @@ try {
   const b1Oids=scalar("select string_agg(p.oid::text,',') from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public'");
   const b1Catalog=scalar("select md5(string_agg(concat_ws('|',p.oid,p.proowner,p.proacl,p.provolatile,p.prosecdef,p.proconfig,pg_get_function_arguments(p.oid),pg_get_function_result(p.oid)),'' order by p.oid)) from pg_proc p where p.oid in ("+b1Oids+")");
   sql(read('tests/fixtures/web-control-centers-b2-cron-stubs.sql'));
-  const b2Migration = read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql');
   if (process.argv.includes('--release-v2-recovery-proof')) {
     assert.ok(dockerMode && process.argv.includes('--authority-evidence'), 'recovery proof requires reviewed Docker');
     const { execFileSync } = await import('node:child_process');
     const { prepareB2ReleaseMaterialScope, B2_AUTHORITY_INTEGRATION_BASE_SHA } = await import('./nelyon-private-authority-issuer.mjs');
     const { proveB2V2DisposableRecovery } = await import('../tests/fixtures/nelyonB2V2DisposableRecovery.mjs');
-    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', env: inheritedEnvironment }).trim();
-    const material = prepareB2ReleaseMaterialScope({ repositoryRoot: repo, approvedSha: git('rev-parse', 'HEAD'),
-      approvedTreeSha: git('rev-parse', 'HEAD^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+    const git = (...args) => execFileSync('git', ['--no-replace-objects', ...args],
+      { cwd: repo, env: inheritedEnvironment, timeout: 15_000, windowsHide: true });
+    const approvedSha = git('rev-parse', 'HEAD').toString('utf8').trim();
+    const material = prepareB2ReleaseMaterialScope({ repositoryRoot: repo, approvedSha,
+      approvedTreeSha: git('rev-parse', 'HEAD^{tree}').toString('utf8').trim(), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+    assert.equal(sha256(b2Migration), material.manifest.migration.sha256, 'proof must apply the approved migration bytes');
     sql('create schema supabase_migrations; create table supabase_migrations.schema_migrations (version text primary key)');
-    const recovery = await proveB2V2DisposableRecovery({ material, scratch, read,
+    const recovery = await proveB2V2DisposableRecovery({ material, scratch,
+      read: name => git('show', `${approvedSha}:${name}`),
       docker: args => host(dockerBin, args, undefined, false, 180_000),
       applyMigration: () => {
         sql(b2Migration);

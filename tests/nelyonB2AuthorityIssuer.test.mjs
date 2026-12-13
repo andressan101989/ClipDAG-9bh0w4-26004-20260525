@@ -96,6 +96,48 @@ test('material identity changes for every reviewed digest and rejects technical 
   assert.throws(() => compute({ ...input, environment: 'staging' }));
 });
 
+test('baseline readback requires the exact signed policy-only commit merged by the authenticated owner', async () => {
+  const currentSha = '7'.repeat(40);
+  const currentTreeSha = '8'.repeat(40);
+  const policyPath = '.github/nelyon-production-release-policy.json';
+  const owner = { id: OWNER_ID, login: 'andressan101989' };
+  const base = { ref: 'main', repo: { full_name: REPOSITORY } };
+  const good = {
+    '': { full_name: REPOSITORY, owner },
+    '/branches/main': { name: 'main', protected: true, commit: { sha: currentSha } },
+    ['/commits/' + currentSha]: {
+      sha: currentSha, commit: { tree: { sha: currentTreeSha }, verification: { verified: true, reason: 'valid' } },
+      parents: [{ sha: SHA }], files: [{ filename: policyPath, status: 'modified' }],
+    },
+    ['/commits/' + currentSha + '/pulls']: [{ number: 201, merge_commit_sha: currentSha, base }],
+    '/pulls/201': { state: 'closed', draft: false, merged: true, merge_commit_sha: currentSha, base,
+      merged_by: owner, user: { id: OWNER_ID + 1 } },
+  };
+  function verify(routes) {
+    const observer = createB2AuthorityIssuanceGithubObserver({ repository: REPOSITORY,
+      workflowPath: WORKFLOW, apiOrigin: 'https://api.github.com', githubToken: 'synthetic-only',
+      fetchImpl: async (url, init) => {
+        assert.equal(init.method, 'GET');
+        const route = new URL(url).pathname.slice(('/repos/' + REPOSITORY).length);
+        return routes[route] === undefined ? new Response(null, { status: 404 }) : Response.json(routes[route]);
+      } });
+    return observer.verifyPersistentBaselineCommit({ approvedSha: SHA, currentSha, currentTreeSha });
+  }
+  assert.equal((await verify(good)).source, 'owner-control-plane');
+  for (const mutate of [
+    routes => { routes['/branches/main'].protected = false; },
+    routes => { routes['/commits/' + currentSha].commit.verification.verified = false; },
+    routes => { routes['/commits/' + currentSha].files.push({ filename: 'supabase/config.toml', status: 'modified' }); },
+    routes => { routes['/commits/' + currentSha + '/pulls'] = []; },
+    routes => { routes['/pulls/201'].merged_by.id += 1; },
+    routes => { routes['/pulls/201'].user.id = OWNER_ID; },
+  ]) {
+    const changed = structuredClone(good);
+    mutate(changed);
+    await assert.rejects(verify(changed));
+  }
+});
+
 test('persistent consent requires the exact protected review and remains revocable across new runs', async t => {
   const materialInput = materialIdentityInput();
   const { releaseId } = issuerModule.computeB2ReleaseMaterialScope(materialInput);
@@ -431,7 +473,7 @@ test('persistent consent requires the exact protected review and remains revocab
     const beforeLedger = [{ version: '20261009021414', name: 'creator_premium_b5_creator_management_ux' }];
     const predecessor = { ledgerSha256: hash(canonicalJson(beforeLedger)),
       cron: { schema_version: 1, complete: true, count: 0, items: [] }, historicalAdvisorItems: [] };
-    const successorCatalog = b2SyntheticCompleteSuccessorCatalog();
+    const successorCatalog = b2SyntheticCompleteSuccessorCatalog({ schemaVersion: 2 });
     const databaseRecords = successorCatalog.records.filter(record => record.kind !== 'function_inventory');
     const afterLedger = [...beforeLedger, { version: migrationVersion, name: 'web_control_centers_b2_scheduled_publishing' }];
     const afterCron = { ...predecessor.cron, count: 1, items: [{ jobid: '99', jobname: material.manifest.cron.name,
@@ -439,7 +481,7 @@ test('persistent consent requires the exact protected review and remains revocab
       username: 'postgres', database: 'postgres' }] };
     const unchanged = { state: 'UNCHANGED', ledgerSha256: predecessor.ledgerSha256, cron: predecessor.cron };
     const verified = { state: 'VERIFIED', ledgerSha256: hash(canonicalJson(afterLedger)), cron: afterCron,
-      catalog: { count: 105, sha256: hash(canonicalJson(databaseRecords)) } };
+      catalog: { count: 115, sha256: hash(canonicalJson(databaseRecords)) } };
     const readinessPlan = { ...planReadOnlyMigrations({ projectRef: scope.projectRef, sourceSha: SHA,
       migrationsEnabled: true, localFiles: [
         { path: 'supabase/migrations/20261009021414_creator_premium_b5_creator_management_ux.sql', content: 'select 0;' },

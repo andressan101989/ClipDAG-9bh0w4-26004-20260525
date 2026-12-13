@@ -1743,7 +1743,7 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
   const functionPrestate = normalizeB2AuthorityFunctionInventory(baselineRows);
   const migrationPrestate = { ledgerSha256: '8'.repeat(64),
     cron: { schema_version: 1, complete: true, count: 0, items: [] }, historicalAdvisorItems: [] };
-  const successorCatalog = b2SyntheticCompleteSuccessorCatalog({ functionInventory: functions.map(contract => ({
+  const successorCatalog = b2SyntheticCompleteSuccessorCatalog({ schemaVersion: 2, functionInventory: functions.map(contract => ({
     identity: contract.name, sourceSha256: contract.source_sha256, configSha256: contract.config_sha256,
     verifyJwt: contract.verify_jwt,
   })) });
@@ -1812,7 +1812,7 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       await privateCli.executeB2PersistentMigrationsCheckpoint({ ...prepare,
         verifyExecution: async () => ({ ...prepare.execution, releaseId }),
         captureProgress: async () => applied ? { state: 'VERIFIED', ledgerSha256: '9'.repeat(64),
-          cron: migrationPrestate.cron, catalog: { count: 105, sha256: catalogSha256 } }
+          cron: migrationPrestate.cron, catalog: { count: 115, sha256: catalogSha256 } }
           : { state: 'UNCHANGED', ledgerSha256: migrationPrestate.ledgerSha256, cron: migrationPrestate.cron },
         applyMigration: async ({ dispatchApply }) => dispatchApply(() => () => { applied = true; }, { minimumValidityMs: 125_000 }),
       });
@@ -1835,15 +1835,15 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
           return { name: contract.name, version: expectedVersion, verifyJwt: contract.verify_jwt,
             sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256 };
         },
-        prepareLaunch: ({ name }) => {
+        prepareLaunch: ({ name, verify_jwt }) => {
           assert.ok(functions.some(item => item.name === name));
           return async () => {
             launches.push(name);
             if (!unresolved) {
               const current = rows.find(row => row.slug === name);
-              assert.ok(current);
-              rows = rows.map(row => row.slug === name ? { ...row, version: current.version + 1,
-                ezbr_sha256: sha256('deployed:' + name) } : row);
+              const next = { slug: name, version: (current?.version ?? 0) + 1, verify_jwt,
+                status: 'ACTIVE', ezbr_sha256: sha256('deployed:' + name) };
+              rows = [...rows.filter(row => row.slug !== name), next];
             }
             if ((loseAck && launches.length === 1) || unresolved) throw new Error('lost Edge acknowledgement');
             return { exitCode: 0 };
@@ -1918,5 +1918,62 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     assert.equal(ready.consent().status, 'REVOKED');
     assert.deepEqual(ready.consent().checkpoints.at(-1), pending);
     assert.deepEqual(ready.launches, ['ai-handoff']);
+  });
+  const terminal = privateCli.executeB2PersistentTerminalCheckpoint;
+  async function completeFunctions() {
+    const ready = await fixture();
+    for (const contract of functions) {
+      const { checkpoint } = await execute(ready.options());
+      assert.equal(checkpoint.stage, 'function:' + contract.name);
+      assert.equal(checkpoint.status, 'VERIFIED');
+    }
+    assert.equal((await execute(ready.options())).complete, true);
+    return ready;
+  }
+  const postcheck = { result: 'POSTCHECK_VERIFIED', marker: 'synthetic only' };
+  await t.test('terminal stages resume pending evidence and refuse missing or divergent receipts', async () => {
+    const ready = await completeFunctions();
+    const terminalRun = (stage, run, observe) => terminal({ ...ready.options(run), stage, observe });
+    await assert.rejects(terminalRun('baseline', '9940', () => assert.fail('missing postcheck receipt')));
+    const pending = await terminalRun('postcheck', '9941', async ({ binding, lastMutationAt, runIds }) => {
+      assert.equal(binding.releaseId, releaseId);
+      assert.equal(binding.functionReceiptSha256s.length, functions.length);
+      assert.equal(lastMutationAt, ready.consent().checkpoints.at(-2).verifiedAt);
+      assert.ok(runIds.includes('9930') && runIds.includes('9931') && runIds.includes('9941'));
+      return null;
+    });
+    assert.equal(pending.result, 'PENDING_EVIDENCE');
+    const verified = await terminalRun('postcheck', '9942', async () => postcheck);
+    assert.equal(verified.checkpoint.intentId, pending.checkpoint.intentId);
+    const key = verified.checkpoint.providerReceiptSha256;
+    const saved = ready.archives.get(key);
+    ready.archives.set(key, Buffer.from('{}'));
+    await assert.rejects(terminalRun('baseline', '9943', () => assert.fail('divergent postcheck receipt')));
+    ready.archives.set(key, saved);
+    const baseline = await terminalRun('baseline', '9944', async ({ terminal: prior }) => {
+      assert.equal(prior.postcheck.receiptSha256, key);
+      return { result: 'BASELINE_VERIFIED', marker: 'disposable baseline' };
+    });
+    assert.equal(baseline.result, 'BASELINE_VERIFIED');
+    assert.equal(ready.consent().status, 'OPEN');
+    await assert.rejects(terminalRun('final-plan', '9945', async () => ({ result: 'DRIFT' })));
+    assert.equal(ready.consent().status, 'OPEN');
+    const close = await terminalRun('final-plan', '9946', async () => ({ result: 'NO_PRODUCTIVE_CHANGES' }));
+    assert.equal(close.result, 'NO_PRODUCTIVE_CHANGES');
+    assert.equal(ready.consent().status, 'COMPLETED');
+    await terminalRun('final-plan', '9947', () => assert.fail('closed release was observed again'));
+    assert.deepEqual(ready.launches, functions.map(item => item.name));
+  });
+  await t.test('revocation allows the same postcheck read but no new checkpoint or baseline promotion', async () => {
+    const ready = await completeFunctions();
+    await ready.revoke();
+    const before = ready.archives.size;
+    const audit = await terminal({ ...ready.options('9950'), stage: 'postcheck', observe: async () => postcheck });
+    assert.equal(audit.result, 'REVOKED');
+    assert.equal(audit.observation, 'POSTCHECK_VERIFIED');
+    assert.equal(ready.archives.size, before);
+    assert.match(ready.consent().checkpoints.at(-1).stage, /^function:/u);
+    await assert.rejects(terminal({ ...ready.options('9951'), stage: 'baseline',
+      observe: () => assert.fail('revoked baseline was attempted') }));
   });
 });

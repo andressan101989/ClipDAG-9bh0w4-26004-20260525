@@ -29,7 +29,13 @@ test('B2 migration installs one fail-closed canonical one-minute wake without em
   assert.match(sql, /call_dispatch_publishable_key/);
   assert.match(sql, /call_dispatch_secret/);
   assert.match(sql, /\/functions\/v1\/process-scheduled-publications/);
-  assert.match(sql, /x-scheduled-publications-secret/);
+  assert.match(sql, /x-scheduled-publications-request-id/);
+  assert.match(sql, /x-scheduled-publications-signature/);
+  assert.match(sql, /extensions\.hmac/);
+  assert.doesNotMatch(sql, /'x-scheduled-publications-secret'/);
+  assert.match(sql, /private\.publication_scheduler_ticks_b2/);
+  assert.match(sql, /begin_publication_scheduler_tick_b2_v1/);
+  assert.match(sql, /complete_publication_scheduler_tick_b2_v1/);
   assert.match(sql, /net\.http_post/);
   assert.match(sql, /process-scheduled-publications-b2/);
   assert.match(sql, /'\* \* \* \* \*'/);
@@ -56,6 +62,21 @@ test('B2 cron reconciliation works with real pg_cron under hosted-equivalent NOS
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(result.stdout, /B2_REAL_PG_CRON_PASS/);
+  t.diagnostic(result.stdout.trim());
+});
+
+test('B2 natural cron reaches pg_net and the reviewed Edge worker with one exact passive tick', { timeout: 180_000 }, t => {
+  const result = spawnSync(process.execPath,
+    ['tests/fixtures/nelyonB2PassiveCronDisposable.mjs'], {
+      encoding: 'utf8', windowsHide: true, timeout: 170_000,
+    });
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /B2_PASSIVE_CRON_DISPOSABLE_PASS/);
+  assert.match(result.stdout, /"runtime":"background_worker"/);
+  assert.match(result.stdout, /"status":"completed_empty"/);
+  assert.match(result.stdout, /"publicationObserved":false/);
+  assert.match(result.stdout, /"exactCronMatches":1/);
+  assert.match(result.stdout, /"exactHttpMatches":1/);
   t.diagnostic(result.stdout.trim());
 });
 

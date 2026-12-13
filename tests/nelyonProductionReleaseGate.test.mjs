@@ -6801,6 +6801,208 @@ function baselineSnapshot(policy, overrides = {}) {
   };
 }
 
+async function v2BaselineFixture() {
+  const { gate, policy } = await loadGateAndPolicy();
+  const sourceSha = 'a'.repeat(40), sourceTreeSha = 'b'.repeat(40);
+  const before = baselineSnapshot(policy);
+  before.finance.schema_sha256 = '4'.repeat(64);
+  before.finance.reconciliation = Object.fromEntries(['account_balance_ledger_mismatch', 'completed_credit_account_mismatch',
+    'completed_credit_total_mismatch', 'completed_debit_account_mismatch', 'completed_debit_total_mismatch',
+    'completed_without_credit', 'completed_without_debit', 'noncanonical_entry_type', 'orphan_ledger_entries',
+    'premium_finance_policy_row_count_mismatch'].map(key => [key, 0]));
+  policy.baseline.evidence_digests = gate.buildBaselineEvidence(before).digests;
+  const policyBytes = Buffer.from(gate.canonicalJson(policy));
+  const material = {
+    scope: { schemaVersion: 2, kind: 'nelyon-b2-release-material', owner: OWNER,
+      repository: REPOSITORY, workflowPath: '.github/workflows/nelyon-production-release.yml',
+      environment: 'production', projectRef: PROJECT_REF, branch: 'refs/heads/main',
+      reviewedSourceSha: sourceSha, reviewedSourceTreeSha: sourceTreeSha,
+      integrationBaseSha: 'c'.repeat(40), baselineSha: policy.baseline.sha,
+      publicContractSha256: 'c'.repeat(64), manifestSha256: '',
+      policySha256: gate.sha256Hex(policyBytes), runtimeClosureSha256: 'd'.repeat(64) },
+    manifest: { schemaVersion: 1,
+      migration: { path: 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql' },
+      functions: ['ai-handoff', 'cleanup-stale-media-uploads', 'content-safety-scan', 'create-media-upload',
+        'finalize-media-upload', 'get-media-url', 'process-scheduled-publications', 'video-semantic-index']
+        .map(name => ({ name, verify_jwt: name !== 'process-scheduled-publications', source_sha256: '7'.repeat(64) })),
+      cron: { name: 'process-scheduled-publications-b2', schedule: '* * * * *', command: 'select public.wake_scheduled_publications_b2_v1()' } },
+  };
+  material.scope.manifestSha256 = gate.sha256Hex(gate.canonicalJson(material.manifest));
+  material.sha256 = gate.sha256Hex(gate.canonicalJson(material.scope));
+  material.releaseId = `nelyon-b2-v2-${material.sha256}`;
+  const snapshot = baselineSnapshot(policy, { candidate_sha: sourceSha,
+    observed_at: '2026-12-12T12:00:00.000Z', reviewed_policy_sha256: material.scope.policySha256, finance: before.finance });
+  snapshot.migrations.items.push('20261108061946_web_control_centers_b2_scheduled_publishing');
+  snapshot.migrations.latest = snapshot.migrations.items.at(-1);
+  snapshot.functions.managed.push({ name: 'process-scheduled-publications', version: 1, verify_jwt: false,
+    source_sha256: '6'.repeat(64), source_parity: true });
+  snapshot.config.managed_functions.push({ name: 'process-scheduled-publications', verify_jwt: false });
+  for (const item of snapshot.functions.managed) {
+    if (material.manifest.functions.some(row => row.name === item.name)) item.source_sha256 = '6'.repeat(64);
+  }
+  snapshot.cron_security.cron.push({ jobid: '12', jobname: material.manifest.cron.name,
+    schedule: material.manifest.cron.schedule, active: true, database: 'postgres', username: 'postgres',
+    command_sha256: gate.sha256Hex(material.manifest.cron.command) });
+  const baseline = Object.fromEntries(['observed_at', 'migrations', 'functions', 'config', 'cron_security', 'finance', 'health']
+    .map(key => [key, structuredClone(snapshot[key])]));
+  const projectedPlan = { schema_version: 1, identity: { release_id: material.releaseId, approved_sha: sourceSha },
+    baseline: { sha: sourceSha }, delta: { files: [], productive_change_count: 0 },
+    resources: { functions: [], function_contracts: [], migrations: [], config_changed: false },
+    blockers: [], result: 'NO PRODUCTIVE CHANGES' };
+  const postcheck = { schemaVersion: 1, result: 'POSTCHECK_VERIFIED', releaseId: material.releaseId,
+    materialSha256: material.sha256, approvedSha: sourceSha, approvedTreeSha: sourceTreeSha,
+    manifestSha256: material.scope.manifestSha256, authoritySha256: '8'.repeat(64),
+    migrationsSha256: '5'.repeat(64),
+    functionReceiptSha256s: material.manifest.functions.map((_, index) => String(index + 1).repeat(64)),
+    database: { ledgerSha256: '8'.repeat(64), catalog: { count: 115, sha256: '8'.repeat(64) },
+      migrationNamesSha256: gate.sha256Hex(gate.canonicalJson(snapshot.migrations.items)) },
+    operation: { tick: { jobId: '12', runId: '13', backendPid: 14,
+      requestId: '12345678-1234-4234-8234-123456789abc', netRequestId: '15',
+      cronStartedAt: '2026-12-12T11:59:00.000Z', dispatchedAt: '2026-12-12T11:59:01.000Z',
+      workerFinishedAt: '2026-12-12T11:59:02.000Z', httpRespondedAt: '2026-12-12T11:59:03.000Z',
+      httpStatus: 200, status: 'completed_empty', counts: { claimed: 0, published: 0, retried: 0, terminal: 0, stale: 0 },
+      publicationObserved: false }, functions: material.manifest.functions.map(row => ({ name: row.name,
+      sourceSha256: row.source_sha256, providerPackageSha256: '6'.repeat(64), verifyJwt: row.verify_jwt,
+      version: snapshot.functions.managed.find(item => item.name === row.name).version })) },
+    finance: { schemaVersion: 2, kind: 'nelyon-b2-finance-postcheck', integrity: 'PASS', releaseId: material.releaseId,
+      runIds: ['123'], countGrowth: { transactions: 0, ledger_entries: 0 }, concurrentActivity: false,
+      predecessorSha256: '3'.repeat(64), financeSha256: '4'.repeat(64), authoritySha256: '5'.repeat(64),
+      factsSha256: '6'.repeat(64), attributionSha256: '7'.repeat(64) }, baseline, plan: projectedPlan };
+  const postcheckReceiptSha256 = gate.sha256Hex(gate.canonicalJson(postcheck));
+  snapshot.prior_release = { kind: 'post-release', release_id: material.releaseId,
+    manifest_sha256: material.scope.manifestSha256, postcheck_evidence_sha256: postcheckReceiptSha256 };
+  return { gate, policy, policyBytes, material, postcheck, postcheckReceiptSha256, snapshot,
+    owner: OWNER, source: 'owner-control-plane', currentBaseline: structuredClone(policy.baseline) };
+}
+
+test('V2 baseline proposal requires pinned verified postcheck and preserves historical authority', async () => {
+  const fixture = await v2BaselineFixture();
+  const proposal = fixture.gate.proposeV2VerifiedBaseline(fixture);
+  assert.equal(proposal.policy.baseline.sha, fixture.material.scope.reviewedSourceSha);
+  assert.equal(proposal.policy.baseline.latest_migration, fixture.snapshot.migrations.latest);
+  assert.equal(proposal.policy.supabase.expected_remote_function_count, 35);
+  assert.deepEqual(proposal.policy.supabase.managed_functions,
+    [...fixture.policy.supabase.managed_functions, 'process-scheduled-publications']);
+  assert.deepEqual(proposal.policy.security_advisor, fixture.policy.security_advisor);
+  assert.deepEqual(proposal.policy.finance_authority, fixture.policy.finance_authority);
+  assert.equal(proposal.policy.baseline.requires_separate_policy_commit, true);
+  assert.equal(fixture.policy.baseline.sha, fixture.currentBaseline.sha);
+});
+
+test('V2 baseline refuses divergent predecessor, stale source, workflow authority and unverified postcheck', async () => {
+  const fixture = await v2BaselineFixture();
+  for (const patch of [
+    { currentBaseline: { ...fixture.currentBaseline, evidence: '0'.repeat(64) } },
+    { owner: 'github-actions' }, { source: 'github-actions' },
+    { snapshot: { ...fixture.snapshot, workflow_runtime: true } },
+    { postcheckReceiptSha256: '0'.repeat(64) },
+    { postcheck: { ...fixture.postcheck, result: 'SUCCESS' } },
+    { snapshot: { ...fixture.snapshot, candidate_sha: 'f'.repeat(40) } },
+    { policyBytes: Buffer.from('{}\n') },
+  ]) assert.throws(() => fixture.gate.proposeV2VerifiedBaseline({ ...fixture, ...patch }),
+    error => error.code === 'INVALID_V2_BASELINE');
+});
+
+test('V2 baseline refuses unexplained poststate drift and any projected productive plan', async () => {
+  const fixture = await v2BaselineFixture();
+  for (const mutate of [
+    value => { value.snapshot.functions.managed[0].version += 1; },
+    value => { value.postcheck.plan.resources.functions.push('agora-token'); },
+    value => { value.postcheck.plan.delta.productive_change_count = 1; },
+    value => { value.postcheck.plan.result = 'PLAN READY'; },
+    value => { value.postcheck.materialSha256 = '0'.repeat(64); },
+    value => { value.postcheck.database.migrationNamesSha256 = '0'.repeat(64); },
+    value => { value.postcheck.database.catalog.count = 104; },
+    value => { value.postcheck.database.catalog.count = 105; },
+    value => { delete value.postcheck.operation.tick; },
+    value => { value.postcheck.finance.integrity = 'UNKNOWN'; },
+    value => { value.postcheck.finance.runIds = []; },
+    value => { value.postcheck.finance.countGrowth.transactions = -1; },
+  ]) {
+    const changed = { ...fixture, snapshot: structuredClone(fixture.snapshot), postcheck: structuredClone(fixture.postcheck) };
+    mutate(changed);
+    changed.postcheckReceiptSha256 = fixture.gate.sha256Hex(fixture.gate.canonicalJson(changed.postcheck));
+    changed.snapshot.prior_release.postcheck_evidence_sha256 = changed.postcheckReceiptSha256;
+    assert.throws(() => fixture.gate.proposeV2VerifiedBaseline(changed), error => error.code === 'INVALID_V2_BASELINE');
+  }
+});
+
+test('V2 baseline keeps reviewed source and provider package identities separate', async () => {
+  const fixture = await v2BaselineFixture();
+  assert.notEqual(fixture.material.manifest.functions[0].source_sha256,
+    fixture.snapshot.functions.managed.find(row => row.name === fixture.material.manifest.functions[0].name).source_sha256);
+  assert.equal(fixture.gate.proposeV2VerifiedBaseline(fixture).policy.baseline.state, 'verified');
+  for (const field of ['sourceSha256', 'providerPackageSha256', 'version', 'verifyJwt']) {
+    const postcheck = structuredClone(fixture.postcheck);
+    const entry = postcheck.operation.functions[0];
+    entry[field] = field === 'version' ? entry.version + 1 : field === 'verifyJwt' ? !entry.verifyJwt : '0'.repeat(64);
+    const postcheckReceiptSha256 = fixture.gate.sha256Hex(fixture.gate.canonicalJson(postcheck));
+    const snapshot = structuredClone(fixture.snapshot);
+    snapshot.prior_release.postcheck_evidence_sha256 = postcheckReceiptSha256;
+    assert.throws(() => fixture.gate.proposeV2VerifiedBaseline({ ...fixture, postcheck, postcheckReceiptSha256, snapshot }),
+      error => error.code === 'INVALID_V2_BASELINE');
+  }
+});
+
+test('V2 cron completion validates sanitized natural tick identity chronology and exact counters', async () => {
+  const fixture = await v2BaselineFixture();
+  const tick = fixture.postcheck.operation.tick;
+  const expected = { cron: fixture.snapshot.cron_security.cron, after: '2026-12-12T11:58:00.000Z' };
+  assert.deepEqual(fixture.gate.verifyV2CronOperation(tick, expected), tick);
+  const activity = { ...tick, status: 'completed_activity', publicationObserved: true,
+    counts: { claimed: 2, published: 1, retried: 1, terminal: 0, stale: 0 } };
+  assert.deepEqual(fixture.gate.verifyV2CronOperation(activity, expected), activity);
+  for (const patch of [ { jobId: '99' }, { runId: '0' }, { netRequestId: '2.5' }, { backendPid: 0 },
+    { requestId: 'not-a-request' }, { httpStatus: 202 }, { status: 'running' }, { publicationObserved: true },
+    { dispatchedAt: '2026-12-12T11:57:00.000Z' }, { workerFinishedAt: '2026-12-12T11:59:00.000Z' },
+    { status: 'completed_activity', counts: { ...tick.counts, claimed: 11, retried: 11 } },
+    { counts: { ...tick.counts, claimed: 1 } }, { credential: 'must-not-enter-public-receipt' } ]) {
+    assert.throws(() => fixture.gate.verifyV2CronOperation({ ...tick, ...patch }, expected),
+      error => error.code === 'INVALID_V2_CRON_OPERATION');
+  }
+  const duplicate = [...expected.cron, { ...expected.cron[0], jobid: '16' }];
+  assert.throws(() => fixture.gate.verifyV2CronOperation(tick, { ...expected, cron: duplicate }),
+    error => error.code === 'INVALID_V2_CRON_OPERATION');
+});
+
+test('V2 successor is an exact separately protected policy-only commit and final live plan', async () => {
+  const fixture = await v2BaselineFixture();
+  const proposal = fixture.gate.proposeV2VerifiedBaseline(fixture);
+  const commit = { sha: 'd'.repeat(40), treeSha: 'e'.repeat(40), parentSha: fixture.material.scope.reviewedSourceSha,
+    changedPaths: ['.github/nelyon-production-release-policy.json'], protectedBranch: 'main',
+    source: 'owner-control-plane', verified: true };
+  const successorOptions = { ...fixture, currentBaseline: proposal.policy.baseline, successorPolicyBytes: proposal.bytes, commit };
+  const receipt = fixture.gate.verifyV2BaselineSuccessor(successorOptions);
+  assert.equal(receipt.result, 'BASELINE_VERIFIED');
+  const plan = structuredClone(fixture.postcheck.plan);
+  plan.identity.approved_sha = commit.sha;
+  plan.baseline.origin_main_sha = commit.sha;
+  const final = fixture.gate.verifyV2FinalPlan({ material: fixture.material,
+    postcheckReceiptSha256: fixture.postcheckReceiptSha256, baselineReceipt: receipt, plan,
+    policySha256: proposal.digest, currentSha: commit.sha, currentTreeSha: commit.treeSha });
+  assert.equal(final.result, 'FINAL_PLAN_VERIFIED');
+  for (const patch of [ { commit: { ...commit, verified: false } },
+    { commit: { ...commit, parentSha: 'f'.repeat(40) } },
+    { commit: { ...commit, changedPaths: [...commit.changedPaths, 'app/index.tsx'] } },
+    { successorPolicyBytes: fixture.gate.canonicalJson({ ...proposal.policy, owner: 'someone-else' }) },
+    { currentBaseline: fixture.policy.baseline },
+    { currentBaseline: { ...proposal.policy.baseline, sha: 'f'.repeat(40) } } ]) {
+    assert.throws(() => fixture.gate.verifyV2BaselineSuccessor({ ...successorOptions, ...patch }),
+      error => error.code === 'INVALID_V2_BASELINE');
+  }
+  // A lost journal acknowledgement can be reconstructed from the same exact
+  // installed policy and authenticated commit, without proposing another write.
+  assert.deepEqual(fixture.gate.verifyV2BaselineSuccessor(successorOptions), receipt);
+  for (const patch of [ { currentSha: 'f'.repeat(40) }, { policySha256: '0'.repeat(64) },
+    { plan: { ...plan, result: 'PLAN READY' } },
+    { plan: { ...plan, resources: { ...plan.resources, config_changed: true } } } ]) {
+    assert.throws(() => fixture.gate.verifyV2FinalPlan({ material: fixture.material,
+      postcheckReceiptSha256: fixture.postcheckReceiptSha256, baselineReceipt: receipt, plan,
+      policySha256: proposal.digest, currentSha: commit.sha, currentTreeSha: commit.treeSha, ...patch }),
+      error => error.code === 'INVALID_V2_FINAL_PLAN');
+  }
+});
+
 test('candidate to verified requires exact migrations functions config finance cron and health evidence', async () => {
   const loaded = await loadGateAndPolicy();
   const { gate } = loaded;
@@ -7519,7 +7721,7 @@ test('deploy needs plan and protected authority uses production and fixed noncan
   assert.match(deploy, /needs: \[plan, private-authority-check\]/);
   assert.match(deploy, /needs\.private-authority-check\.result == 'success'/);
   assert.match(deploy, /environment:\s*production/);
-  assert.match(deploy, /concurrency:\s*\n\s+group: nelyon-supabase-production\s*\n\s+cancel-in-progress: false/);
+  assert.match(deploy, /concurrency:\s*\n\s+group: nelyon-supabase-production\s*\n(?:\s+queue: max\s*\n)?\s+cancel-in-progress: false/);
   assert.match(deploy, /NELYON_RELEASE_POLICY_SHA256:\s*\$\{\{ vars\.NELYON_RELEASE_POLICY_SHA256 \}\}/);
   assert.match(deploy, /--policy-sha256\s+"\$NELYON_RELEASE_POLICY_SHA256"/);
 });

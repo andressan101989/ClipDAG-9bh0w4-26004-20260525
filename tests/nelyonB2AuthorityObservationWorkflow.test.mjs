@@ -120,6 +120,24 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(controlledPlan, /NELYON_SUPABASE_CLI_SHA256:.*vars\.NELYON_SUPABASE_CLI_SHA256/u);
 });
 
+test('V2 closure modes use the protected dispatcher, journal and exact checkout', () => {
+  const closure = job('release-v2-consent', 'release-v2-material');
+  const plan = job('plan', 'private-authority-check');
+  for (const [mode, stage] of [['postcheck', 'Postcheck'], ['baseline', 'Baseline'], ['final_plan', 'FinalPlan']]) {
+    const name = `release_v2_${mode}`;
+    assert.ok(workflow.includes(`- ${name}\n`));
+    assert.ok(closure.includes(`['${name}', executeProtectedB2Persistent${stage}]`));
+    assert.ok(plan.includes(`inputs.mode != '${name}'`));
+  }
+  assert.match(closure, /github\.actor_id == vars\.NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.match(closure, /environment:\s*production/u);
+  assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
+  assert.match(closure, /git diff --name-only "\$INPUT_APPROVED_SHA" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);
+  assert.match(closure, /release_v2_migrations\|release_v2_functions\) export NELYON_SUPABASE_CLI_SHIM/u);
+  assert.match(closure, /if: .*release_v2_baseline.*steps\.release-v2-stage\.outputs\.baseline_proposal/u);
+  assert.doesNotMatch(closure, /(?:contents|pull-requests):\s*write|\b(?:git push|gh pr merge)\b/u);
+});
+
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {
   assert.match(workflow, /\n\s+- authority_issue\n/u);
   assert.match(workflow, /run-name:.*authority_issue.*inputs\.release_id/u);

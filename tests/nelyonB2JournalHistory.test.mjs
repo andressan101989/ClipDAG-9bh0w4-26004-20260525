@@ -28,7 +28,8 @@ const checkpoint = (index = 0, status = 'PENDING') => ({
   verifiedAt: status === 'VERIFIED' ? at(index * 3 + 2) : null,
   intentId: (index + 1).toString(16).padStart(64, '0'), evidenceSha256: 'e'.repeat(64),
   expectedPostStateSha256: 'f'.repeat(64),
-  ...(status === 'VERIFIED' && stages[index].startsWith('function:')
+  ...(status === 'VERIFIED' && (stages[index].startsWith('function:')
+    || ['postcheck', 'baseline', 'final-plan'].includes(stages[index]))
     ? { providerReceiptSha256: '9'.repeat(64) } : {}),
 });
 const pending = () => { const value = approved(); value.revision = 2; value.consents[0].checkpoints = [checkpoint()]; return value; };
@@ -114,8 +115,15 @@ test('completion is permitted only by verifying the final dispatched checkpoint'
   const checkpoints = stages.map((_, index) => checkpoint(index, 'VERIFIED'));
   const before = state(45, [{ ...row(), checkpoints: clone(checkpoints) }]);
   before.consents[0].checkpoints.at(-1).status = 'PENDING'; before.consents[0].checkpoints.at(-1).verifiedAt = null;
-  const after = advance(before, value => { value.status = 'COMPLETED'; Object.assign(value.checkpoints.at(-1), { status: 'VERIFIED', verifiedAt: at(44) }); });
+  delete before.consents[0].checkpoints.at(-1).providerReceiptSha256;
+  const after = advance(before, value => {
+    value.status = 'COMPLETED';
+    Object.assign(value.checkpoints.at(-1), { status: 'VERIFIED', verifiedAt: at(44), providerReceiptSha256: '9'.repeat(64) });
+  });
   assert.equal(check(before, after), true);
+  const receiptMissing = clone(after);
+  delete receiptMissing.consents[0].checkpoints.at(-1).providerReceiptSha256;
+  blocked(before, receiptMissing);
   assert.equal(check(after, advance(after)), true);
   blocked(after, advance(after, value => { value.checkpoints.at(-1).verifiedAt = at(45); }));
   blocked(after, revoke(after));

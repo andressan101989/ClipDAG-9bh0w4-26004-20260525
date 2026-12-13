@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { authenticateArchivedB2PersistentOwnerDecision, createB2AuthorityIssuanceGithubObserver,
   createB2ReleaseConsentControl, signB2PersistentOwnerDecision } from '../../scripts/nelyon-private-authority-issuer.mjs';
@@ -24,8 +24,9 @@ function compilePackage({ read, docker, scratch }) {
     writeFileSync(join(sourceRoot, path), read('supabase/functions/' + path));
   }
   mkdirSync(outputRoot);
+  const containerUser = process.platform === 'win32' ? '1000:1000' : `${process.getuid()}:${process.getgid()}`;
   const command = ['run', '--rm', '--platform=linux/amd64', '--workdir', '/reviewed',
-    '--user', `${process.getuid()}:${process.getgid()}`, '--env', 'HOME=/proof', '--env', 'DENO_DIR=/proof/deno-cache',
+    '--user', containerUser, '--env', 'HOME=/proof', '--env', 'DENO_DIR=/proof/deno-cache',
     '--mount', `type=bind,src=${sourceRoot},dst=/reviewed,readonly`,
     '--mount', `type=bind,src=${outputRoot},dst=/proof`];
   docker([...command, runtime, 'bundle', '--entrypoint', '/reviewed/ai-handoff/index.ts', '--output', '/proof/edge.eszip']);
@@ -49,7 +50,7 @@ function compilePackage({ read, docker, scratch }) {
   }
   const unpacked = join(outputRoot, 'recovered-source');
   const extracted = readdirSync(unpacked, { recursive: true, withFileTypes: true })
-    .filter(entry => entry.isFile()).map(entry => relative(unpacked, join(entry.parentPath, entry.name)));
+    .filter(entry => entry.isFile()).map(entry => relative(unpacked, join(entry.parentPath, entry.name)).replaceAll(sep, '/'));
   const files = paths.map(path => {
     const matches = extracted.filter(file => file === path);
     assert.equal(matches.length, 1,
