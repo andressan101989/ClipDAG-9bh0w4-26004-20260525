@@ -37,6 +37,7 @@ const expectedPaths = [
     'tests/nelyonB2FunctionDeploymentProof.test.mjs',
   'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
   'tests/fixtures/nelyonB2LockedJournalTransport.mjs',
+  'tests/fixtures/nelyonB2PassiveCronDisposable.mjs',
     'tests/fixtures/nelyonB2V2DisposableRecovery.mjs',
   'tests/nelyonB2HermeticWorkspace.test.mjs',
   'tests/nelyonB2JournalHistory.test.mjs',
@@ -53,6 +54,7 @@ const expectedPaths = [
   'tests/nelyonPrivateAuthorityWorkflow.test.mjs',
   'tests/nelyonProductionReleaseGate.test.mjs',
   'tests/nelyonProductionSnapshotAdapter.test.mjs',
+  'tests/webControlCentersB2ScheduledPublishing.test.mjs',
   'tests/webControlCentersB2Worker.test.mjs',
 ];
 
@@ -183,6 +185,10 @@ test('image config proof runs the canonical real-Docker pg_cron proof and negati
   });
   assert.match(proof.run, /set -euo pipefail/u);
   assert.match(proof.run, /node scripts\/prove-web-control-centers-b2-pg-cron-disposable\.mjs --authority-evidence/u);
+  const passive = step(job, 'Run natural cron and Edge correlation');
+  assert.ok(passive.run.includes('/usr/bin/docker pull --platform=linux/amd64 node@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20'));
+  assert.match(passive.run,
+    /node --test --test-name-pattern="B2 natural cron reaches" tests\/webControlCentersB2ScheduledPublishing\.test\.mjs/u);
   assert.match(proof.run, /B2_REAL_PG_CRON_CAPABILITY/u);
   assert.match(proof.run, /grep -Fq/u);
   assert.match(proof.run, /\btee\b/u);

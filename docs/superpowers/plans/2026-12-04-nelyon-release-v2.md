@@ -90,6 +90,7 @@
 ## Protected postcheck checkpoint
 
 - Postcheck reconciles the exact migration catalog and the ordered Edge package receipts. A natural tick must link the pg_cron execution, pg_net request and response, and the worker receipt. The result records publication only when the worker reports a verified published count.
+- The disposable native proof used pg_cron 1.6.4 and pg_net 0.20.3. A natural tick reached the actual worker entry point, which completed an empty queue. The exact request produced HTTP 200. pg_net recorded the row before worker completion, so the proof records provider observation time separately and does not infer completion from row creation.
 - V2 uses a separate exact catalog profile for the signed scheduler dispatch and its private receipt table. Historical V1 catalog rows, Advisor claims and issued authority bytes keep their original validation.
 - The Finance readback checks canonical row deltas, the release and recorded workflow identities, current policy, role authority and reconciliation. Unclassified changes block closure. The private predecessor stays in the authority archive. The workflow reports receipt digests.
 - Postcheck, baseline readback and the final plan are ordered on the existing journal. A successful terminal observation is checked against evidence freshness before its receipt can advance the journal.

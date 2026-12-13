@@ -7045,7 +7045,8 @@ select j.jobid::text as "jobId", r."cronCount", r."runId", r."cronStatus", r."cr
   t.state, t.dispatched_at as "dispatchedAt", t.started_at as "workerStart", t.finished_at as "workerEnd",
   pg_catalog.jsonb_build_object('claimed', t.claimed, 'published', t.published,
     'retried', t.retried, 'terminal', t.terminal, 'stale', t.stale) as counters,
-  h."httpCount", h."httpStatus", h."httpAt", h."httpOk", h."bodyMatches"
+  h."httpCount", h."httpStatus", h."httpAt", h."httpOk", h."bodyMatches",
+  pg_catalog.statement_timestamp() as "observedAt"
 from candidate t
 join cron.job j on j.jobid = t.cron_job_id
 cross join lateral (
@@ -7087,7 +7088,7 @@ export function verifyB2ReleaseCronOperation(rows, { jobId, after }) {
   const row = rows[0];
   exactKeys(row, ['jobId', 'cronCount', 'runId', 'cronStatus', 'cronStart', 'cronEnd', 'backendPid', 'requestId',
     'netRequestId', 'state', 'dispatchedAt', 'workerStart', 'workerEnd', 'counters', 'httpCount', 'httpStatus',
-    'httpAt', 'httpOk', 'bodyMatches'], code);
+    'httpAt', 'httpOk', 'bodyMatches', 'observedAt'], code);
   const dispatch = Date.parse(row.dispatchedAt);
   if (row.jobId !== jobId || !B2_TICK_UUID.test(row.requestId ?? '') || !positiveId(row.netRequestId)
     || !Number.isSafeInteger(row.backendPid) || row.backendPid < 1 || !(dispatch > earliest)
@@ -7109,12 +7110,20 @@ export function verifyB2ReleaseCronOperation(rows, { jobId, after }) {
     || TICK_COUNTERS.some(name => !Number.isSafeInteger(row.counters[name]) || row.counters[name] < 0 || row.counters[name] > 10)
     || TICK_COUNTERS.slice(1).reduce((sum, name) => sum + row.counters[name], 0) !== claimed
     || !(Date.parse(row.cronStart) <= dispatch && Date.parse(row.cronEnd) >= dispatch
+      && Date.parse(row.cronEnd) <= Date.parse(row.observedAt)
       && dispatch <= Date.parse(row.workerStart) && Date.parse(row.workerStart) <= Date.parse(row.workerEnd)
-      && Date.parse(row.workerEnd) <= Date.parse(row.httpAt))) block('B2 worker and HTTP evidence do not match');
+      && Date.parse(row.workerEnd) <= Date.parse(row.observedAt)
+      && dispatch <= Date.parse(row.httpAt) && Date.parse(row.httpAt) <= Date.parse(row.observedAt))) {
+    block('B2 worker and HTTP evidence do not match');
+  }
   return Object.freeze({
     jobId, runId: row.runId, backendPid: row.backendPid, requestId: row.requestId, netRequestId: row.netRequestId,
     cronStartedAt: new Date(row.cronStart).toISOString(), dispatchedAt: new Date(dispatch).toISOString(),
-    workerFinishedAt: new Date(row.workerEnd).toISOString(), httpRespondedAt: new Date(row.httpAt).toISOString(),
+    // pg_net.created records row/request timing, not response completion. The
+    // successful matched response and worker receipt were visible by this SQL
+    // statement's database timestamp; never invent a provider completion time.
+    workerFinishedAt: new Date(row.workerEnd).toISOString(), httpRecordedAt: new Date(row.httpAt).toISOString(),
+    responseObservedAt: new Date(row.observedAt).toISOString(),
     httpStatus: row.httpStatus, status: row.state, counts: row.counters, publicationObserved: published > 0,
   });
 }

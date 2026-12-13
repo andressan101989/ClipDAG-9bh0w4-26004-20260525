@@ -19,7 +19,7 @@ import {
 } from '../scripts/nelyon-b2-authority-preparation.mjs';
 import { buildPrivateRuntimeClosure } from '../scripts/nelyon-private-runtime-closure.mjs';
 import { createReleaseAuthorityContext } from '../scripts/nelyon-release-authority-context.mjs';
-import { b2DatabaseFunctionMatrix } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
+import { b2DatabaseFunctionMatrix, readHistoricalB2Migration } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
 import { b2SyntheticCompleteSuccessorCatalog } from './fixtures/nelyonB2CompleteAuthorityFixture.mjs';
 import { b2HistoricalCapture, b2ChainedCapture } from './fixtures/nelyonB2HistoricalCapture.mjs';
 
@@ -2913,6 +2913,7 @@ function b2CronOperationRow(overrides = {}) {
     workerEnd:'2026-12-12T12:01:00.200Z',
     counters:{claimed:0,published:0,retried:0,terminal:0,stale:0},
     httpCount:1,httpStatus:200,httpAt:'2026-12-12T12:01:00.210Z',httpOk:true,bodyMatches:true,
+    observedAt:'2026-12-12T12:01:00.300Z',
     ...overrides,
   };
 }
@@ -2923,9 +2924,23 @@ test('B2 cron operation verifies an empty natural tick without claiming a public
   assert.deepEqual(proof,{
     jobId:'57',runId:'3182',backendPid:4281,requestId:'10000000-0000-4000-8000-000000000001',netRequestId:'7628',
     cronStartedAt:'2026-12-12T12:01:00.000Z',dispatchedAt:'2026-12-12T12:01:00.020Z',
-    workerFinishedAt:'2026-12-12T12:01:00.200Z',httpRespondedAt:'2026-12-12T12:01:00.210Z',
+    workerFinishedAt:'2026-12-12T12:01:00.200Z',httpRecordedAt:'2026-12-12T12:01:00.210Z',
+    responseObservedAt:'2026-12-12T12:01:00.300Z',
     httpStatus:200,status:'completed_empty',counts:{claimed:0,published:0,retried:0,terminal:0,stale:0},publicationObserved:false,
   });
+});
+
+test('B2 cron operation accepts native pg_net recording before worker start without inventing a response-completion timestamp', async () => {
+  const adapter=await loadAdapter();
+  const proof=adapter.verifyB2ReleaseCronOperation([b2CronOperationRow({
+    dispatchedAt:'2026-12-12T12:01:00.053989Z',cronEnd:'2026-12-12T12:01:00.070531Z',
+    httpAt:'2026-12-12T12:01:00.066584Z',workerStart:'2026-12-12T12:01:00.116301Z',
+    workerEnd:'2026-12-12T12:01:00.133572Z',observedAt:'2026-12-12T12:01:00.400000Z',
+  })],b2CronOperationBoundary);
+  assert.equal(proof.status,'completed_empty');
+  assert.equal(proof.httpRecordedAt,'2026-12-12T12:01:00.066Z');
+  assert.equal(proof.responseObservedAt,'2026-12-12T12:01:00.400Z');
+  assert.equal(Object.hasOwn(proof,'httpRespondedAt'),false);
 });
 
 test('B2 cron operation verifies matching activity and derives publication only from published count', async () => {
@@ -3000,8 +3015,11 @@ test('B2 cron operation requires a post-deployment tick and chronological provid
     {cronEnd:'2026-12-12T12:01:00.019Z'},
     {workerStart:'2026-12-12T12:01:00.019Z'},
     {workerEnd:'2026-12-12T12:01:00.099Z'},
-    {httpAt:'2026-12-12T12:01:00.199Z'},
-    {cronStart:null},{cronEnd:null},{workerStart:null},{workerEnd:null},{httpAt:null},
+    {httpAt:'2026-12-12T12:01:00.019Z'},
+    {httpAt:'2026-12-12T12:01:00.301Z'},
+    {observedAt:'2026-12-12T12:01:00.199Z'},
+    {cronEnd:'2026-12-12T12:01:00.301Z'},
+    {cronStart:null},{cronEnd:null},{workerStart:null},{workerEnd:null},{httpAt:null},{observedAt:null},
   ]) assert.throws(()=>adapter.verifyB2ReleaseCronOperation([b2CronOperationRow(reversed)],b2CronOperationBoundary),
     {code:'B2_CRON_OPERATION_FAILED'});
 });
@@ -4579,7 +4597,9 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
     reviewed_policy_sha256: '8'.repeat(64), verified_by: p.owner, verified_at: '2026-10-12T11:59:00.000Z',
     authority_source: 'owner-control-plane', requires_separate_policy_commit: true };
   const migrationPath = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
-  const migrationBytes = Buffer.from(gitSql(migrationPath), 'utf8');
+  // This schema-1 catalog and function matrix attest the frozen V1 release,
+  // independently of the unshipped schema-2 migration now present at HEAD.
+  const migrationBytes = readHistoricalB2Migration();
   const migrationSha256 = sha256(migrationBytes);
   const migrationBlob = 'c'.repeat(40);
   const syntheticFunctionSources = B2_AUTHORITY_EDGE_FUNCTION_SCOPE.map(item => {

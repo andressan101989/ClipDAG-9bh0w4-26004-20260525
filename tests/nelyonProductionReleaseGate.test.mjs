@@ -6859,7 +6859,8 @@ async function v2BaselineFixture() {
     operation: { tick: { jobId: '12', runId: '13', backendPid: 14,
       requestId: '12345678-1234-4234-8234-123456789abc', netRequestId: '15',
       cronStartedAt: '2026-12-12T11:59:00.000Z', dispatchedAt: '2026-12-12T11:59:01.000Z',
-      workerFinishedAt: '2026-12-12T11:59:02.000Z', httpRespondedAt: '2026-12-12T11:59:03.000Z',
+      workerFinishedAt: '2026-12-12T11:59:02.000Z', httpRecordedAt: '2026-12-12T11:59:01.010Z',
+      responseObservedAt: '2026-12-12T11:59:03.000Z',
       httpStatus: 200, status: 'completed_empty', counts: { claimed: 0, published: 0, retried: 0, terminal: 0, stale: 0 },
       publicationObserved: false }, functions: material.manifest.functions.map(row => ({ name: row.name,
       sourceSha256: row.source_sha256, providerPackageSha256: '6'.repeat(64), verifyJwt: row.verify_jwt,
@@ -6955,6 +6956,8 @@ test('V2 cron completion validates sanitized natural tick identity chronology an
   for (const patch of [ { jobId: '99' }, { runId: '0' }, { netRequestId: '2.5' }, { backendPid: 0 },
     { requestId: 'not-a-request' }, { httpStatus: 202 }, { status: 'running' }, { publicationObserved: true },
     { dispatchedAt: '2026-12-12T11:57:00.000Z' }, { workerFinishedAt: '2026-12-12T11:59:00.000Z' },
+    { httpRecordedAt: '2026-12-12T11:59:00.999Z' }, { httpRecordedAt: '2026-12-12T11:59:03.001Z' },
+    { responseObservedAt: '2026-12-12T11:59:01.999Z' }, { responseObservedAt: 'invalid' },
     { status: 'completed_activity', counts: { ...tick.counts, claimed: 11, retried: 11 } },
     { counts: { ...tick.counts, claimed: 1 } }, { credential: 'must-not-enter-public-receipt' } ]) {
     assert.throws(() => fixture.gate.verifyV2CronOperation({ ...tick, ...patch }, expected),
@@ -6963,6 +6966,25 @@ test('V2 cron completion validates sanitized natural tick identity chronology an
   const duplicate = [...expected.cron, { ...expected.cron[0], jobid: '16' }];
   assert.throws(() => fixture.gate.verifyV2CronOperation(tick, { ...expected, cron: duplicate }),
     error => error.code === 'INVALID_V2_CRON_OPERATION');
+});
+
+test('V2 cron proof accepts provider row creation before Edge execution and requires observation after worker completion', async () => {
+  const fixture = await v2BaselineFixture();
+  // Native pg_net records the row at .066584 before the worker starts at
+  // .116301. Its created timestamp is not an HTTP completion timestamp.
+  const tick = { ...fixture.postcheck.operation.tick,
+    dispatchedAt: '2026-12-12T11:59:00.053989Z',
+    httpRecordedAt: '2026-12-12T11:59:00.066584Z',
+    workerFinishedAt: '2026-12-12T11:59:00.133572Z',
+    responseObservedAt: '2026-12-12T11:59:00.400000Z' };
+  const expected = { cron: fixture.snapshot.cron_security.cron };
+  assert.deepEqual(fixture.gate.verifyV2CronOperation(tick, expected), tick);
+  assert.throws(() => fixture.gate.verifyV2CronOperation({ ...tick,
+    responseObservedAt: '2026-12-12T11:59:00.132000Z' }, expected),
+  error => error.code === 'INVALID_V2_CRON_OPERATION');
+  const { httpRecordedAt, responseObservedAt, ...legacyTick } = tick;
+  assert.throws(() => fixture.gate.verifyV2CronOperation({ ...legacyTick, httpRespondedAt: responseObservedAt }, expected),
+    error => error.code === 'INVALID_V2_CRON_OPERATION', 'the ambiguous historical completion timestamp must fail closed');
 });
 
 test('V2 successor is an exact separately protected policy-only commit and final live plan', async () => {

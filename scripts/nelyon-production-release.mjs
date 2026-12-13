@@ -8416,14 +8416,15 @@ function assertV2NoChangePlan(plan, { releaseId, approvedSha, baselineSha, curre
 export function verifyV2CronOperation(tick, { cron, after } = {}) {
   const code = 'INVALID_V2_CRON_OPERATION';
   assertExactKeys(tick, ['jobId', 'runId', 'backendPid', 'requestId', 'netRequestId', 'cronStartedAt',
-    'dispatchedAt', 'workerFinishedAt', 'httpRespondedAt', 'httpStatus', 'status', 'counts', 'publicationObserved'],
+    'dispatchedAt', 'workerFinishedAt', 'httpRecordedAt', 'responseObservedAt', 'httpStatus', 'status', 'counts', 'publicationObserved'],
   code, 'V2 natural cron operation');
   const counters = ['claimed', 'published', 'retried', 'terminal', 'stale'];
   assertExactKeys(tick.counts, counters, code, 'V2 worker counters');
-  const times = ['cronStartedAt', 'dispatchedAt', 'workerFinishedAt', 'httpRespondedAt'].map(key => {
+  const times = ['cronStartedAt', 'dispatchedAt', 'workerFinishedAt', 'httpRecordedAt', 'responseObservedAt'].map(key => {
     const value = tick[key];
     return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) ? Date.parse(value) : NaN;
   });
+  const [cronStartedAt, dispatchedAt, workerFinishedAt, httpRecordedAt, responseObservedAt] = times;
   if (![tick.jobId, tick.runId, tick.netRequestId].every(value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value))
     || !Number.isSafeInteger(tick.backendPid) || tick.backendPid < 1
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(tick.requestId ?? '')
@@ -8433,8 +8434,12 @@ export function verifyV2CronOperation(tick, { cron, after } = {}) {
     || tick.status !== (tick.counts.claimed === 0 ? 'completed_empty' : 'completed_activity')
     || tick.publicationObserved !== (tick.counts.published > 0)
     || times.some(value => !Number.isFinite(value))
-    || times.some((value, index) => index > 0 && value < times[index - 1])
-    || (after !== undefined && (!Number.isFinite(Date.parse(after)) || times[1] <= Date.parse(after)))) {
+    || cronStartedAt > dispatchedAt || dispatchedAt > workerFinishedAt
+    // pg_net's row timestamp can precede Edge execution; only the provider
+    // observation establishes that the final response and worker were present.
+    || dispatchedAt > httpRecordedAt || httpRecordedAt > responseObservedAt
+    || workerFinishedAt > responseObservedAt
+    || (after !== undefined && (!Number.isFinite(Date.parse(after)) || dispatchedAt <= Date.parse(after)))) {
     deny(code, 'natural cron execution identity, counters or chronology differs');
   }
   if (cron !== undefined) {

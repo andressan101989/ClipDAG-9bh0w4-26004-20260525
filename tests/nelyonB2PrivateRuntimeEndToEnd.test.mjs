@@ -94,7 +94,8 @@ const SECRET = 'PRIVATE_B2_E2E_SECRET_MARKER';
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const migrationPoolerConfig=()=>{const ref='aewwdlvbwpczqyvkwvvj',host='aws-0-us-east-1.pooler.supabase.com',connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${host}:6543/postgres`;return [{identifier:'primary-fixture',database_type:'PRIMARY',is_using_scram_auth:true,db_user:`postgres.${ref}`,db_host:host,db_port:6543,db_name:'postgres',connection_string:connection,connectionString:connection,default_pool_size:15,max_client_conn:200,pool_mode:'transaction'}];};
 const gitBlob = bytes => createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`, 'utf8')).update(bytes).digest('hex');
-const gitBytes = relativePath => Buffer.from(execFileSync('git', ['show', `HEAD:${relativePath}`], {
+const historicalB2Sha = 'a4e7752ac0a191f97ac8228c9621fff5659f6a67';
+const gitBytes = relativePath => Buffer.from(execFileSync('git', ['show', `${historicalB2Sha}:${relativePath}`], {
   cwd: ROOT, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024,
 }));
 
@@ -504,7 +505,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   const root = mkdtempSync(join(tmpdir(), 'nelyon-b2-runtime-e2e-'));
   const approvedRoot = join(root, 'approved-tree');
   mkdirSync(approvedRoot);
-  const fixtureDescriptor = JSON.parse(readFileSync(new URL('../.github/nelyon-web-control-centers-b2-release-descriptor.json',import.meta.url)));
+  const fixtureDescriptor = JSON.parse(gitBytes('.github/nelyon-web-control-centers-b2-release-descriptor.json'));
   const fixturePaths = ['supabase/config.toml',fixtureDescriptor.contract.productive_changes.at(-1).path,
     ...fixtureDescriptor.contract.functions.map(item=>'supabase/functions/'+item.name+'/index.ts')];
   for(const relativePath of fixturePaths) {
@@ -549,9 +550,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   manifest.compiler.sha256 = runtimeClosure.files.find(item => item.path === manifest.compiler.path).sha256;
   manifest.compiler.snapshot_adapter_sha256 = runtimeClosure.files
     .find(item => item.path === manifest.compiler.snapshot_adapter_path).sha256;
-  const descriptorTemplate = JSON.parse(readFileSync(
-    new URL('../.github/nelyon-web-control-centers-b2-release-descriptor.json', import.meta.url),
-  ));
+  const descriptorTemplate = fixtureDescriptor;
   const contract = structuredClone(descriptorTemplate.contract);
   contract.state = 'approved';
   contract.release_ready = true;
