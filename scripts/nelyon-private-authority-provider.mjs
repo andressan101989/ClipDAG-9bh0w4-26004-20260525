@@ -170,6 +170,7 @@ function cancelBody(body) {
 
 const JOURNAL_ROOT = 'internal/release-journal/v2/aewwdlvbwpczqyvkwvvj/production/';
 const REVISION_PREFIX = JOURNAL_ROOT + 'revisions/';
+const B2_JOURNAL_BUCKET = 'nelyon-b2-release-authority-prod';
 const MAX_JOURNAL_REVISIONS = 4096;
 const JOURNAL_LIST_PAGE_SIZE = 100;
 const revisionKey = revision => REVISION_PREFIX + String(revision).padStart(16, '0') + '.json';
@@ -340,7 +341,11 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
   checkDigest(genesisSha256);
   if ([verifyRetention, verifyTransition].some(value => typeof value !== 'function' || types.isProxy(value))) throw INVALID;
   const retentionScope = Object.freeze({ accountId, bucket, prefix: REVISION_PREFIX });
-  const genesisState = journalJson({ schemaVersion: 2, revision: 0, consents: [] });
+  const genesisState = { schemaVersion: 2, revision: 0, consents: [] };
+  const genesisWriteId = '0'.repeat(64);
+  const genesisBytes = journalJson({
+    schemaVersion: 1, revision: 0, previousSha256: null, state: genesisState, writeId: genesisWriteId,
+  });
   let cached;
   const verifyLock = async () => {
     if (await verifyRetention(retentionScope) !== true) throw INVALID;
@@ -370,8 +375,7 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
       return { envelope, bytes, sha };
     });
   }
-  async function loadTip() {
-    await verifyLock();
+  async function countRevisions() {
     let count = 0;
     let continuation;
     const tokens = new Set();
@@ -395,6 +399,12 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
         tokens.add(continuation);
       }
     } while (continuation);
+    return count;
+  }
+
+  async function loadTip() {
+    await verifyLock();
+    const count = await countRevisions();
     const known = cached;
     if (count === 0 || (known && count <= known.envelope.revision)) throw INVALID;
     let tip;
@@ -403,8 +413,7 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
       if (!tip || tip.sha !== known.sha) throw INVALID;
     } else {
       tip = await readSlot(0);
-      if (!tip || tip.sha !== genesisSha256 || tip.envelope.writeId !== '0'.repeat(64)
-        || !journalJson(tip.envelope.state).equals(genesisState)) throw INVALID;
+      if (!tip || tip.sha !== genesisSha256 || !tip.bytes.equals(genesisBytes)) throw INVALID;
     }
     for (let revision = tip.envelope.revision + 1; revision < count; revision += 1) {
       const next = await readSlot(revision);
@@ -421,7 +430,37 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
     const bytes = journalJson(tip.envelope.state);
     return Object.freeze({ bytes, sha256: sha256(bytes), etag: '"' + tip.sha.slice(0, 32) + '"' });
   }
+
+  async function writeSlot(revision, bytes, writeId) {
+    await verifyLock();
+    const status = await request(base + '/' + revisionKey(revision), { method: 'PUT', body: bytes, headers: {
+      'if-none-match': '*', 'content-type': 'application/json', 'content-length': String(bytes.length),
+      'x-amz-meta-nelyon-content-sha256': sha256(bytes), 'x-amz-meta-nelyon-write-id': writeId,
+    } }, response => response?.status).catch(() => null);
+    const conflict = status === 409 || status === 412;
+    if (status !== 200 && status !== null && !conflict && status !== 408 && status !== 429
+      && !(status >= 500 && status <= 599)) throw INVALID;
+    return conflict;
+  }
+
   return Object.freeze({
+    async initializeGenesis() {
+      try {
+        if (arguments.length !== 0 || bucket !== B2_JOURNAL_BUCKET || sha256(genesisBytes) !== genesisSha256) throw INVALID;
+        await verifyLock();
+        const count = await countRevisions();
+        if (count > 1) throw INVALID;
+        const prior = await readSlot(0);
+        if (prior ? !prior.bytes.equals(genesisBytes) : count !== 0) throw INVALID;
+        if (!prior) await writeSlot(0, genesisBytes, genesisWriteId);
+
+        await verifyLock();
+        if (await countRevisions() !== 1) throw INVALID;
+        const observed = await readSlot(0);
+        if (!observed || !observed.bytes.equals(genesisBytes) || observed.sha !== genesisSha256) throw INVALID;
+        return Object.freeze({ bucket, key: revisionKey(0), sha256: observed.sha, revision: 0 });
+      } catch { throw failure(INVALID); }
+    },
     async readHead() {
       try { return snapshot(await loadTip()); } catch { throw failure(INVALID); }
     },
@@ -437,14 +476,7 @@ function createLockedR2Journal({ bucket, accountId, base, request, history }) {
         const writeId = randomBytes(32).toString('hex');
         const bytes = journalJson({ schemaVersion: 1, revision, previousSha256: tip.sha, state, writeId });
         if (bytes.length > MAX_BYTES) throw INVALID;
-        await verifyLock();
-        const status = await request(base + '/' + revisionKey(revision), { method: 'PUT', body: bytes, headers: {
-          'if-none-match': '*', 'content-type': 'application/json', 'content-length': String(bytes.length),
-          'x-amz-meta-nelyon-content-sha256': sha256(bytes), 'x-amz-meta-nelyon-write-id': writeId,
-        } }, response => response?.status).catch(() => null);
-        const conflict = status === 409 || status === 412;
-        if (status !== 200 && status !== null && !conflict && status !== 408 && status !== 429
-          && !(status >= 500 && status <= 599)) throw INVALID;
+        const conflict = await writeSlot(revision, bytes, writeId);
         const observed = await readSlot(revision);
         if (!observed || observed.envelope.previousSha256 !== tip.sha
           || verifyTransition(structuredClone(tip.envelope.state), structuredClone(observed.envelope.state)) !== true) throw INVALID;

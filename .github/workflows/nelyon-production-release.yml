@@ -21,6 +21,7 @@ on:
         required: true
         type: choice
         options:
+          - release_v2_journal_initialize
           - release_v2_material
           - release_v2_approve
           - release_v2_revoke
@@ -82,8 +83,8 @@ env:
 
 jobs:
   release-v2-consent:
-    name: ${{ inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || inputs.mode == 'release_v2_authority' && 'Prepare B2 technical authority with persistent consent' || inputs.mode == 'release_v2_migrations' && 'Apply reviewed B2 migration with persistent consent' || inputs.mode == 'release_v2_functions' && 'Deploy reviewed B2 functions with persistent consent' || inputs.mode == 'release_v2_postcheck' && 'Verify B2 production postcheck with persistent consent' || inputs.mode == 'release_v2_baseline' && 'Reconcile protected B2 baseline with persistent consent' || inputs.mode == 'release_v2_final_plan' && 'Verify final B2 plan with persistent consent' || 'Register protected B2 owner decision' }}
-    if: ${{ (inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' || inputs.mode == 'release_v2_postcheck' || inputs.mode == 'release_v2_baseline' || inputs.mode == 'release_v2_final_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
+    name: ${{ inputs.mode == 'release_v2_journal_initialize' && 'Initialize protected B2 journal genesis' || inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || inputs.mode == 'release_v2_authority' && 'Prepare B2 technical authority with persistent consent' || inputs.mode == 'release_v2_migrations' && 'Apply reviewed B2 migration with persistent consent' || inputs.mode == 'release_v2_functions' && 'Deploy reviewed B2 functions with persistent consent' || inputs.mode == 'release_v2_postcheck' && 'Verify B2 production postcheck with persistent consent' || inputs.mode == 'release_v2_baseline' && 'Reconcile protected B2 baseline with persistent consent' || inputs.mode == 'release_v2_final_plan' && 'Verify final B2 plan with persistent consent' || 'Register protected B2 owner decision' }}
+    if: ${{ (inputs.mode == 'release_v2_journal_initialize' || inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' || inputs.mode == 'release_v2_postcheck' || inputs.mode == 'release_v2_baseline' || inputs.mode == 'release_v2_final_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_functions') && 25 || 10 }}
     environment: production
@@ -142,6 +143,32 @@ jobs:
           }
           NODE
           npm ci --ignore-scripts --no-audit --no-fund
+      - name: Initialize only the protected B2 journal genesis
+        if: ${{ inputs.mode == 'release_v2_journal_initialize' }}
+        shell: bash
+        env:
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
+          INPUT_REVIEW_RUN: ${{ inputs.consent_review_run_id }}
+          INPUT_MATERIAL_SHA: ${{ inputs.consent_material_sha }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_BUCKET: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_BUCKET }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY }}
+          NELYON_RELEASE_JOURNAL_GENESIS_SHA256: ${{ vars.NELYON_RELEASE_JOURNAL_GENESIS_SHA256 }}
+          NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN: ${{ secrets.NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/nelyon-production-release.yml@refs/heads/main" ]]
+          [[ "$(git rev-parse --verify refs/remotes/origin/main)" == "$GITHUB_SHA" ]]
+          [[ "$INPUT_RELEASE_ID" == nelyon-b2-journal-genesis && "$INPUT_CONFIRMATION" == RELEASE_V2_JOURNAL_GENESIS_ONLY ]]
+          [[ -z "$INPUT_REVIEW_RUN$INPUT_MATERIAL_SHA" ]]
+          node --input-type=module <<'NODE'
+          import { createProtectedB2JournalStore } from './scripts/nelyon-private-authority-cli.mjs';
+          const result = await createProtectedB2JournalStore({ environment: process.env }).initializeGenesis();
+          console.log(JSON.stringify({ result: 'B2_JOURNAL_GENESIS_VERIFIED', ...result,
+            sha: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID }));
+          NODE
       - name: Authenticate and record completed B2 review
         if: ${{ inputs.mode == 'release_v2_record' }}
         shell: bash
@@ -1010,7 +1037,7 @@ jobs:
 
   plan:
     name: Build immutable release plan
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && inputs.mode != 'release_v2_authority' && inputs.mode != 'release_v2_migrations' && inputs.mode != 'release_v2_functions' && inputs.mode != 'release_v2_postcheck' && inputs.mode != 'release_v2_baseline' && inputs.mode != 'release_v2_final_plan' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_journal_initialize' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && inputs.mode != 'release_v2_authority' && inputs.mode != 'release_v2_migrations' && inputs.mode != 'release_v2_functions' && inputs.mode != 'release_v2_postcheck' && inputs.mode != 'release_v2_baseline' && inputs.mode != 'release_v2_final_plan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

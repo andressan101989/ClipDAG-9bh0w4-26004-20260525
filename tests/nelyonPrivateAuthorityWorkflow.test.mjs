@@ -39,6 +39,29 @@ const ADMIN_CHAIN_FLAGS = Object.freeze([
   ['--chain-recovery-evidence', 'admin-recovery-evidence/authority-chain-recovery'],
 ]);
 
+test('journal bootstrap is isolated to the protected V2 workflow and its R2 credentials', () => {
+  const text = workflowText();
+  const job = workflowJob(text, 'release-v2-consent');
+  const initialization = step(job, 'Initialize only the protected B2 journal genesis');
+  assert.match(text, /- release_v2_journal_initialize\n/);
+  assert.match(job, /if: .*inputs\.mode == 'release_v2_journal_initialize'.*github\.ref == 'refs\/heads\/main'.*github\.run_attempt == '1'.*github\.actor_id == vars\.NELYON_RELEASE_DISPATCHER_ID/);
+  assert.match(job, /environment: production/);
+  assert.match(job, /group: .*'nelyon-supabase-production'/);
+  assert.match(job, /cancel-in-progress: false/);
+  const sharedGuard = step(job, 'Verify exact protected runtime');
+  assert.match(sharedGuard, /\$INPUT_APPROVED_SHA.*!=.*\$GITHUB_SHA/);
+  assert.match(sharedGuard, /closure\.closure_sha256 !== process\.env\.PROTECTED_CLOSURE/);
+  assert.match(initialization, /if: .*inputs\.mode == 'release_v2_journal_initialize'/);
+  assert.match(initialization, /RELEASE_V2_JOURNAL_GENESIS_ONLY/);
+  assert.match(initialization, /git rev-parse --verify refs\/remotes\/origin\/main/);
+  assert.match(initialization, /NELYON_RELEASE_JOURNAL_GENESIS_SHA256: .*vars\.NELYON_RELEASE_JOURNAL_GENESIS_SHA256/);
+  assert.match(initialization, /NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN: .*secrets\.NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN/);
+  assert.match(initialization, /createProtectedB2JournalStore\(\{ environment: process\.env \}\)\.initializeGenesis\(\)/);
+  assert.doesNotMatch(initialization, /SUPABASE_|GITHUB_TOKEN|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|executeProtectedB2Persistent/);
+  assert.match(workflowJob(text, 'plan'), /inputs\.mode != 'release_v2_journal_initialize'/);
+  assert.equal([...text.matchAll(/\.initializeGenesis\(\)/g)].length, 1);
+});
+
 test('protected recovery steps carry the fixed authorization root only on the selected B2 plane and exact Admin evidence', () => {
   const text = workflowText();
   assert.doesNotMatch(workflowJob(text, 'plan'), /NELYON_B2_RECOVERY_AUTHORIZATION_SHA256/);
@@ -334,6 +357,9 @@ test('provider configuration is step-scoped only to closed private runtime invoc
       if (owningStep.startsWith('      - name: Authenticate and record completed B2 review')) {
         assert.match(owningStep, /await observer\.authenticatePersistentOwnerDecision[\s\S]*signB2PersistentOwnerDecision\(review,[\s\S]*authenticateArchivedB2PersistentOwnerDecision\([\s\S]*createProtectedB2JournalStore[\s\S]*control\.record\(attested, evidence\)/u);
         assert.doesNotMatch(owningStep, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|executeB2ProtectedMutation|\bauthority-issue\b/u);
+      } else if (owningStep.startsWith('      - name: Initialize only the protected B2 journal genesis')) {
+        assert.match(owningStep, /inputs\.mode == 'release_v2_journal_initialize'[\s\S]*createProtectedB2JournalStore[\s\S]*\.initializeGenesis\(\)/u);
+        assert.doesNotMatch(owningStep, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|executeB2ProtectedMutation/u);
       } else {
         assert.match(owningStep, /- name: (?:Verify exact B2 migration plan with persistent consent|Verify protected R2 runtime access|Issue exact immutable B2 private authority|Resolve protected private authority|Revalidate protected release|Preflight protected release|Stage exact protected B2 recovery source|Verify B2 Admin recovery gate)/);
         assert.match(owningStep, /nelyon-private-authority-cli\.mjs/);
