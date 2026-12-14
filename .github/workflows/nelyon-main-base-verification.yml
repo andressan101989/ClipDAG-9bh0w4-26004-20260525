@@ -1,0 +1,37 @@
+name: Nelyon main base verification
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - edited
+
+permissions:
+  contents: read
+
+jobs:
+  verify-base:
+    name: nelyon-main-base-proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify that the PR head contains its base
+        shell: bash
+        run: |
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            printf '%s\n' 'GitHub did not supply exact commit IDs.' >&2
+            exit 1
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" \
+            --jq '.merge_base_commit.sha' | grep --fixed-strings --line-regexp -- "$BASE_SHA" >/dev/null
+          printf 'Verified PR head %s contains base %s.\n' "$HEAD_SHA" "$BASE_SHA"

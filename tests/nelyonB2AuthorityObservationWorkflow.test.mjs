@@ -28,6 +28,18 @@ function bootstrapMembers(source, plane) {
   });
 }
 
+test('main base check covers PRs regardless of changed paths and has no production capability', () => {
+  const baseCheck = readFileSync(new URL('../.github/workflows/nelyon-main-base-verification.yml', import.meta.url), 'utf8')
+    .replace(/\r\n?/gu, '\n');
+  assert.match(baseCheck, /^on:\n  pull_request:\n    branches:\n      - main\n    types:/mu);
+  assert.match(baseCheck, /\n      - (?:opened|synchronize|reopened|ready_for_review|edited)\n/u);
+  assert.match(baseCheck, /^permissions:\n  contents: read\n\njobs:/mu);
+  assert.match(baseCheck, /\n    name: nelyon-main-base-proof\n/u);
+  assert.match(baseCheck, /gh api "repos\/\$GITHUB_REPOSITORY\/compare\/\$BASE_SHA\.\.\.\$HEAD_SHA\?per_page=1"/u);
+  assert.match(baseCheck, /--jq '\.merge_base_commit\.sha' \| grep --fixed-strings --line-regexp -- "\$BASE_SHA"/u);
+  assert.doesNotMatch(baseCheck, /paths(?:-ignore)?:|pull_request_target:|workflow_dispatch:|\n\s+(?:if|uses|environment):|secrets\.|:\s*write\b/u);
+});
+
 test('authority observation is a separate terminal workflow mode and skips the normal plan plane', () => {
   assert.match(workflow, /\n\s+- authority_observe\n/u);
   assert.match(workflow, /run-name:.*authority_observe/u);

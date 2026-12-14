@@ -147,12 +147,16 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
   const bytes = Buffer.from('{"candidate":true}\n');
   const owner = { id: OWNER_ID, login: 'andressan101989' };
   const repo = { full_name: REPOSITORY, owner, allow_squash_merge: true };
+  const workflowPath = '.github/workflows/nelyon-main-base-verification.yml';
+  const checkName = 'nelyon-main-base-proof';
+  const runQuery = '/actions/workflows/490/runs?event=pull_request&head_sha=' + head + '&per_page=1';
+  const checkUrl = `https://api.github.com/repos/${REPOSITORY}/check-runs/492`;
   const routes = new Map([
     ['/user', owner], ['', repo],
     ['/branches/main', { name: 'main', protected: true, commit: { sha: SHA } }],
     ['/branches/main/protection', { enforce_admins: { enabled: true },
       required_linear_history: { enabled: true }, required_pull_request_reviews: {},
-      required_status_checks: { strict: true, contexts: ['protected-check'] },
+      required_status_checks: { strict: true, checks: [{ context: checkName, app_id: 15368 }] },
       allow_force_pushes: { enabled: false }, allow_deletions: { enabled: false } }],
     ['/pulls/201', { number: 201, state: 'open', merged: false, draft: false, auto_merge: null,
       user: { id: OWNER_ID + 1 }, base: { ref: 'main', sha: SHA, repo }, head: { sha: head, repo } }],
@@ -160,9 +164,18 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
       commit: { verification: { verified: true, reason: 'valid' } },
       files: [{ filename: policyPath, status: 'modified', sha: blob }] }],
     ['/git/blobs/' + blob, { sha: blob, encoding: 'base64', size: bytes.length, content: bytes.toString('base64') }],
+    ['/actions/workflows/nelyon-main-base-verification.yml', { id: 490, path: workflowPath, state: 'active' }],
+    [runQuery, { workflow_runs: [{ id: 491, workflow_id: 490, run_attempt: 1, path: workflowPath,
+      event: 'pull_request', head_sha: head, status: 'completed', conclusion: 'success',
+      pull_requests: [{ number: 201, head: { sha: head }, base: { ref: 'main', sha: SHA } }] }] }],
+    ['/actions/runs/491/attempts/1/jobs?per_page=100', { total_count: 1, jobs: [{ id: 492, name: checkName,
+      head_sha: head, status: 'completed', conclusion: 'success', check_run_url: checkUrl }] }],
+    ['/check-runs/492', { id: 492, name: checkName, app: { id: 15368 }, head_sha: head,
+      status: 'completed', conclusion: 'success' }],
   ]);
   const options = { githubToken: 'synthetic-owner-only', fetchImpl: async (url, init) => {
-    const pathName = new URL(url).pathname.replace('/repos/' + REPOSITORY, '');
+    const { pathname, search } = new URL(url);
+    const pathName = pathname.replace('/repos/' + REPOSITORY, '') + search;
     assert.equal(init.redirect, 'error');
     assert.equal(init.method, 'GET');
     return routes.has(pathName) ? Response.json(routes.get(pathName)) : new Response(null, { status: 404 });
@@ -170,7 +183,7 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
   const input = { approvedSha: SHA, pullRequestNumber: '201', expectedHeadSha: head,
     policySha256: hash(bytes), authorId: String(OWNER_ID + 1) };
   const verify = issuerModule.createB2BaselineMergePreflight(options);
-  assert.deepEqual(await verify(input), input);
+  assert.deepEqual(await verify(input), { ...input, checkWorkflowRunId: '491', checkRunId: '492' });
 
   routes.get('/branches/main').commit.sha = 'f'.repeat(40);
   await assert.rejects(() => verify(input));
@@ -178,6 +191,23 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
   routes.get('/branches/main/protection').required_status_checks.strict = false;
   await assert.rejects(() => verify(input));
   routes.get('/branches/main/protection').required_status_checks.strict = true;
+  const [requiredCheck] = routes.get('/branches/main/protection').required_status_checks.checks;
+  requiredCheck.app_id = -1;
+  await assert.rejects(() => verify(input));
+  requiredCheck.app_id = 15368;
+  requiredCheck.context = 'unrelated-check';
+  await assert.rejects(() => verify(input));
+  requiredCheck.context = checkName;
+  const [run] = routes.get(runQuery).workflow_runs;
+  run.path = '.github/workflows/unrelated.yml';
+  await assert.rejects(() => verify(input));
+  run.path = workflowPath;
+  run.pull_requests[0].base.sha = 'f'.repeat(40);
+  await assert.rejects(() => verify(input));
+  run.pull_requests[0].base.sha = SHA;
+  routes.get('/check-runs/492').conclusion = 'skipped';
+  await assert.rejects(() => verify(input));
+  routes.get('/check-runs/492').conclusion = 'success';
   routes.get('/commits/' + head).commit.verification = { verified: false, reason: 'unsigned' };
   await assert.rejects(() => verify(input));
   routes.get('/commits/' + head).commit.verification = { verified: true, reason: 'valid' };

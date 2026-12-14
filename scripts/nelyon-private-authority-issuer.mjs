@@ -35,6 +35,9 @@ import { readR2PrivateAuthorityPublisherDiagnostic } from './nelyon-private-auth
 
 const REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
 const WORKFLOW = '.github/workflows/nelyon-production-release.yml';
+const BASELINE_CHECK_WORKFLOW = '.github/workflows/nelyon-main-base-verification.yml';
+const BASELINE_CHECK_CONTEXT = 'nelyon-main-base-proof';
+const GITHUB_ACTIONS_APP_ID = 15368;
 const OWNER = 'andressan101989';
 const B2_PROJECT = 'aewwdlvbwpczqyvkwvvj';
 const OWNER_CONSENT_ENVIRONMENT = 'nelyon-release-owner-consent';
@@ -374,7 +377,8 @@ export function createB2BaselineMergePreflight(options) {
       || protection.enforce_admins?.enabled !== true || protection.required_linear_history?.enabled !== true
       || protection.allow_force_pushes?.enabled !== false || protection.allow_deletions?.enabled !== false
       || !protection.required_pull_request_reviews
-      || requiredChecks?.strict !== true || !Array.isArray(requiredChecks.contexts) || !requiredChecks.contexts.length
+      || requiredChecks?.strict !== true || !Array.isArray(requiredChecks.checks)
+      || !requiredChecks.checks.some(check => check?.context === BASELINE_CHECK_CONTEXT && check.app_id === GITHUB_ACTIONS_APP_ID)
       || pull.state !== 'open' || pull.merged !== false || pull.draft !== false || pull.auto_merge !== null
       || positiveIntegerString(pull.number) !== pullRequestNumber
       || authorId === ownerId || positiveIntegerString(pull.user?.id) !== authorId || pull.base?.ref !== 'main'
@@ -385,12 +389,41 @@ export function createB2BaselineMergePreflight(options) {
       || head.parents[0]?.sha !== approvedSha || head.files?.length !== 1
       || head.files[0]?.filename !== policyPath || head.files[0]?.status !== 'modified'
       || !SHA40.test(head.files[0]?.sha ?? '')) reject();
-    const blob = await read(base + '/git/blobs/' + head.files[0].sha);
+    const [blob, workflow] = await Promise.all([
+      read(base + '/git/blobs/' + head.files[0].sha),
+      read(base + '/actions/workflows/nelyon-main-base-verification.yml'),
+    ]);
     if (blob.sha !== head.files[0].sha || blob.encoding !== 'base64' || typeof blob.content !== 'string') reject();
     const content = blob.content.replace(/\n/gu, '');
     const bytes = Buffer.from(content, 'base64');
     if (bytes.length !== blob.size || bytes.toString('base64') !== content || digest(bytes) !== policySha256) reject();
-    return Object.freeze({ approvedSha, pullRequestNumber, expectedHeadSha, policySha256, authorId });
+    if (workflow.path !== BASELINE_CHECK_WORKFLOW || workflow.state !== 'active') reject();
+    const workflowId = positiveIntegerString(workflow.id);
+    const runs = await read(base + '/actions/workflows/' + workflowId
+      + '/runs?event=pull_request&head_sha=' + expectedHeadSha + '&per_page=1');
+    const run = runs.workflow_runs?.[0];
+    if (!run || positiveIntegerString(run.workflow_id) !== workflowId || run.path !== BASELINE_CHECK_WORKFLOW
+      || run.event !== 'pull_request' || run.head_sha !== expectedHeadSha
+      || run.status !== 'completed' || run.conclusion !== 'success'
+      || !Array.isArray(run.pull_requests) || !run.pull_requests.some(associated =>
+        String(associated?.number) === pullRequestNumber && associated.base?.ref === 'main'
+        && associated.base?.sha === approvedSha && associated.head?.sha === expectedHeadSha)) reject();
+    const checkWorkflowRunId = positiveIntegerString(run.id);
+    const attempt = positiveIntegerString(run.run_attempt);
+    const jobs = await read(base + '/actions/runs/' + checkWorkflowRunId + '/attempts/' + attempt + '/jobs?per_page=100');
+    if (jobs.total_count !== 1 || !Array.isArray(jobs.jobs) || jobs.jobs.length !== 1) reject();
+    const [job] = jobs.jobs;
+    if (job?.name !== BASELINE_CHECK_CONTEXT || job.head_sha !== expectedHeadSha
+      || job.status !== 'completed' || job.conclusion !== 'success') reject();
+    const checkRunId = positiveIntegerString(job.id);
+    const checkUrl = base + '/check-runs/' + checkRunId;
+    if (job.check_run_url !== checkUrl) reject();
+    const check = await read(checkUrl);
+    if (positiveIntegerString(check.id) !== checkRunId || check.name !== BASELINE_CHECK_CONTEXT
+      || check.app?.id !== GITHUB_ACTIONS_APP_ID || check.head_sha !== expectedHeadSha
+      || check.status !== 'completed' || check.conclusion !== 'success') reject();
+    return Object.freeze({ approvedSha, pullRequestNumber, expectedHeadSha, policySha256, authorId,
+      checkWorkflowRunId, checkRunId });
   };
 }
 
