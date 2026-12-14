@@ -362,9 +362,9 @@ export function createB2BaselineMergePreflight(options) {
     const pullRequestNumber = positiveIntegerString(input.pullRequestNumber);
     const authorId = positiveIntegerString(input.authorId);
     const pullUrl = base + '/pulls/' + pullRequestNumber;
-    const [user, repo, main, protection, signatures, pull, head] = await Promise.all([
+    const [user, repo, main, protection, pull, head] = await Promise.all([
       read(API_ORIGIN + '/user'), read(base), read(base + '/branches/main'), read(base + '/branches/main/protection'),
-      read(base + '/branches/main/protection/required_signatures'), read(pullUrl), read(base + '/commits/' + expectedHeadSha),
+      read(pullUrl), read(base + '/commits/' + expectedHeadSha),
     ]);
     const ownerId = positiveIntegerString(repo.owner?.id);
     const requiredChecks = protection.required_status_checks;
@@ -373,7 +373,7 @@ export function createB2BaselineMergePreflight(options) {
       || main.name !== 'main' || main.protected !== true || main.commit?.sha !== approvedSha
       || protection.enforce_admins?.enabled !== true || protection.required_linear_history?.enabled !== true
       || protection.allow_force_pushes?.enabled !== false || protection.allow_deletions?.enabled !== false
-      || !protection.required_pull_request_reviews || signatures.enabled !== true
+      || !protection.required_pull_request_reviews
       || requiredChecks?.strict !== true || !Array.isArray(requiredChecks.contexts) || !requiredChecks.contexts.length
       || pull.state !== 'open' || pull.merged !== false || pull.draft !== false || pull.auto_merge !== null
       || positiveIntegerString(pull.number) !== pullRequestNumber

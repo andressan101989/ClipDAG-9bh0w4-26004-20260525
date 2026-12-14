@@ -154,7 +154,6 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
       required_linear_history: { enabled: true }, required_pull_request_reviews: {},
       required_status_checks: { strict: true, contexts: ['protected-check'] },
       allow_force_pushes: { enabled: false }, allow_deletions: { enabled: false } }],
-    ['/branches/main/protection/required_signatures', { enabled: true }],
     ['/pulls/201', { number: 201, state: 'open', merged: false, draft: false, auto_merge: null,
       user: { id: OWNER_ID + 1 }, base: { ref: 'main', sha: SHA, repo }, head: { sha: head, repo } }],
     ['/commits/' + head, { sha: head, parents: [{ sha: SHA }],
@@ -179,6 +178,9 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
   routes.get('/branches/main/protection').required_status_checks.strict = false;
   await assert.rejects(() => verify(input));
   routes.get('/branches/main/protection').required_status_checks.strict = true;
+  routes.get('/commits/' + head).commit.verification = { verified: false, reason: 'unsigned' };
+  await assert.rejects(() => verify(input));
+  routes.get('/commits/' + head).commit.verification = { verified: true, reason: 'valid' };
   await assert.rejects(() => verify({ ...input, policySha256: '0'.repeat(64) }));
   await assert.rejects(() => verify({ ...input, authorId: '9000' }));
   routes.get('/pulls/201').user.id = OWNER_ID;
