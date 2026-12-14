@@ -99,6 +99,7 @@ test('material identity changes for every reviewed digest and rejects technical 
 test('baseline readback requires the exact signed policy-only commit merged by the authenticated owner', async () => {
   const currentSha = '7'.repeat(40);
   const currentTreeSha = '8'.repeat(40);
+  const dispatchedAt = '2026-12-06T11:32:25.021Z';
   const policyPath = '.github/nelyon-production-release-policy.json';
   const owner = { id: OWNER_ID, login: 'andressan101989' };
   const base = { ref: 'main', repo: { full_name: REPOSITORY } };
@@ -110,7 +111,7 @@ test('baseline readback requires the exact signed policy-only commit merged by t
       parents: [{ sha: SHA }], files: [{ filename: policyPath, status: 'modified' }],
     },
     ['/commits/' + currentSha + '/pulls']: [{ number: 201, merge_commit_sha: currentSha, base }],
-    '/pulls/201': { state: 'closed', draft: false, merged: true, merge_commit_sha: currentSha, base,
+    '/pulls/201': { state: 'closed', draft: false, merged: true, merge_commit_sha: currentSha, base, merged_at: '2026-12-06T11:32:27Z',
       merged_by: owner, user: { id: OWNER_ID + 1 } },
   };
   function verify(routes) {
@@ -121,7 +122,7 @@ test('baseline readback requires the exact signed policy-only commit merged by t
         const route = new URL(url).pathname.slice(('/repos/' + REPOSITORY).length);
         return routes[route] === undefined ? new Response(null, { status: 404 }) : Response.json(routes[route]);
       } });
-    return observer.verifyPersistentBaselineCommit({ approvedSha: SHA, currentSha, currentTreeSha });
+    return observer.verifyPersistentBaselineCommit({ approvedSha: SHA, currentSha, currentTreeSha, dispatchedAt });
   }
   assert.equal((await verify(good)).source, 'owner-control-plane');
   for (const mutate of [
@@ -131,10 +132,67 @@ test('baseline readback requires the exact signed policy-only commit merged by t
     routes => { routes['/commits/' + currentSha + '/pulls'] = []; },
     routes => { routes['/pulls/201'].merged_by.id += 1; },
     routes => { routes['/pulls/201'].user.id = OWNER_ID; },
+    routes => { routes['/pulls/201'].merged_at = '2026-12-06T11:32:24Z'; },
   ]) {
     const changed = structuredClone(good);
     mutate(changed);
     await assert.rejects(verify(changed));
+  }
+});
+
+test('owner baseline preflight authenticates an exact signed policy-only PR without writing', async () => {
+  const head = '8'.repeat(40);
+  const blob = '9'.repeat(40);
+  const policyPath = '.github/nelyon-production-release-policy.json';
+  const bytes = Buffer.from('{"candidate":true}\n');
+  const owner = { id: OWNER_ID, login: 'andressan101989' };
+  const repo = { full_name: REPOSITORY, owner, allow_squash_merge: true };
+  const routes = new Map([
+    ['/user', owner], ['', repo],
+    ['/branches/main', { name: 'main', protected: true, commit: { sha: SHA } }],
+    ['/branches/main/protection', { enforce_admins: { enabled: true },
+      required_linear_history: { enabled: true }, required_pull_request_reviews: {},
+      required_status_checks: { strict: true, contexts: ['protected-check'] },
+      allow_force_pushes: { enabled: false }, allow_deletions: { enabled: false } }],
+    ['/branches/main/protection/required_signatures', { enabled: true }],
+    ['/pulls/201', { number: 201, state: 'open', merged: false, draft: false, auto_merge: null,
+      user: { id: OWNER_ID + 1 }, base: { ref: 'main', sha: SHA, repo }, head: { sha: head, repo } }],
+    ['/commits/' + head, { sha: head, parents: [{ sha: SHA }],
+      commit: { verification: { verified: true, reason: 'valid' } },
+      files: [{ filename: policyPath, status: 'modified', sha: blob }] }],
+    ['/git/blobs/' + blob, { sha: blob, encoding: 'base64', size: bytes.length, content: bytes.toString('base64') }],
+  ]);
+  const options = { githubToken: 'synthetic-owner-only', fetchImpl: async (url, init) => {
+    const pathName = new URL(url).pathname.replace('/repos/' + REPOSITORY, '');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.method, 'GET');
+    return routes.has(pathName) ? Response.json(routes.get(pathName)) : new Response(null, { status: 404 });
+  } };
+  const input = { approvedSha: SHA, pullRequestNumber: '201', expectedHeadSha: head,
+    policySha256: hash(bytes), authorId: String(OWNER_ID + 1) };
+  const verify = issuerModule.createB2BaselineMergePreflight(options);
+  assert.deepEqual(await verify(input), input);
+
+  routes.get('/branches/main').commit.sha = 'f'.repeat(40);
+  await assert.rejects(() => verify(input));
+  routes.get('/branches/main').commit.sha = SHA;
+  routes.get('/branches/main/protection').required_status_checks.strict = false;
+  await assert.rejects(() => verify(input));
+  routes.get('/branches/main/protection').required_status_checks.strict = true;
+  await assert.rejects(() => verify({ ...input, policySha256: '0'.repeat(64) }));
+  await assert.rejects(() => verify({ ...input, authorId: '9000' }));
+  routes.get('/pulls/201').user.id = OWNER_ID;
+  await assert.rejects(() => verify(input));
+});
+
+test('the production workflow cannot enter the owner baseline preflight', () => {
+  const previous = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = 'true';
+  try {
+    assert.throws(() => authorityCli.inspectProtectedB2OwnerBaseline({}), { message: 'blocked' });
+  } finally {
+    if (previous === undefined) delete process.env.GITHUB_ACTIONS;
+    else process.env.GITHUB_ACTIONS = previous;
   }
 });
 
@@ -147,7 +205,10 @@ test('persistent consent requires the exact protected review and remains revocab
     user: { login: 'andressan101989', id: OWNER_ID }, environments: [consentEnvironment] };
   function observer({ record = approval, attempt = 1, reviewSha = SHA, canBypass = false,
     actorId = 913, decision = 'approve', currentMain = SHA, ancestor = true, mainProtected = true,
-    executionMode = 'plan', executionJob = 'Plan reviewed B2 material with persistent consent' } = {}) {
+    executionMode = 'plan', executionJob = 'Plan reviewed B2 material with persistent consent',
+    executionCompleted = false } = {}) {
+    const executionStatus = executionCompleted ? 'completed' : 'in_progress';
+    const executionConclusion = executionCompleted ? 'success' : null;
     const endpoints = new Map([
       ['', { full_name: REPOSITORY, owner: { login: 'andressan101989', id: OWNER_ID } }],
       [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: attempt, head_sha: reviewSha,
@@ -163,12 +224,12 @@ test('persistent consent requires the exact protected review and remains revocab
       [`/git/commits/${SHA}`, { sha: SHA, tree: { sha: TREE } }],
       ['/git/ref/heads/main', { ref: 'refs/heads/main', object: { type: 'commit', sha: currentMain } }],
       ['/branches/main', { name: 'main', commit: { sha: currentMain }, protected: mainProtected }],
-      ['/actions/runs/9021/attempts/1', { id: 9021, run_attempt: 1, status: 'in_progress',
-        conclusion: null, path: WORKFLOW, event: 'workflow_dispatch', head_branch: 'main', head_sha: SHA,
+      ['/actions/runs/9021/attempts/1', { id: 9021, run_attempt: 1, status: executionStatus,
+        conclusion: executionConclusion, path: WORKFLOW, event: 'workflow_dispatch', head_branch: 'main', head_sha: SHA,
         repository: { full_name: REPOSITORY }, actor: { id: actorId }, triggering_actor: { id: actorId },
         display_title: `Nelyon production release | release_v2_${executionMode} | ${releaseId}` }],
       ['/actions/runs/9021/attempts/1/jobs', { total_count: 1, jobs: [{ id: 9031, run_id: 9021, run_attempt: 1,
-        head_sha: SHA, status: 'in_progress', conclusion: null, name: executionJob }] }],
+        head_sha: SHA, status: executionStatus, conclusion: executionConclusion, name: executionJob }] }],
       [`/compare/${reviewSha}...${currentMain}`, { status: ancestor ? 'ahead' : 'diverged',
         merge_base_commit: { sha: ancestor ? reviewSha : SHA } }],
       [`/environments/${consentEnvironment.name}`, { ...consentEnvironment, can_admins_bypass: canBypass,
@@ -188,6 +249,14 @@ test('persistent consent requires the exact protected review and remains revocab
   const input = { materialInput, runId, environmentId: '713', decision: 'approve' };
   const planRun = { materialInput, runId: '9021', dispatcherId: '913', stage: 'plan' };
   assert.deepEqual(await observer().verifyPersistentExecutionRun(planRun), { runId: '9021', runAttempt: 1, releaseId });
+  const baselineJob = 'Reconcile protected B2 baseline with persistent consent';
+  const baselinePreview = { ...planRun, stage: 'baseline', completedBaselinePreview: true };
+  assert.deepEqual(await observer({ executionMode: 'baseline', executionJob: baselineJob, executionCompleted: true })
+    .verifyPersistentExecutionRun(baselinePreview), { runId: '9021', runAttempt: 1, releaseId });
+  await assert.rejects(observer({ executionMode: 'baseline', executionJob: baselineJob })
+    .verifyPersistentExecutionRun(baselinePreview));
+  await assert.rejects(observer({ executionCompleted: true })
+    .verifyPersistentExecutionRun({ ...planRun, completedBaselinePreview: true }));
   await assert.rejects(observer({ mainProtected: false }).verifyPersistentExecutionRun(planRun));
   await assert.rejects(observer({ currentMain: TREE }).verifyPersistentExecutionRun(planRun));
   await assert.rejects(observer().verifyPersistentExecutionRun({ ...planRun, dispatcherId: '914' }));

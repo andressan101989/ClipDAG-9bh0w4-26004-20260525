@@ -343,6 +343,57 @@ export function computeB2ReleaseMaterialScope(value) {
   return Object.freeze({ scope, sha256, releaseId: `nelyon-b2-v2-${sha256}` });
 }
 
+/** Read-only admission evidence for the exact policy PR on protected main. */
+export function createB2BaselineMergePreflight(options) {
+  exact(options, ['fetchImpl', 'githubToken']);
+  const { fetchImpl, githubToken } = options;
+  if (typeof fetchImpl !== 'function' || types.isProxy(fetchImpl)) reject();
+  text(githubToken, /^[\x21-\x7e]+$/u, 2048);
+  const base = API_ORIGIN + '/repos/' + REPOSITORY;
+  const policyPath = '.github/nelyon-production-release-policy.json';
+  const read = (url) => jsonRequest((target, init) => fetchImpl(target, { ...init, redirect: 'error' }), githubToken, url);
+
+  return async function verify(input) {
+    exact(input, ['approvedSha', 'pullRequestNumber', 'expectedHeadSha', 'policySha256', 'authorId']);
+    const { approvedSha, expectedHeadSha, policySha256 } = input;
+    if (typeof approvedSha !== 'string' || typeof expectedHeadSha !== 'string' || typeof policySha256 !== 'string'
+      || !SHA40.test(approvedSha) || !SHA40.test(expectedHeadSha) || expectedHeadSha === approvedSha
+      || !HEX64.test(policySha256)) reject();
+    const pullRequestNumber = positiveIntegerString(input.pullRequestNumber);
+    const authorId = positiveIntegerString(input.authorId);
+    const pullUrl = base + '/pulls/' + pullRequestNumber;
+    const [user, repo, main, protection, signatures, pull, head] = await Promise.all([
+      read(API_ORIGIN + '/user'), read(base), read(base + '/branches/main'), read(base + '/branches/main/protection'),
+      read(base + '/branches/main/protection/required_signatures'), read(pullUrl), read(base + '/commits/' + expectedHeadSha),
+    ]);
+    const ownerId = positiveIntegerString(repo.owner?.id);
+    const requiredChecks = protection.required_status_checks;
+    if (repo.full_name !== REPOSITORY || repo.owner?.login !== OWNER || user.login !== OWNER
+      || positiveIntegerString(user.id) !== ownerId || repo.allow_squash_merge !== true
+      || main.name !== 'main' || main.protected !== true || main.commit?.sha !== approvedSha
+      || protection.enforce_admins?.enabled !== true || protection.required_linear_history?.enabled !== true
+      || protection.allow_force_pushes?.enabled !== false || protection.allow_deletions?.enabled !== false
+      || !protection.required_pull_request_reviews || signatures.enabled !== true
+      || requiredChecks?.strict !== true || !Array.isArray(requiredChecks.contexts) || !requiredChecks.contexts.length
+      || pull.state !== 'open' || pull.merged !== false || pull.draft !== false || pull.auto_merge !== null
+      || positiveIntegerString(pull.number) !== pullRequestNumber
+      || authorId === ownerId || positiveIntegerString(pull.user?.id) !== authorId || pull.base?.ref !== 'main'
+      || pull.base?.repo?.full_name !== REPOSITORY || pull.base?.sha !== approvedSha
+      || pull.head?.repo?.full_name !== REPOSITORY || pull.head?.sha !== expectedHeadSha
+      || head.sha !== expectedHeadSha || head.commit?.verification?.verified !== true
+      || head.commit?.verification?.reason !== 'valid' || head.parents?.length !== 1
+      || head.parents[0]?.sha !== approvedSha || head.files?.length !== 1
+      || head.files[0]?.filename !== policyPath || head.files[0]?.status !== 'modified'
+      || !SHA40.test(head.files[0]?.sha ?? '')) reject();
+    const blob = await read(base + '/git/blobs/' + head.files[0].sha);
+    if (blob.sha !== head.files[0].sha || blob.encoding !== 'base64' || typeof blob.content !== 'string') reject();
+    const content = blob.content.replace(/\n/gu, '');
+    const bytes = Buffer.from(content, 'base64');
+    if (bytes.length !== blob.size || bytes.toString('base64') !== content || digest(bytes) !== policySha256) reject();
+    return Object.freeze({ approvedSha, pullRequestNumber, expectedHeadSha, policySha256, authorId });
+  };
+}
+
 export function createB2AuthorityIssuanceGithubObserver(options) {
   exact(options, ['fetchImpl', 'githubToken', 'repository', 'workflowPath', 'apiOrigin']);
   if (typeof options.fetchImpl !== 'function' || types.isProxy(options.fetchImpl)
@@ -356,8 +407,12 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
     async verifyPersistentExecutionRun(input) {
       const keys = ['materialInput', 'runId', 'dispatcherId', 'stage'];
       if (Object.hasOwn(plain(input), 'closureCommitSha')) keys.push('closureCommitSha');
+      if (Object.hasOwn(input, 'completedBaselinePreview')) keys.push('completedBaselinePreview');
       exact(input, keys);
       const { stage } = input;
+      const completed = keys.includes('completedBaselinePreview');
+      if (completed && (input.completedBaselinePreview !== true || stage !== 'baseline'
+        || keys.includes('closureCommitSha'))) reject();
       const jobName = new Map([
         ['plan', 'Plan reviewed B2 material with persistent consent'],
         ['gate', 'Verify B2 admission with persistent consent'],
@@ -384,20 +439,21 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
       if (main.name !== 'main' || main.protected !== true || main.commit?.sha !== headSha) reject();
       const url = base + '/actions/runs/' + runId + '/attempts/1';
       const run = await jsonRequest(fetchImpl, token, url);
-      if (positiveIntegerString(run.id) !== runId || run.run_attempt !== 1 || run.status !== 'in_progress'
-        || run.conclusion !== null || run.path !== WORKFLOW || run.event !== 'workflow_dispatch'
+      if (positiveIntegerString(run.id) !== runId || run.run_attempt !== 1
+        || run.status !== (completed ? 'completed' : 'in_progress')
+        || run.conclusion !== (completed ? 'success' : null) || run.path !== WORKFLOW || run.event !== 'workflow_dispatch'
         || run.head_branch !== 'main' || run.head_sha !== headSha
         || run.repository?.full_name !== REPOSITORY || positiveIntegerString(run.actor?.id) !== dispatcherId
         || positiveIntegerString(run.triggering_actor?.id) !== dispatcherId
         || run.display_title !== `Nelyon production release | release_v2_${stage.replace('-', '_')} | ${releaseId}`) reject();
       const jobs = await paginate({ fetchImpl, token, url: url + '/jobs', field: 'jobs' });
       validateJob(jobs, { runId, name: jobName,
-        approvedSha: headSha, completed: false });
+        approvedSha: headSha, completed });
       return Object.freeze({ runId, runAttempt: 1, releaseId });
     },
-    async verifyPersistentBaselineCommit({ approvedSha, currentSha, currentTreeSha }) {
+    async verifyPersistentBaselineCommit({ approvedSha, currentSha, currentTreeSha, dispatchedAt }) {
       if (![approvedSha, currentSha, currentTreeSha].every(value => typeof value === 'string' && SHA40.test(value))
-        || approvedSha === currentSha) reject();
+        || approvedSha === currentSha || githubTime(dispatchedAt) !== dispatchedAt) reject();
       const [repository, main, change, associated] = await Promise.all([
         jsonRequest(fetchImpl, token, base),
         jsonRequest(fetchImpl, token, base + '/branches/main'),
@@ -422,7 +478,8 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
         || pull.merge_commit_sha !== currentSha || pull.base?.ref !== 'main'
         || pull.base?.repo?.full_name !== REPOSITORY || pull.merged_by?.login !== OWNER
         || positiveIntegerString(pull.merged_by.id) !== ownerId
-        || positiveIntegerString(pull.user?.id) === ownerId) reject();
+        || positiveIntegerString(pull.user?.id) === ownerId
+        || githubTime(pull.merged_at) < dispatchedAt) reject();
       return Object.freeze({ sha: currentSha, treeSha: currentTreeSha, parentSha: approvedSha,
         changedPaths: Object.freeze([policyPath]), protectedBranch: 'main', source: 'owner-control-plane', verified: true });
     },
