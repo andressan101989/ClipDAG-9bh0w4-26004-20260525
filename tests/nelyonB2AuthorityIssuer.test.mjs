@@ -101,6 +101,11 @@ test('baseline readback requires the exact signed policy-only commit merged by t
   const currentTreeSha = '8'.repeat(40);
   const dispatchedAt = '2026-12-06T11:32:25.021Z';
   const policyPath = '.github/nelyon-production-release-policy.json';
+  const expectedHeadSha = '9'.repeat(40);
+  const blobSha = 'a'.repeat(40);
+  const policyBytes = Buffer.from('{"verified":true}\n');
+  const dispatch = { pullRequestNumber: '201', expectedHeadSha, policySha256: hash(policyBytes),
+    authorId: String(OWNER_ID + 1), ownerId: String(OWNER_ID) };
   const owner = { id: OWNER_ID, login: 'andressan101989' };
   const base = { ref: 'main', repo: { full_name: REPOSITORY } };
   const good = {
@@ -108,21 +113,26 @@ test('baseline readback requires the exact signed policy-only commit merged by t
     '/branches/main': { name: 'main', protected: true, commit: { sha: currentSha } },
     ['/commits/' + currentSha]: {
       sha: currentSha, commit: { tree: { sha: currentTreeSha }, verification: { verified: true, reason: 'valid' } },
-      parents: [{ sha: SHA }], files: [{ filename: policyPath, status: 'modified' }],
+      parents: [{ sha: SHA }], files: [{ filename: policyPath, status: 'modified', sha: blobSha }],
     },
     ['/commits/' + currentSha + '/pulls']: [{ number: 201, merge_commit_sha: currentSha, base }],
-    '/pulls/201': { state: 'closed', draft: false, merged: true, merge_commit_sha: currentSha, base, merged_at: '2026-12-06T11:32:27Z',
-      merged_by: owner, user: { id: OWNER_ID + 1 } },
+    '/pulls/201': { number: 201, state: 'closed', draft: false, merged: true, merge_commit_sha: currentSha, base,
+      head: { sha: expectedHeadSha, repo: { full_name: REPOSITORY } },
+      merged_at: '2026-12-06T11:32:27Z', merged_by: owner, user: { id: OWNER_ID + 1 } },
+    ['/git/blobs/' + blobSha]: { sha: blobSha, encoding: 'base64', size: policyBytes.length,
+      content: policyBytes.toString('base64') },
   };
-  function verify(routes) {
+  function verify(routes, checkedDispatch = dispatch) {
     const observer = createB2AuthorityIssuanceGithubObserver({ repository: REPOSITORY,
       workflowPath: WORKFLOW, apiOrigin: 'https://api.github.com', githubToken: 'synthetic-only',
       fetchImpl: async (url, init) => {
         assert.equal(init.method, 'GET');
+        assert.equal(init.redirect, 'error');
         const route = new URL(url).pathname.slice(('/repos/' + REPOSITORY).length);
         return routes[route] === undefined ? new Response(null, { status: 404 }) : Response.json(routes[route]);
       } });
-    return observer.verifyPersistentBaselineCommit({ approvedSha: SHA, currentSha, currentTreeSha, dispatchedAt });
+    return observer.verifyPersistentBaselineCommit({ approvedSha: SHA, currentSha, currentTreeSha, dispatchedAt,
+      dispatch: checkedDispatch });
   }
   assert.equal((await verify(good)).source, 'owner-control-plane');
   for (const mutate of [
@@ -130,17 +140,27 @@ test('baseline readback requires the exact signed policy-only commit merged by t
     routes => { routes['/commits/' + currentSha].commit.verification.verified = false; },
     routes => { routes['/commits/' + currentSha].files.push({ filename: 'supabase/config.toml', status: 'modified' }); },
     routes => { routes['/commits/' + currentSha + '/pulls'] = []; },
+    routes => { routes['/commits/' + currentSha + '/pulls'][0].number = 202; },
+    routes => { routes['/pulls/201'].number = 202; },
+    routes => { routes['/pulls/201'].head.sha = 'b'.repeat(40); },
+    routes => { routes['/pulls/201'].head.repo.full_name = 'another-owner/another-repo'; },
     routes => { routes['/pulls/201'].merged_by.id += 1; },
-    routes => { routes['/pulls/201'].user.id = OWNER_ID; },
+    routes => { routes['/pulls/201'].user.id += 1; },
     routes => { routes['/pulls/201'].merged_at = '2026-12-06T11:32:24Z'; },
+    routes => { routes['/pulls/201'].merged_at = '2026-12-06T11:32:25Z'; },
+    routes => { routes['/git/blobs/' + blobSha].content = Buffer.from('{"verified":false}').toString('base64'); },
   ]) {
     const changed = structuredClone(good);
     mutate(changed);
     await assert.rejects(verify(changed));
   }
+  await assert.rejects(verify(good, { ...dispatch, authorId: String(OWNER_ID) }));
+  await assert.rejects(verify(good, { ...dispatch, ownerId: String(OWNER_ID + 2) }));
+  await assert.rejects(verify(good, { ...dispatch, policySha256: 'f'.repeat(64) }));
+  await assert.rejects(verify(good, { ...dispatch, unscoped: true }));
 });
 
-test('owner baseline preflight authenticates an exact signed policy-only PR without writing', async () => {
+function baselineMergeFixture() {
   const head = '8'.repeat(40);
   const blob = '9'.repeat(40);
   const policyPath = '.github/nelyon-production-release-policy.json';
@@ -173,17 +193,25 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
     ['/check-runs/492', { id: 492, name: checkName, app: { id: 15368 }, head_sha: head,
       status: 'completed', conclusion: 'success' }],
   ]);
-  const options = { githubToken: 'synthetic-owner-only', fetchImpl: async (url, init) => {
-    const { pathname, search } = new URL(url);
+  const fetchImpl = async (url, init) => {
+    const { origin, pathname, search } = new URL(url);
+    assert.equal(origin, 'https://api.github.com');
     const pathName = pathname.replace('/repos/' + REPOSITORY, '') + search;
     assert.equal(init.redirect, 'error');
     assert.equal(init.method, 'GET');
+    assert.equal(init.headers.authorization, 'Bearer synthetic-owner-only');
     return routes.has(pathName) ? Response.json(routes.get(pathName)) : new Response(null, { status: 404 });
-  } };
+  };
   const input = { approvedSha: SHA, pullRequestNumber: '201', expectedHeadSha: head,
     policySha256: hash(bytes), authorId: String(OWNER_ID + 1) };
+  return { input, options: { githubToken: 'synthetic-owner-only', fetchImpl }, routes, runQuery, checkName, workflowPath };
+}
+
+test('owner baseline preflight authenticates an exact signed policy-only PR without writing', async () => {
+  const { input, options, routes, runQuery, checkName, workflowPath } = baselineMergeFixture();
+  const head = input.expectedHeadSha;
   const verify = issuerModule.createB2BaselineMergePreflight(options);
-  assert.deepEqual(await verify(input), { ...input, checkWorkflowRunId: '491', checkRunId: '492' });
+  assert.deepEqual(await verify(input), { ...input, ownerId: String(OWNER_ID), checkWorkflowRunId: '491', checkRunId: '492' });
 
   routes.get('/branches/main').commit.sha = 'f'.repeat(40);
   await assert.rejects(() => verify(input));
@@ -217,11 +245,126 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
   await assert.rejects(() => verify(input));
 });
 
+function baselineMergeTransport({ merger = { login: 'andressan101989', id: OWNER_ID },
+  provider = () => Response.json({ merged: true, sha: 'f'.repeat(40) }) } = {}) {
+  const fixture = baselineMergeFixture();
+  const events = [];
+  const merge = issuerModule.createB2BaselineMergeExecutor({ githubToken: fixture.options.githubToken,
+    githubMergeToken: 'synthetic-merge-only', fetchImpl: async (url, init) => {
+      const { origin, pathname } = new URL(url);
+      assert.equal(origin, 'https://api.github.com');
+      assert.equal(init.redirect, 'error');
+      if (init.headers.authorization === 'Bearer synthetic-merge-only') {
+        if (init.method === 'GET' && pathname === '/user') {
+          events.push('merger');
+          return Response.json(merger);
+        }
+        events.push('PUT');
+        assert.equal(init.method, 'PUT');
+        assert.equal(pathname, '/repos/' + REPOSITORY + '/pulls/201/merge');
+        assert.deepEqual(JSON.parse(init.body), { sha: '8'.repeat(40), merge_method: 'squash' });
+        assert.equal(init.headers['content-type'], 'application/json');
+        assert.ok(init.signal instanceof AbortSignal);
+        return provider();
+      }
+      events.push(pathname);
+      return fixture.options.fetchImpl(url, init);
+    } });
+  return { ...fixture, merge, events };
+}
+
+test('baseline merge executor binds the same owner and uses exact-head squash immediately after the dispatch fence', async () => {
+  const { merge, input, events } = baselineMergeTransport();
+  const verifyDispatch = async () => {
+    events.push('verified-dispatch');
+    input.expectedHeadSha = '0'.repeat(40);
+  };
+  const prepared = await merge(input);
+  assert.ok(!events.includes('PUT'));
+  assert.equal(await prepared.launch(verifyDispatch), 'f'.repeat(40));
+  await assert.rejects(prepared.launch(verifyDispatch));
+  assert.deepEqual(events.slice(-4), ['/repos/' + REPOSITORY + '/check-runs/492', 'merger', 'verified-dispatch', 'PUT']);
+  assert.equal(events.filter(event => event === 'PUT').length, 1);
+});
+
+test('baseline merge executor never dispatches on stale preflight, owner mismatch or blocked permit', async () => {
+  const blocked = { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED', message: 'B2 authority issuance blocked' };
+  const stale = baselineMergeTransport();
+  stale.routes.get('/branches/main').commit.sha = 'f'.repeat(40);
+  await assert.rejects(stale.merge(stale.input), blocked);
+  assert.ok(!stale.events.includes('merger'));
+
+  const wrongOwner = baselineMergeTransport({ merger: { login: 'andressan101989', id: OWNER_ID + 1 } });
+  await assert.rejects(wrongOwner.merge(wrongOwner.input), blocked);
+  assert.equal(wrongOwner.events.at(-1), 'merger');
+
+  const revoked = baselineMergeTransport();
+  const prepared = await revoked.merge(revoked.input);
+  await assert.rejects(prepared.launch(() => { throw new Error('sensitive permit details'); }), blocked);
+  assert.equal(revoked.events.at(-1), 'merger');
+  assert.ok([stale, wrongOwner, revoked].every(item => !item.events.includes('PUT')));
+
+  const noVerifier = baselineMergeTransport();
+  const noVerifierPreparation = await noVerifier.merge(noVerifier.input);
+  const initialCalls = noVerifier.events.length;
+  await assert.rejects(noVerifierPreparation.launch(new Proxy(() => {}, {})), blocked);
+  assert.equal(noVerifier.events.length, initialCalls);
+
+  const advanced = baselineMergeTransport();
+  const advancedPreparation = await advanced.merge(advanced.input);
+  advanced.routes.get('/branches/main').commit.sha = 'f'.repeat(40);
+  await assert.rejects(advancedPreparation.launch(() => assert.fail('stale base reached the dispatch gate')), blocked);
+  assert.ok(!advanced.events.includes('PUT'));
+});
+
+test('baseline merge executor sanitizes refused and ambiguous sends and does not retry them', async () => {
+  const blocked = { code: 'B2_AUTHORITY_ISSUANCE_BLOCKED', message: 'B2 authority issuance blocked' };
+  for (const provider of [
+    () => Response.json({ message: 'sensitive provider denial' }, { status: 405 }),
+    () => Response.json({ merged: false, sha: 'f'.repeat(40) }),
+    () => Response.json({ merged: true, sha: 'malformed' }),
+    () => { throw new Error('sensitive transport credentials'); },
+  ]) {
+    const { merge, input, events } = baselineMergeTransport({ provider });
+    const prepared = await merge(input);
+    await assert.rejects(prepared.launch(async () => {}), blocked);
+    await assert.rejects(prepared.launch(async () => {}), blocked);
+    assert.equal(events.filter(event => event === 'PUT').length, 1);
+  }
+});
+
+test('the owner control plane verifies both live environment pins with no write capability', async () => {
+  const input = { policySha256: '3'.repeat(64), runtimeClosureSha256: '4'.repeat(64) };
+  const values = new Map([
+    ['NELYON_RELEASE_POLICY_SHA256', input.policySha256],
+    ['NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256', input.runtimeClosureSha256],
+  ]);
+  const reads = [];
+  const observer = createB2AuthorityIssuanceGithubObserver({ repository: REPOSITORY, workflowPath: WORKFLOW,
+    apiOrigin: 'https://api.github.com', githubToken: 'synthetic-read-only', fetchImpl: async (url, init) => {
+      assert.equal(init.method, 'GET');
+      assert.equal(init.redirect, 'error');
+      assert.ok(url.startsWith('https://api.github.com/repos/' + REPOSITORY + '/environments/production/variables/'));
+      const name = url.split('/').at(-1);
+      reads.push(name);
+      return values.has(name) ? Response.json({ name, value: values.get(name) }) : new Response(null, { status: 404 });
+    } });
+  await observer.verifyPersistentBaselinePins(input);
+  assert.deepEqual(reads.sort(), [...values.keys()].sort());
+  values.set('NELYON_RELEASE_POLICY_SHA256', '5'.repeat(64));
+  await assert.rejects(observer.verifyPersistentBaselinePins(input));
+  values.set('NELYON_RELEASE_POLICY_SHA256', input.policySha256);
+  values.delete('NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256');
+  await assert.rejects(observer.verifyPersistentBaselinePins(input));
+});
+
 test('the production workflow cannot enter the owner baseline preflight', () => {
   const previous = process.env.GITHUB_ACTIONS;
   process.env.GITHUB_ACTIONS = 'true';
   try {
     assert.throws(() => authorityCli.inspectProtectedB2OwnerBaseline({}), { message: 'blocked' });
+    assert.throws(() => authorityCli.promoteProtectedB2OwnerBaseline({}), { message: 'blocked' });
+    assert.throws(() => authorityCli.inspectProtectedB2OwnerBaselineSuccessor({}), { message: 'blocked' });
   } finally {
     if (previous === undefined) delete process.env.GITHUB_ACTIONS;
     else process.env.GITHUB_ACTIONS = previous;
@@ -238,7 +381,7 @@ test('persistent consent requires the exact protected review and remains revocab
   function observer({ record = approval, attempt = 1, reviewSha = SHA, canBypass = false,
     actorId = 913, decision = 'approve', currentMain = SHA, ancestor = true, mainProtected = true,
     executionMode = 'plan', executionJob = 'Plan reviewed B2 material with persistent consent',
-    executionCompleted = false } = {}) {
+    executionCompleted = false, executionSha = SHA } = {}) {
     const executionStatus = executionCompleted ? 'completed' : 'in_progress';
     const executionConclusion = executionCompleted ? 'success' : null;
     const endpoints = new Map([
@@ -257,11 +400,11 @@ test('persistent consent requires the exact protected review and remains revocab
       ['/git/ref/heads/main', { ref: 'refs/heads/main', object: { type: 'commit', sha: currentMain } }],
       ['/branches/main', { name: 'main', commit: { sha: currentMain }, protected: mainProtected }],
       ['/actions/runs/9021/attempts/1', { id: 9021, run_attempt: 1, status: executionStatus,
-        conclusion: executionConclusion, path: WORKFLOW, event: 'workflow_dispatch', head_branch: 'main', head_sha: SHA,
+        conclusion: executionConclusion, path: WORKFLOW, event: 'workflow_dispatch', head_branch: 'main', head_sha: executionSha,
         repository: { full_name: REPOSITORY }, actor: { id: actorId }, triggering_actor: { id: actorId },
         display_title: `Nelyon production release | release_v2_${executionMode} | ${releaseId}` }],
       ['/actions/runs/9021/attempts/1/jobs', { total_count: 1, jobs: [{ id: 9031, run_id: 9021, run_attempt: 1,
-        head_sha: SHA, status: executionStatus, conclusion: executionConclusion, name: executionJob }] }],
+        head_sha: executionSha, status: executionStatus, conclusion: executionConclusion, name: executionJob }] }],
       [`/compare/${reviewSha}...${currentMain}`, { status: ancestor ? 'ahead' : 'diverged',
         merge_base_commit: { sha: ancestor ? reviewSha : SHA } }],
       [`/environments/${consentEnvironment.name}`, { ...consentEnvironment, can_admins_bypass: canBypass,
@@ -285,6 +428,19 @@ test('persistent consent requires the exact protected review and remains revocab
   const baselinePreview = { ...planRun, stage: 'baseline', completedBaselinePreview: true };
   assert.deepEqual(await observer({ executionMode: 'baseline', executionJob: baselineJob, executionCompleted: true })
     .verifyPersistentExecutionRun(baselinePreview), { runId: '9021', runAttempt: 1, releaseId });
+  const successor = { ...baselinePreview, observedBaselineSuccessorSha: TREE };
+  const previewRun = { executionMode: 'baseline', executionJob: baselineJob, executionCompleted: true };
+  assert.deepEqual(await observer({ ...previewRun, currentMain: TREE }).verifyPersistentExecutionRun(successor),
+    { runId: '9021', runAttempt: 1, releaseId });
+  await assert.rejects(observer(previewRun).verifyPersistentExecutionRun(successor));
+  await assert.rejects(observer({ ...previewRun, currentMain: TREE, executionSha: TREE }).verifyPersistentExecutionRun(successor));
+  await assert.rejects(observer({ ...previewRun, currentMain: TREE }).verifyPersistentExecutionRun({
+    ...planRun, stage: 'baseline', observedBaselineSuccessorSha: TREE,
+  }));
+  await assert.rejects(observer(previewRun).verifyPersistentExecutionRun({ ...baselinePreview, observedBaselineSuccessorSha: SHA }));
+  await assert.rejects(observer({ ...previewRun, currentMain: TREE }).verifyPersistentExecutionRun({
+    ...successor, closureCommitSha: TREE,
+  }));
   await assert.rejects(observer({ executionMode: 'baseline', executionJob: baselineJob })
     .verifyPersistentExecutionRun(baselinePreview));
   await assert.rejects(observer({ executionCompleted: true })

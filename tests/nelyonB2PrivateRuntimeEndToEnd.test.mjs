@@ -1969,6 +1969,104 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     await terminalRun('final-plan', '9947', () => assert.fail('closed release was observed again'));
     assert.deepEqual(ready.launches, functions.map(item => item.name));
   });
+  const baselinePull = {
+    approvedSha: reviewedSourceSha, expectedHeadSha: 'f'.repeat(40), policySha256: 'e'.repeat(64),
+    authorId: dispatcherId, ownerId: String(reviewer.id), pullRequestNumber: '203',
+    checkWorkflowRunId: '9900', checkRunId: '9901',
+  };
+
+  await t.test('owner baseline stamps the exact proposal before launch and recovers a lost merge response', async () => {
+    const ready = await completeFunctions();
+    const stage = (name, run, extra) => terminal({ ...ready.options(run), stage: name, ...extra });
+    const postcheckReceipt = await stage('postcheck', '9970', { observe: async () => postcheck });
+    let merges = 0;
+    let launched = false;
+    const launch = async verifyDispatch => {
+      const stamp = ready.consent().checkpoints.at(-1);
+      assert.equal(stamp.stage, 'baseline');
+      assert.equal(stamp.status, 'PENDING');
+      assert.ok(stamp.dispatchedAt);
+      const descriptor = JSON.parse(ready.archives.get(stamp.expectedPostStateSha256))['baseline-dispatch'];
+      assert.deepEqual(descriptor.pullRequest, baselinePull);
+      assert.equal(descriptor.binding.previous.postcheck, postcheckReceipt.checkpoint.providerReceiptSha256);
+      await assert.rejects(verifyDispatch({ ...baselinePull, ownerId: '98765' }));
+      await verifyDispatch({ ...baselinePull, checkRunId: '9902' });
+      launched = true;
+      merges += 1;
+      throw new Error('lost merge response');
+    };
+    await assert.rejects(stage('baseline', '9971', {
+      observe: async () => null, prepareBaselineMerge: async () => ({ pullRequest: baselinePull, launch }),
+    }), /lost merge response/u);
+    const stamped = ready.consent().checkpoints.at(-1);
+    assert.ok(launched && stamped.dispatchedAt);
+    assert.equal(ready.consent().status, 'OPEN');
+    await assert.rejects(stage('final-plan', '9972', {
+      requireDispatched: true, observe: () => assert.fail('baseline receipt still pending'),
+    }));
+    const resumed = await stage('baseline', '9973', {
+      observe: () => assert.fail('a dispatched launch must not prepare a different proposal'),
+      prepareBaselineMerge: () => assert.fail('a dispatched launch must not submit another merge'),
+    });
+    assert.equal(resumed.result, 'BASELINE_RECONCILIATION_REQUIRED');
+    const observe = async ({ baselineDispatch, baselineDispatchedAt }) => {
+      assert.deepEqual(baselineDispatch, baselinePull);
+      assert.equal(baselineDispatchedAt, stamped.dispatchedAt);
+      return { result: 'BASELINE_VERIFIED', marker: 'synthetic merged policy' };
+    };
+    const descriptor = ready.archives.get(stamped.expectedPostStateSha256);
+    ready.archives.set(stamped.expectedPostStateSha256, Buffer.from('{}'));
+    await assert.rejects(stage('baseline', '9974', {
+      requireDispatched: true, readOnlyBaseline: true,
+      observe: () => assert.fail('an altered dispatch must not reach provider readback'),
+    }));
+    ready.archives.set(stamped.expectedPostStateSha256, descriptor);
+    t.mock.timers.tick(2 * 60 * 60 * 1000 + 1);
+    const readback = await stage('baseline', '9975', { requireDispatched: true, readOnlyBaseline: true, observe });
+    assert.equal(readback.result, 'BASELINE_VERIFIED');
+    assert.equal(readback.consentStatus, 'OPEN');
+    assert.deepEqual(ready.consent().checkpoints.at(-1), stamped, 'pre-pin recovery is read-only');
+    const completed = await stage('baseline', '9976', { requireDispatched: true, observe });
+    assert.equal(completed.checkpoint.intentId, stamped.intentId);
+    assert.equal(completed.checkpoint.fence, stamped.fence);
+    assert.equal(completed.result, 'BASELINE_VERIFIED');
+    assert.equal((await stage('final-plan', '9977', { requireDispatched: true,
+      observe: async () => ({ result: 'NO_PRODUCTIVE_CHANGES' }),
+    })).result, 'NO_PRODUCTIVE_CHANGES');
+    assert.equal(ready.consent().status, 'COMPLETED');
+    assert.equal(merges, 1);
+  });
+
+  await t.test('owner baseline fails closed on journal loss and revocation before the provider call', async () => {
+    const ready = await completeFunctions();
+    await terminal({ ...ready.options('9980'), stage: 'postcheck', observe: async () => postcheck });
+    const options = ready.options('9981');
+    const original = options.store.compareAndSwap;
+    const rejectStamp = {
+      ...options.store,
+      async compareAndSwap(etag, bytes) {
+        const checkpoint = JSON.parse(bytes).consents[0].checkpoints.at(-1);
+        if (checkpoint.stage === 'baseline' && checkpoint.dispatchedAt) throw new Error('journal blocked');
+        return original(etag, bytes);
+      },
+    };
+    const attempt = (overrides, launch) => terminal({ ...options, ...overrides, stage: 'baseline',
+      observe: async () => null, prepareBaselineMerge: async () => ({ pullRequest: baselinePull, launch }),
+    });
+    await assert.rejects(attempt({ store: rejectStamp }, () => assert.fail('journal blocked before launch')), /journal blocked/u);
+    assert.equal(ready.consent().checkpoints.at(-1).dispatchedAt, null);
+    await assert.rejects(attempt(ready.options('9982'), async verifyDispatch => {
+      await ready.revoke();
+      await verifyDispatch(baselinePull);
+      assert.fail('revocation was ignored');
+    }));
+    const stamp = ready.consent().checkpoints.at(-1);
+    assert.ok(stamp.dispatchedAt, 'a claimed but unconfirmed effect remains pending and never replays');
+    assert.equal(stamp.status, 'PENDING');
+    assert.equal(ready.consent().status, 'REVOKED');
+    await assert.rejects(attempt(ready.options('9983'), () => assert.fail('revoked release was replayed')));
+  });
+
   await t.test('revocation allows the same postcheck read but no new checkpoint or baseline promotion', async () => {
     const ready = await completeFunctions();
     await ready.revoke();

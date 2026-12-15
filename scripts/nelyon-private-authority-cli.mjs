@@ -4,8 +4,11 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { types } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import { buildPrivateRuntimeClosure } from './nelyon-private-runtime-closure.mjs';
 
 import {
   bootstrapPrivateAuthorityRuntime,
@@ -85,6 +88,7 @@ import {
   B2_AUTHORITY_INTEGRATION_BASE_SHA,
   authenticateArchivedB2PersistentOwnerDecision,
   createB2AuthorityIssuanceGithubObserver,
+  createB2BaselineMergeExecutor,
   createB2BaselineMergePreflight,
   createB2PersistentAuthorityPreparation,
   createB2ReleaseConsentControl,
@@ -1757,6 +1761,19 @@ const B2_TERMINAL_RESULTS = Object.freeze({
 
 function b2TerminalReceiptKind(stage) { return `${stage}:provider-receipt`; }
 
+function bindB2BaselineDispatch(binding, pullRequest) {
+  if (!pullRequest || typeof pullRequest !== 'object' || Array.isArray(pullRequest) || types.isProxy(pullRequest)
+    || Object.keys(pullRequest).sort().join(',') !==
+      'approvedSha,authorId,checkRunId,checkWorkflowRunId,expectedHeadSha,ownerId,policySha256,pullRequestNumber'
+    || pullRequest.approvedSha !== binding.approvedSha || pullRequest.ownerId === pullRequest.authorId
+    || !/^[0-9a-f]{40}$/u.test(pullRequest.expectedHeadSha ?? '')
+    || pullRequest.expectedHeadSha === binding.approvedSha
+    || !/^[0-9a-f]{64}$/u.test(pullRequest.policySha256 ?? '')
+    || [pullRequest.authorId, pullRequest.ownerId, pullRequest.checkRunId, pullRequest.checkWorkflowRunId, pullRequest.pullRequestNumber]
+      .some(value => typeof value !== 'string' || !/^[1-9][0-9]*$/u.test(value))) throw new Error('blocked');
+  return Object.freeze({ binding, pullRequest: Object.freeze({ ...pullRequest }) });
+}
+
 async function readB2TerminalReceipt({ archive, material, checkpoint, expected, binding }) {
   if (checkpoint?.status !== 'VERIFIED' || checkpoint.expectedPostStateSha256 !== expected) throw new Error('blocked');
   const kind = b2TerminalReceiptKind(checkpoint.stage);
@@ -1774,9 +1791,14 @@ async function readB2TerminalReceipt({ archive, material, checkpoint, expected, 
  * Observations may be repeated. A pending read never authorizes another effect. */
 export async function executeB2PersistentTerminalCheckpoint({ stage, material, store, archive, approval, execution,
   renewal, verifyExecution, verifyPrerequisites, readRows, readback, observe,
-  preview = false, requireDispatched = false }) {
+  preview = false, requireDispatched = false, readOnlyBaseline = false, prepareBaselineMerge }) {
   if (!Object.hasOwn(B2_TERMINAL_RESULTS, stage)
-    || (preview && stage !== 'baseline') || (requireDispatched && stage !== 'baseline')
+    || ((preview || readOnlyBaseline || prepareBaselineMerge !== undefined) && stage !== 'baseline')
+    || (readOnlyBaseline && !requireDispatched)
+    || (prepareBaselineMerge !== undefined && (preview || requireDispatched
+      || typeof prepareBaselineMerge !== 'function' || types.isProxy(prepareBaselineMerge)))
+    || (preview && requireDispatched)
+    || (requireDispatched && !['baseline', 'final-plan'].includes(stage))
     || [verifyExecution, verifyPrerequisites, readRows, readback, observe]
       .some(callback => typeof callback !== 'function' || types.isProxy(callback))) throw new Error('blocked');
   const { releaseId, scope } = material;
@@ -1803,14 +1825,22 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
   const terminal = {};
   const previous = {};
   let expected;
+  let baselineDispatch;
   for (const kind of Object.keys(B2_TERMINAL_RESULTS)) {
     const bound = { ...binding, previous: { ...previous } };
+    const checkpoint = release.checkpoints.find(item => item.stage === kind);
     expected = sha256Hex(b2ReadinessCheckpointBytes(material, kind, bound));
+    if (kind === 'baseline' && (requireDispatched || (prepareBaselineMerge && checkpoint))) {
+      if (!checkpoint || (requireDispatched && checkpoint.dispatchedAt == null)) throw new Error('blocked');
+      const saved = await readB2ReadinessCheckpoint(archive, material, 'baseline-dispatch', checkpoint.expectedPostStateSha256);
+      baselineDispatch = bindB2BaselineDispatch(bound, saved.pullRequest);
+      if (canonicalJson(saved) !== canonicalJson(baselineDispatch)) throw new Error('blocked');
+      expected = checkpoint.expectedPostStateSha256;
+    }
     if (kind === stage) {
       binding.previous = bound.previous;
       break;
     }
-    const checkpoint = release.checkpoints.find(item => item.stage === kind);
     const proof = await readB2TerminalReceipt({ archive, material, checkpoint, expected, binding: bound });
     previous[kind] = checkpoint.providerReceiptSha256;
     terminal[kind] = { proof, receiptSha256: checkpoint.providerReceiptSha256 };
@@ -1826,7 +1856,8 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
     const evidence = await renewal.current(minimumValidityMs);
     verifyCurrentEvidence(evidence);
     const observation = await observe({ ...chain, binding, terminal, runIds, lastMutationAt: checkpoints.at(-1).verifiedAt,
-      baselineDispatchedAt: stage === 'baseline' ? prior?.dispatchedAt : undefined });
+      baselineDispatchedAt: stage === 'baseline' ? prior?.dispatchedAt : undefined,
+      baselineDispatch: baselineDispatch?.pullRequest });
     verifyCurrentEvidence(evidence);
     if (observation === null) return null;
     if (observation?.result !== B2_TERMINAL_RESULTS[stage]) throw new Error('blocked');
@@ -1839,7 +1870,12 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
     await readControl.readActive(approval);
     return Object.freeze({ releaseId, result: 'PENDING_EVIDENCE' });
   }
-  if (requireDispatched && (prior?.dispatchedAt == null || prior.expectedPostStateSha256 !== expected)) throw new Error('blocked');
+  if (readOnlyBaseline) {
+    const observed = await capture();
+    if (!observed) throw new Error('blocked');
+    const { status: consentStatus } = await readControl.readReleaseProgress(approval);
+    return Object.freeze({ releaseId, consentStatus, result: observed.result, proof: observed.proof });
+  }
   if (release.status === 'REVOKED') {
     if (stage !== 'postcheck') throw new Error('blocked');
     return Object.freeze({ releaseId, result: 'REVOKED', observation: (await capture())?.result ?? 'PENDING_EVIDENCE' });
@@ -1863,6 +1899,40 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
     verifyCurrentEvidence(evidence);
     return { postStateSha256: expected, providerReceiptSha256 };
   } });
+  if (prepareBaselineMerge) {
+    await readControl.readActive(approval);
+    if (prior?.dispatchedAt != null) return Object.freeze({ releaseId, result: 'BASELINE_RECONCILIATION_REQUIRED' });
+    if (await capture() !== null) throw new Error('blocked');
+    const { pullRequest, launch } = await prepareBaselineMerge();
+    const descriptor = bindB2BaselineDispatch(binding, pullRequest);
+    if (typeof launch !== 'function' || types.isProxy(launch)) throw new Error('blocked');
+    const bytes = b2ReadinessCheckpointBytes(material, 'baseline-dispatch', descriptor);
+    expected = sha256Hex(bytes);
+    await readControl.readActive(approval);
+    await archive.publishBySha256(expected, bytes);
+    const saved = await archive.getBySha256(expected);
+    if (!Buffer.isBuffer(saved) || !saved.equals(bytes)) throw new Error('blocked');
+    if (prior && !await control.releaseReservation(approval, prior)) throw new Error('blocked');
+
+    const evidence = await renewal.current(minimumValidityMs);
+    const permit = await control.admit(approval, { stage, expectedPostStateSha256: expected,
+      runId: execution.runId, runAttempt: execution.runAttempt, minimumValidityMs, evidence });
+    await verifyB2PersistentRun(material, execution, verifyExecution);
+    await control.verifyActiveReservation(permit, renewal, minimumValidityMs);
+    const mergeSha = await control.dispatch(permit, async () => {
+      // GitHub reports merged_at in whole seconds. Launch in a later second
+      // than the durable stamp, then recheck the live permit before sending.
+      await delay(1000);
+      return launch(async checked => {
+        const current = bindB2BaselineDispatch(binding, checked).pullRequest;
+        if (['approvedSha', 'ownerId', 'authorId', 'policySha256', 'pullRequestNumber', 'expectedHeadSha']
+          .some(key => current[key] !== descriptor.pullRequest[key])) throw new Error('blocked');
+        await verifyB2PersistentRun(material, execution, verifyExecution);
+        await control.verifyActiveDispatch(permit, renewal, minimumValidityMs);
+      });
+    });
+    return Object.freeze({ releaseId, result: 'BASELINE_RECONCILIATION_REQUIRED', mergeSha });
+  }
   if (prior && prior.expectedPostStateSha256 !== expected) throw new Error('blocked');
   const checkpoint = await control.executeStage(approval, { stage, expectedPostStateSha256: expected,
     runId: execution.runId, runAttempt: execution.runAttempt, minimumValidityMs }, renewal, () => {});
@@ -1872,7 +1942,7 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
 
 async function observeProtectedB2Closure({ stage, material, policy, policyBytes, runtimePolicy, runtimePolicyBytes,
   runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles, authority, database, inventory,
-  binding, terminal, runIds, lastMutationAt, prepareBaseline, baselineDispatchedAt }) {
+  binding, terminal, runIds, lastMutationAt, prepareBaseline, baselineDispatchedAt, baselineDispatch }) {
   const { previous, ...identity } = binding;
   const { releaseId, approvedSha, manifestSha256 } = identity;
   const provider = { token, fetchImpl };
@@ -1937,8 +2007,11 @@ async function observeProtectedB2Closure({ stage, material, policy, policyBytes,
         approvedSha, postcheckReceiptSha256, postcheckJournalReceiptSha256: terminal.postcheck.receiptSha256 }));
       return null;
     }
+    if (baselineDispatch?.policySha256 !== sha256Hex(runtimePolicyBytes)) throw new Error('blocked');
+    const { pullRequestNumber, expectedHeadSha, policySha256, authorId, ownerId } = baselineDispatch;
     const commit = await observer.verifyPersistentBaselineCommit({ approvedSha, currentSha: runtimeSha,
-      currentTreeSha: runtimeTreeSha, dispatchedAt: baselineDispatchedAt });
+      currentTreeSha: runtimeTreeSha, dispatchedAt: baselineDispatchedAt,
+      dispatch: { pullRequestNumber, expectedHeadSha, policySha256, authorId, ownerId } });
     return verifyV2BaselineSuccessor({ ...proposal, currentBaseline: runtimePolicy.baseline,
       successorPolicyBytes: runtimePolicyBytes, commit });
   }
@@ -1952,11 +2025,14 @@ async function observeProtectedB2Closure({ stage, material, policy, policyBytes,
 }
 
 /** A protected invocation can act only on the checkpoint named by its authenticated job. */
-async function executeProtectedB2PersistentStage({ environment, repositoryRoot, fetchImpl = fetch }, stage, ownerPreflight = false) {
+async function executeProtectedB2PersistentStage({ environment, repositoryRoot, fetchImpl = fetch }, stage, ownerMode) {
   const env = (name, pattern) => environmentText(environment, name, pattern);
   const shaPattern = /^[0-9a-f]{40}$/u;
   const sha = env('INPUT_APPROVED_SHA', shaPattern);
-  const runtimeSha = ownerPreflight ? sha : env('GITHUB_SHA', shaPattern);
+  const ownerPreflight = ownerMode !== undefined;
+  const readOnlyBaseline = ownerMode === 'READBACK';
+  const runtimeSha = readOnlyBaseline ? env('INPUT_BASELINE_SUCCESSOR_SHA', shaPattern)
+    : ownerPreflight ? sha : env('GITHUB_SHA', shaPattern);
   const isTerminal = Object.hasOwn(B2_TERMINAL_RESULTS, stage);
   const releaseId = env('INPUT_RELEASE_ID', /^nelyon-b2-v2-[0-9a-f]{64}$/u);
   const repository = ownerPreflight ? 'andressan101989/ClipDAG-9bh0w4-26004-20260525'
@@ -1974,9 +2050,9 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
       || env('GITHUB_REF', /^refs\/heads\/main$/u) !== 'refs/heads/main'
       || env('GITHUB_WORKFLOW_REF', /^.{1,1024}$/u) !== repository + '/' + workflowPath + '@refs/heads/main'))
     || git('rev-parse', 'HEAD') !== runtimeSha
-    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE|AUTHORITY|MIGRATIONS|FUNCTIONS|POSTCHECK|BASELINE|BASELINE_PREFLIGHT|FINAL_PLAN)_ONLY$/u)
-      !== (ownerPreflight ? 'RELEASE_V2_BASELINE_PREFLIGHT_ONLY' : `RELEASE_V2_${stage.toUpperCase().replace('-', '_')}_ONLY`)) throw new Error('blocked');
-  if ((stage === 'final-plan' && !hasSuccessor)
+    || env('INPUT_CONFIRMATION', /^RELEASE_V2_(PLAN|GATE|AUTHORITY|MIGRATIONS|FUNCTIONS|POSTCHECK|BASELINE|BASELINE_PREFLIGHT|BASELINE_PROMOTE|BASELINE_READBACK|FINAL_PLAN)_ONLY$/u)
+      !== (ownerPreflight ? `RELEASE_V2_BASELINE_${ownerMode}_ONLY` : `RELEASE_V2_${stage.toUpperCase().replace('-', '_')}_ONLY`)) throw new Error('blocked');
+  if (((stage === 'final-plan' || readOnlyBaseline) && !hasSuccessor)
     || (hasSuccessor && (!['baseline', 'final-plan'].includes(stage)
       || git('show', '-s', '--format=%P', runtimeSha) !== sha
       || gitBytes('diff', '--name-only', '-z', sha, runtimeSha).toString('utf8') !== policyPath + '\0'))) throw new Error('blocked');
@@ -1984,12 +2060,17 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     approvedTreeSha: git('rev-parse', `${sha}^{tree}`), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
   if (material.releaseId !== releaseId || material.scope.runtimeClosureSha256
     !== env('PROTECTED_CLOSURE', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
+  if (ownerPreflight && (realpathSync(fileURLToPath(import.meta.url)) !== realpathSync(path.join(root,
+    'scripts', 'nelyon-private-authority-cli.mjs'))
+    || buildPrivateRuntimeClosure({ repositoryRoot: root, readFile: readFileSync }).closure_sha256
+      !== material.scope.runtimeClosureSha256)) throw new Error('blocked');
   const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
   const policyBytes = gitBytes('show', `${sha}:${policyPath}`);
   const runtimePolicyBytes = boundedRead(path.join(root, policyPath), 2 * 1024 * 1024);
   if (sha256Hex(policyBytes) !== material.scope.policySha256
     || !runtimePolicyBytes.equals(gitBytes('show', `${runtimeSha}:${policyPath}`))
-    || sha256Hex(runtimePolicyBytes) !== env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
+    || sha256Hex(readOnlyBaseline ? policyBytes : runtimePolicyBytes)
+      !== env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
   const policy = jsonBytes(policyBytes);
   validatePolicy(policy);
   const runtimePolicy = hasSuccessor ? jsonBytes(runtimePolicyBytes) : policy;
@@ -2001,7 +2082,8 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     runId: env(ownerPreflight ? 'INPUT_BASELINE_PREVIEW_RUN_ID' : 'GITHUB_RUN_ID', /^[1-9][0-9]*$/u),
     dispatcherId: env('NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u),
     ...(ownerPreflight ? { completedBaselinePreview: true } : {}),
-    ...(hasSuccessor ? { closureCommitSha: runtimeSha } : {}) };
+    ...(readOnlyBaseline ? { observedBaselineSuccessorSha: runtimeSha }
+      : hasSuccessor ? { closureCommitSha: runtimeSha } : {}) };
   const execution = await observer.verifyPersistentExecutionRun(executionInput);
   const { r2Config, store } = createProtectedB2JournalRuntime({ environment, fetchImpl });
   const token = env('SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
@@ -2039,6 +2121,9 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
   async function inspectGatePolicy() {
     if (policy.environment.authorization_mode !== 'automatic') throw new Error('blocked');
     const verifiedRun = await observer.verifyPersistentExecutionRun(executionInput);
+    if (ownerPreflight) await observer.verifyPersistentBaselinePins({
+      policySha256: material.scope.policySha256, runtimeClosureSha256: material.scope.runtimeClosureSha256,
+    });
     const gateInputs = await observer.readPersistentGateInputs({ runId: execution.runId, environmentName: policy.environment.name });
     if (observationOnlyAllowed && gateInputs.branchPolicies.pages[0]?.items[0]?.type !== 'branch') throw new Error('blocked');
     verifyEnvironmentSnapshot({ environment: gateInputs.environment, branchPolicies: gateInputs.branchPolicies,
@@ -2127,13 +2212,27 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     };
     if (isTerminal) {
       let baselineProposal;
+      const baselineInput = () => {
+        if (!baselineProposal) throw new Error('blocked');
+        return { approvedSha: sha, policySha256: baselineProposal.policySha256, authorId: executionInput.dispatcherId,
+          pullRequestNumber: env('INPUT_BASELINE_PR_NUMBER', /^[1-9][0-9]*$/u),
+          expectedHeadSha: env('INPUT_BASELINE_PR_HEAD', shaPattern) };
+      };
+      const promote = ownerMode === 'PROMOTE';
       const result = await executeB2PersistentTerminalCheckpoint({ ...stages, stage,
-        preview: stage === 'baseline' && !hasSuccessor,
-        requireDispatched: stage === 'baseline' && hasSuccessor,
+        preview: stage === 'baseline' && !hasSuccessor && !promote,
+        requireDispatched: (stage === 'baseline' && hasSuccessor) || stage === 'final-plan',
+        readOnlyBaseline,
         observe: context => observeProtectedB2Closure({ ...context, stage, material, policy, policyBytes,
           runtimePolicy, runtimePolicyBytes, runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles,
           prepareBaseline: proposal => { baselineProposal = proposal; } }),
+        ...(promote ? { prepareBaselineMerge: async () => {
+          const prepareMerge = createB2BaselineMergeExecutor({ fetchImpl, githubToken,
+            githubMergeToken: env('NELYON_BASELINE_GITHUB_OWNER_MERGE_TOKEN', /^[\x21-\x7e]{1,2048}$/u) });
+          return prepareMerge(baselineInput());
+        } } : {}),
       });
+      if (promote || readOnlyBaseline) return result;
       if (!baselineProposal) {
         if (ownerPreflight) throw new Error('blocked');
         return result;
@@ -2144,10 +2243,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
       await verifyB2PersistentRun(material, execution, async () => (await inspectGatePolicy()).verifiedRun);
       if (ownerPreflight) {
         const verifyPullRequest = createB2BaselineMergePreflight({ fetchImpl, githubToken });
-        const pullRequest = await verifyPullRequest({ approvedSha: sha, policySha256: baselineProposal.policySha256,
-          authorId: executionInput.dispatcherId,
-          pullRequestNumber: env('INPUT_BASELINE_PR_NUMBER', /^[1-9][0-9]*$/u),
-          expectedHeadSha: env('INPUT_BASELINE_PR_HEAD', shaPattern) });
+        const pullRequest = await verifyPullRequest(baselineInput());
         await control.readActive(approval);
         return Object.freeze({ releaseId, pullRequest, result: 'BASELINE_PR_READ_ONLY_PREFLIGHT' });
       }
@@ -2230,7 +2326,17 @@ export function executeProtectedB2PersistentBaseline(options) {
 
 export function inspectProtectedB2OwnerBaseline(options) {
   if (process.env.GITHUB_ACTIONS === 'true') throw new Error('blocked');
-  return executeProtectedB2PersistentStage(options, 'baseline', true);
+  return executeProtectedB2PersistentStage(options, 'baseline', 'PREFLIGHT');
+}
+
+export function promoteProtectedB2OwnerBaseline(options) {
+  if (process.env.GITHUB_ACTIONS === 'true') throw new Error('blocked');
+  return executeProtectedB2PersistentStage(options, 'baseline', 'PROMOTE');
+}
+
+export function inspectProtectedB2OwnerBaselineSuccessor(options) {
+  if (process.env.GITHUB_ACTIONS === 'true') throw new Error('blocked');
+  return executeProtectedB2PersistentStage(options, 'baseline', 'READBACK');
 }
 
 export function executeProtectedB2PersistentFinalPlan(options) {
