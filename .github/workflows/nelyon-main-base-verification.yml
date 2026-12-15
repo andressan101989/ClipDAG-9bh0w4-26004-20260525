@@ -32,6 +32,18 @@ jobs:
             exit 1
           fi
 
+          current_base=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
+          [[ "$current_base" == "$BASE_SHA" ]] || {
+            printf '%s\n' 'The PR event base no longer matches main.' >&2
+            exit 1
+          }
+
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" \
             --jq '.merge_base_commit.sha' | grep --fixed-strings --line-regexp -- "$BASE_SHA" >/dev/null
+
+          current_base=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
+          [[ "$current_base" == "$BASE_SHA" ]] || {
+            printf '%s\n' 'Main advanced during the ancestry check.' >&2
+            exit 1
+          }
           printf 'Verified PR head %s contains base %s.\n' "$HEAD_SHA" "$BASE_SHA"

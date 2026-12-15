@@ -35,6 +35,14 @@ test('main base check covers PRs regardless of changed paths and has no producti
   assert.match(baseCheck, /\n      - (?:opened|synchronize|reopened|ready_for_review|edited)\n/u);
   assert.match(baseCheck, /^permissions:\n  contents: read\n\njobs:/mu);
   assert.match(baseCheck, /\n    name: nelyon-main-base-proof\n/u);
+  const verifyLiveBase = 'gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha';
+  const verifyAncestry = 'gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1"';
+  const beforeCompare = baseCheck.indexOf(verifyLiveBase);
+  const compare = baseCheck.indexOf(verifyAncestry);
+  const afterCompare = baseCheck.lastIndexOf(verifyLiveBase);
+  assert.ok(beforeCompare > 0 && beforeCompare < compare && compare < afterCompare,
+    'the check must read live main before and after comparison, because the PR event can report a stale base');
+  assert.equal((baseCheck.match(/"\$current_base" == "\$BASE_SHA"/gu) ?? []).length, 2);
   assert.match(baseCheck, /gh api "repos\/\$GITHUB_REPOSITORY\/compare\/\$BASE_SHA\.\.\.\$HEAD_SHA\?per_page=1"/u);
   assert.match(baseCheck, /--jq '\.merge_base_commit\.sha' \| grep --fixed-strings --line-regexp -- "\$BASE_SHA"/u);
   assert.doesNotMatch(baseCheck, /paths(?:-ignore)?:|pull_request_target:|workflow_dispatch:|\n\s+(?:if|uses|environment):|secrets\.|:\s*write\b/u);
