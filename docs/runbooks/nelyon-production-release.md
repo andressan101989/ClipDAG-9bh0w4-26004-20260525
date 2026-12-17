@@ -6,6 +6,38 @@ authority by itself. The policy file, GitHub Environment, exact workflow run,
 persistent owner declaration, dispatch authorization, and postchecks must all
 agree.
 
+## Five steps for a production change
+
+1. **Verify code and scope.** Bind the release to protected main and inspect the
+   manifest, including transitive dependencies. Determine risk from the
+   operations and reachable resources.
+2. **Run applicable checks.** Frontend-only changes need their build, focused
+   tests and smoke check. Backend and integration changes also need compatibility,
+   security and service recovery checks. Database, permission and financial
+   changes need the exact catalog, integrity and reconciliation checks that
+   apply to their impact. B2 is critical because it changes SQL, permissions and
+   creates an active scheduler.
+3. **Confirm recovery.** Use the existing current provider backup when data
+   recovery requires one, plus the approved source for affected services. A
+   frontend-only release with no data effect needs no database backup. B2 needs
+   a recent completed physical backup and a verified immutable journal.
+4. **Integrate and deploy.** Use the existing protected path. V2 registers a
+   single authenticated owner approval for the final material scope. Its
+   checkpoints handle technical renewal and resume without another owner review.
+   Record only verified provider effects and reconcile uncertain ones before retry.
+5. **Verify production and close.** Check the affected resources, the natural
+   scheduler tick and worker response when applicable, and the financial
+   attribution required by the manifest. Verify postcheck and baseline before
+   closing consent.
+
+The protected workflow keeps separate machine checkpoints for restart safety.
+A content-addressed publication already verified by the configured R2 publisher
+does not need another immediate download. Resume still reads the persisted bytes.
+The journal only supports immutable revisions. The live retention check protects
+persistent consent, revocations
+and checkpoints from loss or replay. The approval remains valid through technical
+evidence renewal while the material scope stays unchanged.
+
 ## Dormant Creator Premium F3 foundation
 
 `finance_authority_transition` authorizes only the exact foundation delta from

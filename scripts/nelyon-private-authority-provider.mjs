@@ -17,6 +17,7 @@ const TRANSIENT = Symbol('transient');
 const detailedR2Readers = new WeakMap();
 const detailedR2Failures = new WeakMap();
 const publisherDiagnostics = new WeakMap();
+const verifiedPublications = new WeakMap();
 const byteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
 const setBytes = Uint8Array.prototype.set;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -503,7 +504,6 @@ function createR2B2ReleaseJournal(options, genesisOnly) {
     const { accountId, bucket, accessKeyId, secretAccessKey, fetch: transport, timeoutMs } = configuration(transportOptions);
     const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto', retries: 0 });
     const base = `https://${accountId}.r2.cloudflarestorage.com/${bucket}`;
-    const endpoint = base + '/' + JOURNAL_ROOT + 'head.json';
     function request(url, { method, headers = {}, body }, accept) {
       return boundedJournalRequest(timeoutMs, async (signal, checkDeadline) => {
         const signed = await signer.sign(url, { method, headers: { 'accept-encoding': 'identity', ...headers },
@@ -512,58 +512,7 @@ function createR2B2ReleaseJournal(options, genesisOnly) {
         return transport(signed);
       }, accept);
     }
-    if (Object.hasOwn(values, 'lockedHistory')) return createLockedR2Journal({
-      bucket, accountId, base, request, history: lockedHistory, genesisOnly,
-    });
-    if (genesisOnly) throw INVALID;
-    const requestHead = (options, accept) => request(endpoint, options, accept);
-
-    async function readHead() {
-      return requestHead({ method: 'GET' }, async (response, checkDeadline) => {
-        if (response?.status === 404) return null;
-        if (response?.status !== 200) throw INVALID;
-        const length = contentLength(response);
-        const etag = contentEtag(response);
-        const bytes = await readJournalResponse(response, checkDeadline, length, length);
-        const sha = sha256(bytes);
-        const writeId = response.headers.get('x-amz-meta-nelyon-write-id');
-        if (response.headers.get('content-type') !== 'application/json'
-          || response.headers.get('x-amz-meta-nelyon-content-sha256') !== sha
-          || typeof writeId !== 'string' || !HEX64.test(writeId)) throw INVALID;
-        return { snapshot: Object.freeze({ bytes, etag, sha256: sha }), writeId };
-      });
-    }
-
-    return Object.freeze({
-      async readHead() {
-        try { return (await readHead())?.snapshot ?? null; } catch { throw failure(INVALID); }
-      },
-      async compareAndSwap(expectedEtag, value) {
-        try {
-          if (expectedEtag !== null && (typeof expectedEtag !== 'string' || !/^"[0-9a-f]{32}"$/u.test(expectedEtag))) {
-            throw INVALID;
-          }
-          const bytes = copyBytes(value);
-          const sha = sha256(bytes);
-          const writeId = randomBytes(32).toString('hex');
-          const condition = expectedEtag === null ? { 'if-none-match': '*' } : { 'if-match': expectedEtag };
-          const status = await requestHead({ method: 'PUT', body: bytes, headers: {
-            ...condition, 'content-type': 'application/json', 'content-length': String(bytes.length),
-            'x-amz-meta-nelyon-content-sha256': sha, 'x-amz-meta-nelyon-write-id': writeId,
-          } }, response => response?.status).catch(() => null);
-          if (status === 412) return null;
-          if (status !== null && status !== 200 && status !== 408 && status !== 429
-            && !(status >= 500 && status <= 599)) throw INVALID;
-          // A lost acknowledgement is reconciled by reading. Never repeat the PUT.
-          const verified = await readHead();
-          if (!verified || verified.writeId !== writeId || verified.snapshot.sha256 !== sha
-            || !verified.snapshot.bytes.equals(bytes)) throw INVALID;
-          return verified.snapshot;
-        } catch {
-          throw failure(INVALID);
-        }
-      },
-    });
+    return createLockedR2Journal({ bucket, accountId, base, request, history: lockedHistory, genesisOnly });
   } catch {
     throw failure(INVALID);
   }
@@ -755,6 +704,12 @@ export function createR2PrivateAuthorityProvider(options) {
   } catch (reason) { throw failure(reason); }
 }
 
+/** Accept only an exact readback receipt issued by this publisher instance. */
+export function hasVerifiedR2Publication(publish, receipt, digest, length) {
+  return typeof publish === 'function' && verifiedPublications.get(receipt) === publish
+    && receipt.sha256 === digest && receipt.byteLength === length;
+}
+
 /** Create-only R2 publisher for a reviewed, content-addressed authority object.
  *
  * Publication is deliberately narrower than the read provider: one signed PUT
@@ -773,7 +728,7 @@ export function createR2PrivateAuthorityPublisher(options) {
     const verifyDetailed = detailedR2Readers.get(verifier);
     if (typeof verifyDetailed !== 'function') throw INVALID;
 
-    return Object.freeze({ async publishBySha256(digest, value) {
+    const publisher = Object.freeze({ async publishBySha256(digest, value) {
       let timer;
       let diagnostic = Object.freeze({ phase: 'PUT_PREPARATION' });
       const abort = new AbortController();
@@ -878,7 +833,7 @@ export function createR2PrivateAuthorityPublisher(options) {
         const { bytes: observed, etag } = verified;
         diagnostic = Object.freeze({ phase: 'READBACK_BYTES' });
         if (observed.length !== bytes.length || !observed.equals(bytes)) throw INVALID;
-        return Object.freeze({
+        const receipt = Object.freeze({
           schemaVersion: 1,
           result: disposition,
           sha256: digest,
@@ -887,6 +842,8 @@ export function createR2PrivateAuthorityPublisher(options) {
           etag,
           readback: 'HEAD_GET_EXACT',
         });
+        verifiedPublications.set(receipt, publisher.publishBySha256);
+        return receipt;
       } catch {
         throw publisherFailure(diagnostic);
       } finally {
@@ -894,6 +851,7 @@ export function createR2PrivateAuthorityPublisher(options) {
         abort.abort();
       }
     } });
+    return publisher;
   } catch {
     throw publisherFailure();
   }

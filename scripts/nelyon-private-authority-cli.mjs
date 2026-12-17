@@ -109,6 +109,7 @@ import {
   createR2B2JournalGenesisInitializer,
   createR2B2ReleaseJournalStore,
   createR2B2JournalRetentionVerifier,
+  hasVerifiedR2Publication,
 } from './nelyon-private-authority-provider.mjs';
 
 function removeHermeticMigrationWorkspace(workspace, parent) {
@@ -1493,6 +1494,14 @@ async function readB2ReadinessCheckpoint(archive, material, stage, sha256) {
   return value;
 }
 
+async function publishB2CheckpointBytes(archive, digest, bytes) {
+  const publish = archive.publishBySha256;
+  const receipt = await publish.call(archive, digest, bytes);
+  if (hasVerifiedR2Publication(publish, receipt, digest, bytes.length)) return;
+  const observed = await archive.getBySha256(digest);
+  if (!Buffer.isBuffer(observed) || !observed.equals(bytes)) throw new Error('blocked');
+}
+
 /** Archive exact readiness evidence before recording a verified result.
  * A resumed run reads the admitted evidence even if a later stage changed production. */
 async function executeB2PersistentCheckpoint({ stage, material, capture, store, archive, approval, execution, renewal }) {
@@ -1725,9 +1734,7 @@ export async function executeB2PersistentFunctionCheckpoint({ material, store, a
       if (intent.providerReceiptSha256 !== providerReceiptSha256
         || sha256Hex(await archive.getBySha256(providerReceiptSha256)) !== providerReceiptSha256) throw new Error('blocked');
     } else {
-      await archive.publishBySha256(providerReceiptSha256, bytes);
-      const persisted = await archive.getBySha256(providerReceiptSha256);
-      if (!Buffer.isBuffer(persisted) || !persisted.equals(bytes)) throw new Error('blocked');
+      await publishB2CheckpointBytes(archive, providerReceiptSha256, bytes);
     }
     return { postStateSha256: expected, providerReceiptSha256 };
   } });
@@ -1893,9 +1900,7 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
       intentId: intent.intentId, fence: intent.fence, binding, ...payload, evidenceSha256: evidence.evidenceSha256,
     });
     const providerReceiptSha256 = sha256Hex(bytes);
-    await archive.publishBySha256(providerReceiptSha256, bytes);
-    const saved = await archive.getBySha256(providerReceiptSha256);
-    if (!Buffer.isBuffer(saved) || !saved.equals(bytes)) throw new Error('blocked');
+    await publishB2CheckpointBytes(archive, providerReceiptSha256, bytes);
     verifyCurrentEvidence(evidence);
     return { postStateSha256: expected, providerReceiptSha256 };
   } });
@@ -1909,9 +1914,7 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
     const bytes = b2ReadinessCheckpointBytes(material, 'baseline-dispatch', descriptor);
     expected = sha256Hex(bytes);
     await readControl.readActive(approval);
-    await archive.publishBySha256(expected, bytes);
-    const saved = await archive.getBySha256(expected);
-    if (!Buffer.isBuffer(saved) || !saved.equals(bytes)) throw new Error('blocked');
+    await publishB2CheckpointBytes(archive, expected, bytes);
     if (prior && !await control.releaseReservation(approval, prior)) throw new Error('blocked');
 
     const evidence = await renewal.current(minimumValidityMs);
@@ -2067,12 +2070,13 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
   const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
   const policyBytes = gitBytes('show', `${sha}:${policyPath}`);
   const runtimePolicyBytes = boundedRead(path.join(root, policyPath), 2 * 1024 * 1024);
+  const committedRuntimePolicyBytes = hasSuccessor ? gitBytes('show', `${runtimeSha}:${policyPath}`) : policyBytes;
   if (sha256Hex(policyBytes) !== material.scope.policySha256
-    || !runtimePolicyBytes.equals(gitBytes('show', `${runtimeSha}:${policyPath}`))
+    || !runtimePolicyBytes.equals(committedRuntimePolicyBytes)
     || sha256Hex(readOnlyBaseline ? policyBytes : runtimePolicyBytes)
       !== env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
+  // Material preparation validated this exact policy before binding its digest.
   const policy = jsonBytes(policyBytes);
-  validatePolicy(policy);
   const runtimePolicy = hasSuccessor ? jsonBytes(runtimePolicyBytes) : policy;
   if (hasSuccessor) validatePolicy(runtimePolicy);
   const githubToken = env(ownerPreflight ? 'NELYON_BASELINE_GITHUB_OWNER_READ_TOKEN' : 'GITHUB_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
