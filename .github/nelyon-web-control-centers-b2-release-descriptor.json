@@ -32,9 +32,9 @@
       {
         "path": "supabase/functions/process-scheduled-publications/index.ts",
         "status": "A",
-        "blob": "da75bc98f7aec270cab478142206d6e5318402d2",
-        "sha256": "4de7b7b99bb6666f58d7f02797927c4b445f18857d00299f0d48112fc2e76ca2",
-        "byte_length": 3012
+        "blob": "90a6a3e9c2118edb043be83e1f9675455220611a",
+        "sha256": "b356934ecca534a6c710fd2e45ce6874d376c19cac772b3cc6d39739fc3b0904",
+        "byte_length": 5987
       },
       {
         "path": "supabase/functions/process-scheduled-publications/worker.ts",
@@ -46,9 +46,9 @@
       {
         "path": "supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql",
         "status": "A",
-        "blob": "a1aa467303f9631baf3b3a6816393115c95d4297",
-        "sha256": "16b1ae5286b8e9fe6e067c49df34769ea2b30df57828fd2309d1fadcbdca7639",
-        "byte_length": 81447
+        "blob": "a15b53de15134e7644c2da1d3a354bdb7dbf58fc",
+        "sha256": "fe770f0ea0985b56ab90f7b458007e2021b8785c3a3655a5ca040ee2ae86d858",
+        "byte_length": 90761
       }
     ],
     "functions": [
@@ -122,7 +122,7 @@
     "private_authority_max_bytes": 2097152,
     "requires_separate_baseline_promotion": true
   },
-  "public_contract_sha256": "37562259e62c010213b3d9b55af57572fae856ec6f72dc1e7f61a6f8296be448",
+  "public_contract_sha256": "9e29a9c49f05e0c5981b57c198efb8ab8cd09325c07c9336467ecd6c4fb020f4",
   "private_authority": {
     "required": true,
     "schema_version": 1,

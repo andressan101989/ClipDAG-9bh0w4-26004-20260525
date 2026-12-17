@@ -117,8 +117,79 @@ function catalog(value = catalogEvidence(), cron = cronEvidence(), inventory = f
     const a = `${left.kind}\0${left.identity}`; const b = `${right.kind}\0${right.identity}`;
     return a < b ? -1 : a > b ? 1 : 0;
   });
-  return { schemaVersion: 1, records };
+  return { schemaVersion: value.schemaVersion, records };
 }
+
+function catalogEvidenceV2() {
+  const value = catalogEvidence();
+  value.schemaVersion = 2;
+  value.kind = 'nelyon-b2-postgres-catalog-evidence-v2';
+  for (const identity of ['public.begin_publication_scheduler_tick_b2_v1(uuid)',
+    'public.complete_publication_scheduler_tick_b2_v1(uuid,jsonb,text)']) {
+    value.catalogRows.push({ kind: 'function', value: { identity, execute: false, owner: 'postgres',
+      securityDefiner: true, searchPath: ['search_path=""'], definitionSha256: hash(identity) } });
+    value.functionSecurityRows.push({ identity, owner: 'postgres', securityDefiner: true,
+      searchPath: ['search_path=""'], definitionSha256: hash(identity),
+      acl: [{ grantee: 'postgres', privilege_type: 'EXECUTE', is_grantable: false },
+        { grantee: 'service_role', privilege_type: 'EXECUTE', is_grantable: false }],
+      execute: { anon: false, authenticated: false, public: false, service_role: true } });
+  }
+  const relation = 'private.publication_scheduler_ticks_b2';
+  value.catalogRows.push({ kind: 'relation', value: { identity: relation, rls: true, forceRls: true,
+    owner: 'postgres', definitionSha256: hash(relation) } });
+  value.relationAclRows.push({ identity: relation, owner: 'postgres', rls: true, forceRls: true,
+    acl: [{ grantee: 'postgres', privilege_type: 'SELECT', is_grantable: false }],
+    access: { anon: false, authenticated: false, public: false, service_role: false } });
+  for (const suffix of ['pkey', 'net_request_id_key', 'pending_idx', 'retention_idx']) {
+    const identity = `private.publication_scheduler_ticks_b2_${suffix}`;
+    value.catalogRows.push({ kind: 'index', value: { identity, relation, valid: true, ready: true,
+      unique: suffix === 'pkey' || suffix === 'net_request_id_key', definitionSha256: hash(identity) } });
+  }
+  value.catalogRows.sort((a, b) => `${a.kind}\0${a.value.identity}` < `${b.kind}\0${b.value.identity}` ? -1 : 1);
+  value.functionSecurityRows.sort((a, b) => a.identity.localeCompare(b.identity));
+  value.relationAclRows.sort((a, b) => a.identity.localeCompare(b.identity));
+  delete value.capabilitySha256;
+  return withCapabilityDigest(value);
+}
+
+test('V2 scope extends exact evidence while V1 catalog and Advisor contracts remain historical', () => {
+  const v1 = catalogEvidence(), v2 = catalogEvidenceV2();
+  assert.equal(verifyB2PostgresCatalogEvidenceEnvelope(v1), true);
+  assert.equal(verifyB2PostgresCatalogEvidenceEnvelope(v2), true);
+  assert.equal(authorityPreparation.B2_AUTHORITY_CATALOG_RECORD_COUNT_V1, 113);
+  assert.equal(authorityPreparation.B2_AUTHORITY_DATABASE_RECORD_COUNT_V1, 105);
+  assert.equal(authorityPreparation.B2_AUTHORITY_CATALOG_RECORD_COUNT_V2, 123);
+  assert.equal(authorityPreparation.B2_AUTHORITY_DATABASE_RECORD_COUNT_V2, 115);
+  assert.equal(authorityPreparation.B2_AUTHORITY_FUNCTION_SCOPE_V2.length, 33);
+  assert.equal(authorityPreparation.B2_AUTHORITY_RELATION_SCOPE_V2.length, 8);
+  assert.equal(authorityPreparation.B2_AUTHORITY_INDEX_SCOPE_V2.length, 23);
+  assert.equal(catalog(v1).records.length, 113);
+  assert.equal(catalog(v2).records.length, 123);
+  const originV2 = { ...origin, changedObjectIdentities: authorityPreparation.B2_ADVISOR_CHANGED_OBJECT_IDENTITIES_V2 };
+  assert.equal(verifyB2AdvisorAuthorizationClaims({ securityAdvisor: computeB2AdvisorAuthorizations({
+    baselineItems: [], findings: [], successorCatalog: catalog(v2), origin: originV2 }),
+  successorCatalog: catalog(v2), origin: originV2 }), true);
+  for (const [evidence, schemaVersion] of [[v1, 2], [v2, 1]]) {
+    const wrong = { ...evidence, schemaVersion, kind: `nelyon-b2-postgres-catalog-evidence-v${schemaVersion}` };
+    delete wrong.capabilitySha256;
+    assert.throws(() => verifyB2PostgresCatalogEvidenceEnvelope(withCapabilityDigest(wrong)));
+  }
+  assert.throws(() => computeB2AdvisorAuthorizations({ baselineItems: [], findings: [], successorCatalog: catalog(v2), origin }));
+  assert.throws(() => computeB2AdvisorAuthorizations({ baselineItems: [], findings: [], successorCatalog: catalog(v1), origin: originV2 }));
+});
+
+test('V2 tick catalog rejects omitted objects client execution relaxed RLS and invalid indexes', () => {
+  const original = catalogEvidenceV2();
+  for (const mutate of [
+    value => value.catalogRows.splice(value.catalogRows.findIndex(row => row.kind === 'index' && row.value.identity.endsWith('ticks_b2_pending_idx')), 1),
+    value => { value.functionSecurityRows.find(row => row.identity.includes('begin_publication_scheduler_tick')).execute.authenticated = true; },
+    value => { value.relationAclRows.find(row => row.identity === 'private.publication_scheduler_ticks_b2').forceRls = false; },
+    value => { value.catalogRows.find(row => row.kind === 'index' && row.value.identity.endsWith('ticks_b2_net_request_id_key')).value.unique = false; },
+  ]) {
+    const value = structuredClone(original); mutate(value); delete value.capabilitySha256;
+    assert.throws(() => verifyB2PostgresCatalogEvidenceEnvelope(withCapabilityDigest(value)));
+  }
+});
 
 test('plain and synthetic evidence can be validated but cannot mint a successor catalog', () => {
   const plain = catalogEvidence();

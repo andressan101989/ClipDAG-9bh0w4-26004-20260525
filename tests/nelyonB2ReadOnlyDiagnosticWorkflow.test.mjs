@@ -29,7 +29,22 @@ function nodeBody(run) {
 }
 
 test('typed opt-in preserves release default and separates terminal job structurally', () => {
-  assert.equal(workflow['run-name'], "${{ inputs.mode == 'r2_access_probe' && 'Nelyon R2 runtime access probe' || (inputs.mode == 'authority_issue' && inputs.release_id || format('{0} | {1} | {2}', inputs.mode == 'authority_observe' && 'Nelyon B2 authority observation' || (toJSON(inputs.preflight_only) == 'true' && 'Nelyon read-only B2 diagnostic' || 'Nelyon production release'), inputs.mode, inputs.release_id)) }}");
+  const expression = workflow['run-name'].replace(/^\$\{\{\s*|\s*\}\}$/gu, '');
+  const evaluateName = Function('inputs', 'toJSON', 'format', `return (${expression});`);
+  const format = (template, ...values) => template.replace(/\{(\d+)\}/gu, (_, index) => values[Number(index)]);
+  const name = (mode, preflight_only = false) => evaluateName({ mode, preflight_only, release_id: 'reviewed-id' },
+    JSON.stringify, format);
+  assert.equal(name('release'), 'Nelyon production release | release | reviewed-id');
+  assert.equal(name('release', true), 'Nelyon read-only B2 diagnostic | release | reviewed-id');
+  assert.equal(name('release', 'true'), name('release'));
+  assert.equal(name('r2_access_probe'), 'Nelyon R2 runtime access probe');
+  assert.equal(name('authority_observe'), 'Nelyon B2 authority observation | authority_observe | reviewed-id');
+  assert.equal(name('authority_issue'), 'reviewed-id');
+  assert.equal(name('release_v2_approve'), 'Nelyon B2 consent | approve | reviewed-id');
+  assert.equal(name('release_v2_revoke'), 'Nelyon B2 consent | revoke | reviewed-id');
+  assert.equal(name('release_v2_plan'), 'Nelyon production release | release_v2_plan | reviewed-id');
+  assert.equal(name('release_v2_gate'), 'Nelyon production release | release_v2_gate | reviewed-id');
+  assert.equal(name('release_v2_authority'), 'Nelyon production release | release_v2_authority | reviewed-id');
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.preflight_only, { description: 'Read-only B2 snapshot diagnostic; never deploy', required: false, type: 'boolean', default: false });
   const d = diagnostic(); assert.deepEqual(d.needs, ['plan', 'private-authority-check']);
   assert.equal(d.environment, 'production'); assert.deepEqual(d.concurrency, workflow.jobs.deploy.concurrency);

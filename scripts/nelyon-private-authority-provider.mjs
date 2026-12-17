@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { types } from 'node:util';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises';
@@ -17,6 +17,7 @@ const TRANSIENT = Symbol('transient');
 const detailedR2Readers = new WeakMap();
 const detailedR2Failures = new WeakMap();
 const publisherDiagnostics = new WeakMap();
+const verifiedPublications = new WeakMap();
 const byteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
 const setBytes = Uint8Array.prototype.set;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -166,6 +167,365 @@ function contentMetadata(response, digest) {
 // Cancellation must never wait for a remote error body or a misbehaving stream.
 function cancelBody(body) {
   try { Promise.resolve(body?.cancel()).catch(() => {}); } catch { /* sanitized by caller */ }
+}
+
+const JOURNAL_ROOT = 'internal/release-journal/v2/aewwdlvbwpczqyvkwvvj/production/';
+const REVISION_PREFIX = JOURNAL_ROOT + 'revisions/';
+const B2_JOURNAL_BUCKET = 'nelyon-b2-release-authority-prod';
+const MAX_JOURNAL_REVISIONS = 4096;
+const JOURNAL_LIST_PAGE_SIZE = 100;
+const revisionKey = revision => REVISION_PREFIX + String(revision).padStart(16, '0') + '.json';
+const journalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function normalizeJournalJson(value) {
+  if (Array.isArray(value)) return value.map(normalizeJournalJson);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, normalizeJournalJson(value[key])]));
+}
+
+function journalJson(value) {
+  return Buffer.from(JSON.stringify(normalizeJournalJson(value)) + '\n', 'utf8');
+}
+
+function parseJournalJson(bytes) {
+  const value = JSON.parse(journalDecoder.decode(bytes));
+  if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype
+    || !journalJson(value).equals(bytes)) throw INVALID;
+  return value;
+}
+
+function journalXmlElements(text) {
+  const elements = [];
+  const pattern = /\s*<([A-Za-z][A-Za-z0-9]*)>([\s\S]*?)<\/\1>/gy;
+  let end = 0;
+  for (;;) {
+    const match = pattern.exec(text);
+    if (!match) break;
+    elements.push([match[1], match[2]]);
+    end = pattern.lastIndex;
+  }
+  if (text.slice(end).trim() !== '') throw INVALID;
+  return elements;
+}
+
+function journalListPage(bytes, bucket) {
+  const document = journalDecoder.decode(bytes).trim();
+  const root = /^(?:<\?xml version="1\.0"(?: encoding="UTF-8")?\?>\s*)?<ListBucketResult(?: xmlns="http:\/\/s3\.amazonaws\.com\/doc\/2006-03-01\/")?>([\s\S]*)<\/ListBucketResult>$/u.exec(document);
+  if (!root) throw INVALID;
+  const fields = new Map();
+  const keys = [];
+  for (const [name, value] of journalXmlElements(root[1])) {
+    if (name === 'Contents') {
+      const members = journalXmlElements(value);
+      const key = members.filter(([field]) => field === 'Key');
+      if (key.length !== 1 || members.some(([field, member]) =>
+        !['Key', 'LastModified', 'ETag', 'Size', 'StorageClass', 'ChecksumAlgorithm', 'ChecksumType'].includes(field)
+        || member.includes('<'))) throw INVALID;
+      keys.push(decodeURIComponent(key[0][1]));
+    } else {
+      if (!['Name', 'Prefix', 'KeyCount', 'MaxKeys', 'EncodingType', 'IsTruncated',
+        'ContinuationToken', 'NextContinuationToken'].includes(name) || fields.has(name) || value.includes('<')) throw INVALID;
+      fields.set(name, value);
+    }
+  }
+  const truncated = fields.get('IsTruncated');
+  const next = fields.get('NextContinuationToken');
+  if (fields.get('Name') !== bucket || decodeURIComponent(fields.get('Prefix') ?? '') !== REVISION_PREFIX
+    || fields.get('EncodingType') !== 'url' || fields.get('KeyCount') !== String(keys.length)
+    || fields.get('MaxKeys') !== String(JOURNAL_LIST_PAGE_SIZE) || keys.length > JOURNAL_LIST_PAGE_SIZE
+    || !['true', 'false'].includes(truncated)
+    || (truncated === 'true' ? keys.length === 0 || !/^[A-Za-z0-9_+\/=%.-]{1,2048}$/u.test(next ?? '') : next !== undefined)) throw INVALID;
+  return { keys, next, continuation: fields.get('ContinuationToken') };
+}
+
+async function readJournalResponse(response, checkDeadline, maxBytes, exactLength) {
+  const reader = response.body?.getReader();
+  if (!reader) throw INVALID;
+  let received = 0;
+  const chunks = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      checkDeadline();
+      if (done) break;
+      if (chunks.length >= MAX_STREAM_CHUNKS
+        || !types.isUint8Array(value) || types.isProxy(value)) throw INVALID;
+      const length = byteLength.call(value);
+      received += length;
+      if (!length || received > maxBytes) throw INVALID;
+      const bytes = Buffer.alloc(length);
+      setBytes.call(bytes, value);
+      chunks.push(bytes);
+    }
+    if (!received || (exactLength !== undefined && received !== exactLength)) throw INVALID;
+    return Buffer.concat(chunks, received);
+  } finally {
+    cancelBody(reader);
+  }
+}
+
+async function boundedJournalRequest(timeoutMs, send, accept) {
+  const abort = new AbortController();
+  const deadline = performance.now() + timeoutMs;
+  const checkDeadline = () => {
+    if (abort.signal.aborted || performance.now() >= deadline) throw UNAVAILABLE;
+  };
+  let timer;
+  try {
+    return await Promise.race([
+      (async () => {
+        const response = await send(abort.signal, checkDeadline);
+        try {
+          checkDeadline();
+          return await accept(response, checkDeadline);
+        } finally {
+          cancelBody(response?.body);
+        }
+      })(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => { abort.abort(); reject(UNAVAILABLE); }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    abort.abort();
+  }
+}
+
+/** Cloudflare management credentials remain separate from the S3 writer.
+ * Verify read-only that the scoped provider rule prevents overwrite or delete. */
+export function createR2B2JournalRetentionVerifier(options) {
+  try {
+    const data = ownData(options);
+    if (Object.keys(data).some(key => !['accountId', 'bucket', 'apiToken', 'fetch', 'timeoutMs'].includes(key))) throw INVALID;
+    const { accountId, bucket, apiToken, fetch: transport, timeoutMs = 10_000 } =
+      Object.fromEntries(Object.entries(data).map(([key, descriptor]) => [key, descriptor.value]));
+    if (typeof accountId !== 'string' || !/^[0-9a-f]{32}$/u.test(accountId)
+      || typeof bucket !== 'string' || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/u.test(bucket)
+      || typeof apiToken !== 'string' || !/^[A-Za-z0-9_-]{1,512}$/u.test(apiToken)
+      || typeof transport !== 'function' || types.isProxy(transport)
+      || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw INVALID;
+    const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets/${bucket}/lock`;
+    return async function verifyRetention(scope) {
+      try {
+        const requested = ownData(scope);
+        if (Object.keys(requested).sort().join(',') !== 'accountId,bucket,prefix'
+          || requested.accountId.value !== accountId || requested.bucket.value !== bucket
+          || requested.prefix.value !== REVISION_PREFIX) throw INVALID;
+        return await boundedJournalRequest(timeoutMs, signal => transport(new Request(endpoint, {
+          method: 'GET', signal, redirect: 'error', credentials: 'omit',
+          headers: { accept: 'application/json', authorization: 'Bearer ' + apiToken },
+        })), async (response, checkDeadline) => {
+          if (response?.status !== 200 || !/^application\/json(?:;.*)?$/iu.test(response.headers.get('content-type') ?? '')) throw INVALID;
+          const body = await readJournalResponse(response, checkDeadline, 256 * 1024);
+          const result = JSON.parse(journalDecoder.decode(body));
+          const rules = result?.result?.rules;
+          if (result?.success !== true || !Array.isArray(result.errors) || result.errors.length !== 0
+            || !Array.isArray(rules) || rules.length > 1000
+            || rules.filter(rule => rule?.enabled === true && rule.prefix === REVISION_PREFIX
+              && typeof rule.id === 'string' && rule.id.length > 0
+              && rule.condition?.type === 'Indefinite' && Object.keys(rule.condition).length === 1).length !== 1) throw INVALID;
+          return true;
+        });
+      } catch { throw failure(INVALID); }
+    };
+  } catch { throw failure(INVALID); }
+}
+
+/** Immutable revision slots have exactly one commit point per transition. The
+ * runtime must independently verify provider retention on the exact prefix. */
+function createLockedR2Journal({ bucket, accountId, base, request, history, genesisOnly }) {
+  const data = ownData(history);
+  if (Object.keys(data).sort().join(',') !== 'genesisSha256,verifyRetention,verifyTransition') throw INVALID;
+  const { genesisSha256, verifyRetention, verifyTransition } =
+    Object.fromEntries(Object.entries(data).map(([key, descriptor]) => [key, descriptor.value]));
+  checkDigest(genesisSha256);
+  if ([verifyRetention, verifyTransition].some(value => typeof value !== 'function' || types.isProxy(value))) throw INVALID;
+  const retentionScope = Object.freeze({ accountId, bucket, prefix: REVISION_PREFIX });
+  const genesisState = { schemaVersion: 2, revision: 0, consents: [] };
+  const genesisWriteId = '0'.repeat(64);
+  const genesisBytes = journalJson({
+    schemaVersion: 1, revision: 0, previousSha256: null, state: genesisState, writeId: genesisWriteId,
+  });
+  let cached;
+  const verifyLock = async () => {
+    if (await verifyRetention(retentionScope) !== true) throw INVALID;
+  };
+  function remember(tip) {
+    if (!cached || tip.envelope.revision > cached.envelope.revision) cached = tip;
+    else if (tip.envelope.revision === cached.envelope.revision && tip.sha !== cached.sha) throw INVALID;
+  }
+  async function readSlot(revision) {
+    return request(base + '/' + revisionKey(revision), { method: 'GET' }, async (response, checkDeadline) => {
+      if (response?.status === 404) return null;
+      const length = contentLength(response);
+      contentEtag(response);
+      const bytes = await readJournalResponse(response, checkDeadline, length, length);
+      const sha = sha256(bytes);
+      const envelope = parseJournalJson(bytes);
+      if (Object.keys(envelope).sort().join(',') !== 'previousSha256,revision,schemaVersion,state,writeId'
+        || envelope.schemaVersion !== 1 || envelope.revision !== revision
+        || typeof envelope.writeId !== 'string' || !HEX64.test(envelope.writeId)
+        || Object.keys(envelope.state ?? {}).sort().join(',') !== 'consents,revision,schemaVersion'
+        || envelope.state.schemaVersion !== 2 || envelope.state.revision !== revision || !Array.isArray(envelope.state.consents)
+        || (revision === 0 ? envelope.previousSha256 !== null
+          : (typeof envelope.previousSha256 !== 'string' || !HEX64.test(envelope.previousSha256)))
+        || response.headers.get('content-type') !== 'application/json'
+        || response.headers.get('x-amz-meta-nelyon-content-sha256') !== sha
+        || response.headers.get('x-amz-meta-nelyon-write-id') !== envelope.writeId) throw INVALID;
+      return { envelope, bytes, sha };
+    });
+  }
+  async function countRevisions() {
+    let count = 0;
+    let continuation;
+    const tokens = new Set();
+    do {
+      const url = new URL(base);
+      url.search = new URLSearchParams({ 'list-type': '2', prefix: REVISION_PREFIX,
+        'max-keys': String(JOURNAL_LIST_PAGE_SIZE), 'encoding-type': 'url',
+        ...(continuation ? { 'continuation-token': continuation } : {}) }).toString();
+      const page = await request(url.href, { method: 'GET' }, async (response, checkDeadline) => {
+        if (response?.status !== 200 || !/^(?:application|text)\/xml(?:;.*)?$/iu.test(response.headers.get('content-type') ?? '')) throw INVALID;
+        return journalListPage(await readJournalResponse(response, checkDeadline, 128 * 1024), bucket);
+      });
+      if (page.continuation !== continuation) throw INVALID;
+      for (const key of page.keys) {
+        if (count >= MAX_JOURNAL_REVISIONS || key !== revisionKey(count)) throw INVALID;
+        count += 1;
+      }
+      continuation = page.next;
+      if (continuation) {
+        if (tokens.has(continuation)) throw INVALID;
+        tokens.add(continuation);
+      }
+    } while (continuation);
+    return count;
+  }
+
+  async function loadTip() {
+    await verifyLock();
+    const count = await countRevisions();
+    const known = cached;
+    if (count === 0 || (known && count <= known.envelope.revision)) throw INVALID;
+    let tip;
+    if (known) {
+      tip = await readSlot(known.envelope.revision);
+      if (!tip || tip.sha !== known.sha) throw INVALID;
+    } else {
+      tip = await readSlot(0);
+      if (!tip || tip.sha !== genesisSha256 || !tip.bytes.equals(genesisBytes)) throw INVALID;
+    }
+    for (let revision = tip.envelope.revision + 1; revision < count; revision += 1) {
+      const next = await readSlot(revision);
+      if (!next || next.envelope.previousSha256 !== tip.sha
+        || verifyTransition(structuredClone(tip.envelope.state), structuredClone(next.envelope.state)) !== true) throw INVALID;
+      tip = next;
+    }
+    // A concurrent read may have observed a later append. Never regress the cache.
+    if (cached && tip.envelope.revision < cached.envelope.revision) throw INVALID;
+    remember(tip);
+    return tip;
+  }
+  function snapshot(tip) {
+    const bytes = journalJson(tip.envelope.state);
+    return Object.freeze({ bytes, sha256: sha256(bytes), etag: '"' + tip.sha.slice(0, 32) + '"' });
+  }
+
+  async function writeSlot(revision, bytes, writeId) {
+    await verifyLock();
+    const status = await request(base + '/' + revisionKey(revision), { method: 'PUT', body: bytes, headers: {
+      'if-none-match': '*', 'content-type': 'application/json', 'content-length': String(bytes.length),
+      'x-amz-meta-nelyon-content-sha256': sha256(bytes), 'x-amz-meta-nelyon-write-id': writeId,
+    } }, response => response?.status).catch(() => null);
+    const conflict = status === 409 || status === 412;
+    if (status !== 200 && status !== null && !conflict && status !== 408 && status !== 429
+      && !(status >= 500 && status <= 599)) throw INVALID;
+    return conflict;
+  }
+
+  if (genesisOnly) {
+    return async function initializeGenesis() {
+      try {
+        if (arguments.length !== 0 || bucket !== B2_JOURNAL_BUCKET || sha256(genesisBytes) !== genesisSha256) throw INVALID;
+        await verifyLock();
+        const count = await countRevisions();
+        if (count > 1) throw INVALID;
+        const prior = await readSlot(0);
+        if (prior ? !prior.bytes.equals(genesisBytes) : count !== 0) throw INVALID;
+        if (!prior) await writeSlot(0, genesisBytes, genesisWriteId);
+
+        await verifyLock();
+        if (await countRevisions() !== 1) throw INVALID;
+        const observed = await readSlot(0);
+        if (!observed || !observed.bytes.equals(genesisBytes) || observed.sha !== genesisSha256) throw INVALID;
+        return Object.freeze({ bucket, key: revisionKey(0), sha256: observed.sha, revision: 0 });
+      } catch { throw failure(INVALID); }
+    };
+  }
+  return Object.freeze({
+    async readHead() {
+      try { return snapshot(await loadTip()); } catch { throw failure(INVALID); }
+    },
+    async compareAndSwap(expectedEtag, value) {
+      try {
+        if (typeof expectedEtag !== 'string' || !/^"[0-9a-f]{32}"$/u.test(expectedEtag)) throw INVALID;
+        const state = parseJournalJson(copyBytes(value));
+        const tip = await loadTip();
+        if (expectedEtag !== snapshot(tip).etag) return null;
+        const revision = tip.envelope.revision + 1;
+        if (state.revision !== revision || revision >= MAX_JOURNAL_REVISIONS
+          || verifyTransition(structuredClone(tip.envelope.state), structuredClone(state)) !== true) throw INVALID;
+        const writeId = randomBytes(32).toString('hex');
+        const bytes = journalJson({ schemaVersion: 1, revision, previousSha256: tip.sha, state, writeId });
+        if (bytes.length > MAX_BYTES) throw INVALID;
+        const conflict = await writeSlot(revision, bytes, writeId);
+        const observed = await readSlot(revision);
+        if (!observed || observed.envelope.previousSha256 !== tip.sha
+          || verifyTransition(structuredClone(tip.envelope.state), structuredClone(observed.envelope.state)) !== true) throw INVALID;
+        if (!observed.bytes.equals(bytes)) {
+          if (conflict) {
+            remember(observed);
+            return null;
+          }
+          throw INVALID;
+        }
+        remember(observed);
+        return snapshot(observed);
+      } catch { throw failure(INVALID); }
+    },
+  });
+}
+
+function createR2B2ReleaseJournal(options, genesisOnly) {
+  try {
+    const values = Object.fromEntries(Object.entries(ownData(options)).map(([key, descriptor]) => [key, descriptor.value]));
+    const { lockedHistory, ...transportOptions } = values;
+    const { accountId, bucket, accessKeyId, secretAccessKey, fetch: transport, timeoutMs } = configuration(transportOptions);
+    const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto', retries: 0 });
+    const base = `https://${accountId}.r2.cloudflarestorage.com/${bucket}`;
+    function request(url, { method, headers = {}, body }, accept) {
+      return boundedJournalRequest(timeoutMs, async (signal, checkDeadline) => {
+        const signed = await signer.sign(url, { method, headers: { 'accept-encoding': 'identity', ...headers },
+          body, signal, redirect: 'error', credentials: 'omit', aws: { allHeaders: true } });
+        checkDeadline();
+        return transport(signed);
+      }, accept);
+    }
+    return createLockedR2Journal({ bucket, accountId, base, request, history: lockedHistory, genesisOnly });
+  } catch {
+    throw failure(INVALID);
+  }
+}
+
+/** Revision-zero initialization is separate from the release store capability. */
+export function createR2B2JournalGenesisInitializer(options) {
+  return createR2B2ReleaseJournal(options, true);
+}
+
+/** Project-scoped conditional journal head, separate from immutable authority objects. */
+export function createR2B2ReleaseJournalStore(options) {
+  return createR2B2ReleaseJournal(options, false);
 }
 
 /** Protected read-only credential probe. It signs exactly one S3 HeadBucket
@@ -344,6 +704,12 @@ export function createR2PrivateAuthorityProvider(options) {
   } catch (reason) { throw failure(reason); }
 }
 
+/** Accept only an exact readback receipt issued by this publisher instance. */
+export function hasVerifiedR2Publication(publish, receipt, digest, length) {
+  return typeof publish === 'function' && verifiedPublications.get(receipt) === publish
+    && receipt.sha256 === digest && receipt.byteLength === length;
+}
+
 /** Create-only R2 publisher for a reviewed, content-addressed authority object.
  *
  * Publication is deliberately narrower than the read provider: one signed PUT
@@ -362,7 +728,7 @@ export function createR2PrivateAuthorityPublisher(options) {
     const verifyDetailed = detailedR2Readers.get(verifier);
     if (typeof verifyDetailed !== 'function') throw INVALID;
 
-    return Object.freeze({ async publishBySha256(digest, value) {
+    const publisher = Object.freeze({ async publishBySha256(digest, value) {
       let timer;
       let diagnostic = Object.freeze({ phase: 'PUT_PREPARATION' });
       const abort = new AbortController();
@@ -467,7 +833,7 @@ export function createR2PrivateAuthorityPublisher(options) {
         const { bytes: observed, etag } = verified;
         diagnostic = Object.freeze({ phase: 'READBACK_BYTES' });
         if (observed.length !== bytes.length || !observed.equals(bytes)) throw INVALID;
-        return Object.freeze({
+        const receipt = Object.freeze({
           schemaVersion: 1,
           result: disposition,
           sha256: digest,
@@ -476,6 +842,8 @@ export function createR2PrivateAuthorityPublisher(options) {
           etag,
           readback: 'HEAD_GET_EXACT',
         });
+        verifiedPublications.set(receipt, publisher.publishBySha256);
+        return receipt;
       } catch {
         throw publisherFailure(diagnostic);
       } finally {
@@ -483,6 +851,7 @@ export function createR2PrivateAuthorityPublisher(options) {
         abort.abort();
       }
     } });
+    return publisher;
   } catch {
     throw publisherFailure();
   }

@@ -2,7 +2,7 @@ import { syntheticVaultEdgeParity } from './fixtures/nelyonB2SyntheticVaultEdgeP
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -34,6 +34,13 @@ import {
 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
 import * as privateCli from '../scripts/nelyon-private-authority-cli.mjs';
 import {
+  B2_AUTHORITY_INTEGRATION_BASE_SHA,
+  computeB2ReleaseMaterialScope,
+  createB2AuthorityIssuanceGithubObserver,
+  createB2ReleaseConsentControl,
+  validateB2JournalTransition,
+} from '../scripts/nelyon-private-authority-issuer.mjs';
+import {
   bootstrapPrivateAuthorityRuntime,
   createPrivateAuthorityRuntime,
   loadProtectedB2RecoveryRuntime,
@@ -42,6 +49,7 @@ import { buildPrivateRuntimeClosure } from '../scripts/nelyon-private-runtime-cl
 import {
   B2_ADVISOR_AUTHORIZATION_CONTRACT_SHA256,
   B2_ADVISOR_CHANGED_OBJECT_IDENTITIES,
+  B2_AUTHORITY_EDGE_FUNCTION_SCOPE,
   computeB2AdvisorAuthorizations,
 } from '../scripts/nelyon-b2-authority-preparation.mjs';
 import {
@@ -60,6 +68,8 @@ import {
   advisorExceptionsForPhase,
   buildProductionBaselineDigests,
   captureProductionSnapshot,
+  createB2ReleaseEvidenceRenewal,
+  normalizeB2AuthorityFunctionInventory,
   RPC_SECURITY_ATTESTATION_SQL,
   validateB2InstalledB1State,
   validateB2RpcSecurityAttestations,
@@ -84,7 +94,8 @@ const SECRET = 'PRIVATE_B2_E2E_SECRET_MARKER';
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const migrationPoolerConfig=()=>{const ref='aewwdlvbwpczqyvkwvvj',host='aws-0-us-east-1.pooler.supabase.com',connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${host}:6543/postgres`;return [{identifier:'primary-fixture',database_type:'PRIMARY',is_using_scram_auth:true,db_user:`postgres.${ref}`,db_host:host,db_port:6543,db_name:'postgres',connection_string:connection,connectionString:connection,default_pool_size:15,max_client_conn:200,pool_mode:'transaction'}];};
 const gitBlob = bytes => createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`, 'utf8')).update(bytes).digest('hex');
-const gitBytes = relativePath => Buffer.from(execFileSync('git', ['show', `HEAD:${relativePath}`], {
+const historicalB2Sha = 'a4e7752ac0a191f97ac8228c9621fff5659f6a67';
+const gitBytes = relativePath => Buffer.from(execFileSync('git', ['show', `${historicalB2Sha}:${relativePath}`], {
   cwd: ROOT, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024,
 }));
 
@@ -494,7 +505,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   const root = mkdtempSync(join(tmpdir(), 'nelyon-b2-runtime-e2e-'));
   const approvedRoot = join(root, 'approved-tree');
   mkdirSync(approvedRoot);
-  const fixtureDescriptor = JSON.parse(readFileSync(new URL('../.github/nelyon-web-control-centers-b2-release-descriptor.json',import.meta.url)));
+  const fixtureDescriptor = JSON.parse(gitBytes('.github/nelyon-web-control-centers-b2-release-descriptor.json'));
   const fixturePaths = ['supabase/config.toml',fixtureDescriptor.contract.productive_changes.at(-1).path,
     ...fixtureDescriptor.contract.functions.map(item=>'supabase/functions/'+item.name+'/index.ts')];
   for(const relativePath of fixturePaths) {
@@ -539,9 +550,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   manifest.compiler.sha256 = runtimeClosure.files.find(item => item.path === manifest.compiler.path).sha256;
   manifest.compiler.snapshot_adapter_sha256 = runtimeClosure.files
     .find(item => item.path === manifest.compiler.snapshot_adapter_path).sha256;
-  const descriptorTemplate = JSON.parse(readFileSync(
-    new URL('../.github/nelyon-web-control-centers-b2-release-descriptor.json', import.meta.url),
-  ));
+  const descriptorTemplate = fixtureDescriptor;
   const contract = structuredClone(descriptorTemplate.contract);
   contract.state = 'approved';
   contract.release_ready = true;
@@ -1661,4 +1670,427 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   assert.equal(recoveryCalls.some(call => JSON.stringify(call).includes(SECRET)), false);
   assert.ok(calls.some(call => call.method === 'HEAD'));
   assert.ok(calls.some(call => call.method === 'GET'));
+});
+
+test('persistent Edge executor recovers the ordered reviewed function under the original consent', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-06T12:00:00Z') });
+  const repo = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
+  const workflowPath = '.github/workflows/nelyon-production-release.yml';
+  const projectRef = 'aewwdlvbwpczqyvkwvvj';
+  const reviewedSourceSha = '1'.repeat(40);
+  const reviewedSourceTreeSha = '2'.repeat(40);
+  const scheduler = 'process-scheduled-publications';
+  const functions = B2_AUTHORITY_EDGE_FUNCTION_SCOPE.map(({ name, verifyJwt }) => ({
+    name, verify_jwt: verifyJwt, source_sha256: sha256('source:' + name), config_sha256: sha256('config:' + name),
+  }));
+  const migrationPath = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
+  const migration = { path: migrationPath, status: 'A', blob: gitBlob(Buffer.from('select 1;')),
+    sha256: sha256('select 1;'), byte_length: 9 };
+  const manifest = { schemaVersion: 1, migration, functions,
+    cron: { name: 'process-scheduled-publications-b2', schedule: '* * * * *',
+      command: 'select public.wake_scheduled_publications_b2_v1()' } };
+  const materialInput = { repository: repo, workflowPath, environment: 'production', projectRef,
+    reviewedSourceSha, reviewedSourceTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA,
+    baselineSha: '3'.repeat(40), publicContractSha256: '4'.repeat(64), manifestSha256: sha256(canonicalJson(manifest)),
+    policySha256: '6'.repeat(64), runtimeClosureSha256: '7'.repeat(64) };
+  const material = { ...computeB2ReleaseMaterialScope(materialInput), manifest };
+  const { releaseId } = material;
+  const reviewer = { login: 'andressan101989', id: 1234567 };
+  const dispatcherId = '9910';
+  const environment = { name: 'nelyon-release-owner-consent', id: 9911 };
+  const reviewResponses = new Map([
+    ['', { owner: reviewer }],
+    ['/environments/' + environment.name, { ...environment, can_admins_bypass: false,
+      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+      protection_rules: [{ type: 'required_reviewers', prevent_self_review: true, reviewers: [{ type: 'User', reviewer }] }] }],
+    ['/environments/' + environment.name + '/deployment-branch-policies',
+      { total_count: 1, branch_policies: [{ name: 'main', type: 'branch' }] }],
+    ['/git/commits/' + reviewedSourceSha, { sha: reviewedSourceSha, tree: { sha: reviewedSourceTreeSha } }],
+    ['/git/ref/heads/main', { ref: 'refs/heads/main', object: { type: 'commit', sha: reviewedSourceSha } }],
+  ]);
+  for (const [reviewRun, decision] of [['9912', 'approve'], ['9913', 'revoke']]) {
+    const completed = { status: 'completed', conclusion: 'success', head_sha: reviewedSourceSha, run_attempt: 1 };
+    const route = '/actions/runs/' + reviewRun;
+    reviewResponses.set(route, { ...completed, id: Number(reviewRun), event: 'workflow_dispatch', head_branch: 'main',
+      path: workflowPath, repository: { full_name: repo }, actor: { id: Number(dispatcherId) },
+      triggering_actor: { id: Number(dispatcherId) }, display_title: 'Nelyon B2 consent | ' + decision + ' | ' + releaseId,
+      updated_at: '2026-12-06T10:00:00Z' });
+    reviewResponses.set(route + '/attempts/1/jobs', { total_count: 1, jobs: [
+      { ...completed, id: 9920, run_id: Number(reviewRun), name: 'Record persistent B2 owner consent' },
+    ] });
+    reviewResponses.set(route + '/approvals', [{ user: reviewer, state: 'approved', environments: [environment],
+      comment: 'NELYON_RELEASE_V2_' + decision.toUpperCase() + ' ' + releaseId }]);
+  }
+  const observer = createB2AuthorityIssuanceGithubObserver({ repository: repo, workflowPath,
+    apiOrigin: 'https://api.github.com', githubToken: 'synthetic-only', fetchImpl: async (url, init) => {
+      assert.equal(init.method, 'GET');
+      const response = reviewResponses.get(new URL(url).pathname.slice(('/repos/' + repo).length));
+      return response === undefined ? new Response(null, { status: 404 }) : Response.json(response);
+    } });
+  const authenticate = (runId, decision) => observer.authenticatePersistentOwnerDecision({
+    materialInput, runId, environmentId: String(environment.id), decision, dispatcherId,
+  });
+  const approval = await authenticate('9912', 'approve');
+  const revoke = await authenticate('9913', 'revoke');
+  const baselineRows = functions.filter(({ name }) => name !== scheduler).map(({ name, verify_jwt }) => ({
+    slug: name, version: 4, verify_jwt, status: 'ACTIVE', ezbr_sha256: sha256('before:' + name),
+  }));
+  for (let index = 0; index < 27; index++) {
+    const slug = 'fixture-collateral-' + index;
+    baselineRows.push({ slug, version: 2, verify_jwt: true, status: 'ACTIVE', ezbr_sha256: sha256(slug) });
+  }
+  const functionPrestate = normalizeB2AuthorityFunctionInventory(baselineRows);
+  const migrationPrestate = { ledgerSha256: '8'.repeat(64),
+    cron: { schema_version: 1, complete: true, count: 0, items: [] }, historicalAdvisorItems: [] };
+  const successorCatalog = b2SyntheticCompleteSuccessorCatalog({ schemaVersion: 2, functionInventory: functions.map(contract => ({
+    identity: contract.name, sourceSha256: contract.source_sha256, configSha256: contract.config_sha256,
+    verifyJwt: contract.verify_jwt,
+  })) });
+  const catalogSha256 = sha256(canonicalJson(successorCatalog.records.filter(({ kind }) => kind !== 'function_inventory')));
+  const execute = privateCli.executeB2PersistentFunctionCheckpoint;
+  async function fixture({ migrate = true, loseAck = false, unresolved = false } = {}) {
+    let rows = structuredClone(baselineRows);
+    let revision = 0;
+    let applied = false;
+    const launches = [];
+    const archives = new Map();
+    const genesis = Buffer.from(canonicalJson({ schemaVersion: 2, revision: 0, consents: [] }));
+    let head = { bytes: genesis, sha256: sha256(genesis), etag: '"' + '0'.repeat(32) + '"' };
+    const store = {
+      readHead: async () => head,
+      compareAndSwap: async (etag, bytes) => {
+        if (etag !== head.etag) return null;
+        const next = Buffer.from(bytes);
+        assert.equal(validateB2JournalTransition(JSON.parse(head.bytes), JSON.parse(next)), true);
+        head = { bytes: next, sha256: sha256(next), etag: '"' + String(++revision).padStart(32, '0') + '"' };
+        return head;
+      },
+    };
+    const archive = {
+      getBySha256: async sha => {
+        if (!archives.has(sha)) throw Object.assign(new Error('fixture archive absent'),
+          { code: 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE' });
+        return Buffer.from(archives.get(sha));
+      },
+      publishBySha256: async (sha, bytes) => {
+        assert.equal(sha256(bytes), sha);
+        if (archives.has(sha)) assert.deepEqual(bytes, archives.get(sha));
+        archives.set(sha, Buffer.from(bytes));
+      },
+    };
+    const renewal = createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: reviewedSourceSha,
+      approvedTreeSha: reviewedSourceTreeSha, repository: repo, token: 'synthetic-only',
+      backupPolicy: { required_status: 'COMPLETED', require_physical: true, max_age_seconds: 86_400 },
+      fetchImpl: async (url, init) => {
+        const secret = 'c'.repeat(64);
+        if (url.pathname.endsWith('/database/backups')) return Response.json({ backups: [{ id: 'fixture',
+          inserted_at: new Date(Date.now() - 60_000).toISOString(), status: 'COMPLETED', is_physical_backup: true }] });
+        if (url.pathname.endsWith('/secrets')) return Response.json([{ name: 'CALL_DISPATCH_SECRET', value: secret }]);
+        assert.ok(url.pathname.endsWith('/database/query'));
+        const nonce = Buffer.from(JSON.parse(init.body).parameters[0], 'hex');
+        const hmac_tag = createHmac('sha256', Buffer.from(secret, 'hex')).update(nonce).digest('hex');
+        return Response.json([{ snapshot: { schema_version: 1, complete: true, hmac_tag } }], { status: 201 });
+      },
+    });
+    const control = createB2ReleaseConsentControl(store);
+    await control.record(approval);
+    const common = { material, store, archive, approval, renewal };
+    const prepare = { ...common, execution: { runId: '9930', runAttempt: 1 } };
+    await privateCli.executeB2PersistentPlanCheckpoint({ ...prepare, capturePlan: async () => ({
+      remote_migration_inventory_sha256: migrationPrestate.ledgerSha256,
+    }) });
+    await privateCli.executeB2PersistentGateCheckpoint({ ...prepare, inspectGate: async () => ({
+      environmentId: '19', policySha256: materialInput.policySha256, baselineSha: materialInput.baselineSha,
+      manifestSha256: materialInput.manifestSha256, autoDeploy: 'OFF',
+    }) });
+    await privateCli.executeB2PersistentAuthorityCheckpoint({ ...prepare, prepareAuthority: async () => ({
+      approvedSha: reviewedSourceSha, publicContractSha256: materialInput.publicContractSha256,
+      migrationPrestate, successorCatalog, functionPrestate,
+    }) });
+    if (migrate) {
+      await privateCli.executeB2PersistentMigrationsCheckpoint({ ...prepare,
+        verifyExecution: async () => ({ ...prepare.execution, releaseId }),
+        captureProgress: async () => applied ? { state: 'VERIFIED', ledgerSha256: '9'.repeat(64),
+          cron: migrationPrestate.cron, catalog: { count: 115, sha256: catalogSha256 } }
+          : { state: 'UNCHANGED', ledgerSha256: migrationPrestate.ledgerSha256, cron: migrationPrestate.cron },
+        applyMigration: async ({ dispatchApply }) => dispatchApply(() => () => { applied = true; }, { minimumValidityMs: 125_000 }),
+      });
+    }
+    function options(runId = '9931') {
+      const execution = { runId, runAttempt: 1 };
+      return { ...common, execution, verifyExecution: async () => ({ ...execution, releaseId }),
+        verifyPrerequisites: async ({ authority, migrations }) => {
+          assert.deepEqual(authority.functionPrestate, functionPrestate);
+          assert.equal(migrations.stage, 'migrations');
+          assert.equal(migrations.status, 'VERIFIED');
+        },
+        verifyFunction: async contract => {
+          assert.deepEqual(contract, functions.find(item => item.name === contract.name));
+        },
+        readRows: async () => structuredClone(rows),
+        readback: async ({ inventoryRow, expectedVersion }) => {
+          assert.equal(inventoryRow.version, expectedVersion);
+          const contract = functions.find(item => item.name === inventoryRow.slug);
+          return { name: contract.name, version: expectedVersion, verifyJwt: contract.verify_jwt,
+            sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256 };
+        },
+        prepareLaunch: ({ name, verify_jwt }) => {
+          assert.ok(functions.some(item => item.name === name));
+          return async () => {
+            launches.push(name);
+            if (!unresolved) {
+              const current = rows.find(row => row.slug === name);
+              const next = { slug: name, version: (current?.version ?? 0) + 1, verify_jwt,
+                status: 'ACTIVE', ezbr_sha256: sha256('deployed:' + name) };
+              rows = [...rows.filter(row => row.slug !== name), next];
+            }
+            if ((loseAck && launches.length === 1) || unresolved) throw new Error('lost Edge acknowledgement');
+            return { exitCode: 0 };
+          };
+        },
+      };
+    }
+    return { options, launches, archives, revoke: () => control.record(revoke),
+      consent: () => JSON.parse(head.bytes).consents[0] };
+  }
+  await t.test('Edge cannot stage before the migration or with an unauthenticated run', async () => {
+    const noMigration = await fixture({ migrate: false });
+    await assert.rejects(execute(noMigration.options()));
+    assert.equal(noMigration.consent().checkpoints.at(-1).stage, 'authority');
+    assert.deepEqual(noMigration.launches, []);
+    const ready = await fixture();
+    const options = ready.options();
+    await assert.rejects(execute({ ...options, verifyExecution: async () => ({
+      ...options.execution, releaseId, runAttempt: 2,
+    }) }));
+    assert.equal(ready.consent().checkpoints.at(-1).stage, 'migrations');
+    assert.deepEqual(ready.launches, []);
+  });
+  await t.test('lost acknowledgment recovers exact provider evidence before allowing the next slug', async () => {
+    const ready = await fixture({ loseAck: true });
+    await assert.rejects(execute(ready.options()), /lost Edge acknowledgement/u);
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
+    await execute({ ...ready.options('9932'), prepareLaunch: () => assert.fail('recovery tried to deploy again') });
+    const verified = ready.consent().checkpoints.at(-1);
+    assert.equal(verified.stage, 'function:ai-handoff');
+    assert.equal(verified.status, 'VERIFIED');
+    assert.match(verified.providerReceiptSha256, /^[a-f0-9]{64}$/u);
+    const receipt = ready.archives.get(verified.providerReceiptSha256);
+    assert.equal(sha256(receipt), verified.providerReceiptSha256);
+    assert.match(receipt.toString(), new RegExp(sha256('deployed:ai-handoff'), 'u'));
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    ready.archives.set(verified.providerReceiptSha256, Buffer.from('{}'));
+    await assert.rejects(execute(ready.options('9933')));
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    ready.archives.set(verified.providerReceiptSha256, receipt);
+    await execute(ready.options('9934'));
+    assert.deepEqual(ready.launches, ['ai-handoff', 'cleanup-stale-media-uploads']);
+    assert.equal(ready.consent().checkpoints.at(-1).stage, 'function:cleanup-stale-media-uploads');
+    assert.equal(ready.consent().checkpoints.at(-1).status, 'VERIFIED');
+  });
+  await t.test('a source check or a revocation during preparation prevents launch', async () => {
+    const changedSource = await fixture();
+    await assert.rejects(execute({ ...changedSource.options(), verifyFunction: async () => {
+      throw new Error('reviewed config differs');
+    } }), /reviewed config differs/u);
+    assert.deepEqual(changedSource.launches, []);
+    const revocable = await fixture();
+    const options = revocable.options();
+    await assert.rejects(execute({ ...options, prepareLaunch: async contract => {
+      await revocable.revoke();
+      return options.prepareLaunch(contract);
+    } }));
+    assert.equal(revocable.consent().status, 'REVOKED');
+    assert.deepEqual(revocable.launches, []);
+    const checkpoint = revocable.consent().checkpoints.at(-1);
+    if (checkpoint.stage === 'function:ai-handoff') assert.equal(checkpoint.dispatchedAt, null);
+  });
+  await t.test('an unchanged dispatched function cannot be relaunched or advance after revocation', async () => {
+    const ready = await fixture({ unresolved: true });
+    await assert.rejects(execute(ready.options()), /lost Edge acknowledgement/u);
+    const pending = ready.consent().checkpoints.at(-1);
+    assert.equal(pending.status, 'PENDING');
+    assert.ok(pending.dispatchedAt);
+    await ready.revoke();
+    await execute({ ...ready.options('9932'), prepareLaunch: () => assert.fail('revoked function attempted a launch') });
+    assert.equal(ready.consent().status, 'REVOKED');
+    assert.deepEqual(ready.consent().checkpoints.at(-1), pending);
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+  });
+  const terminal = privateCli.executeB2PersistentTerminalCheckpoint;
+  async function completeFunctions() {
+    const ready = await fixture();
+    for (const contract of functions) {
+      const { checkpoint } = await execute(ready.options());
+      assert.equal(checkpoint.stage, 'function:' + contract.name);
+      assert.equal(checkpoint.status, 'VERIFIED');
+    }
+    assert.equal((await execute(ready.options())).complete, true);
+    return ready;
+  }
+  const postcheck = { result: 'POSTCHECK_VERIFIED', marker: 'synthetic only' };
+  await t.test('terminal stages resume pending evidence and refuse missing or divergent receipts', async () => {
+    const ready = await completeFunctions();
+    const terminalRun = (stage, run, observe) => terminal({ ...ready.options(run), stage, observe });
+    await assert.rejects(terminalRun('baseline', '9940', () => assert.fail('missing postcheck receipt')));
+    const pending = await terminalRun('postcheck', '9941', async ({ binding, lastMutationAt, runIds }) => {
+      assert.equal(binding.releaseId, releaseId);
+      assert.equal(binding.functionReceiptSha256s.length, functions.length);
+      assert.equal(lastMutationAt, ready.consent().checkpoints.at(-2).verifiedAt);
+      assert.ok(runIds.includes('9930') && runIds.includes('9931') && runIds.includes('9941'));
+      return null;
+    });
+    assert.equal(pending.result, 'PENDING_EVIDENCE');
+    const verified = await terminalRun('postcheck', '9942', async () => postcheck);
+    assert.equal(verified.checkpoint.intentId, pending.checkpoint.intentId);
+    const key = verified.checkpoint.providerReceiptSha256;
+    const saved = ready.archives.get(key);
+    ready.archives.set(key, Buffer.from('{}'));
+    await assert.rejects(terminalRun('baseline', '9943', () => assert.fail('divergent postcheck receipt')));
+    ready.archives.set(key, saved);
+    const beforePreview = ready.consent();
+    const preview = await terminal({ ...ready.options('9944'), stage: 'baseline', preview: true, observe: async () => null });
+    assert.equal(preview.result, 'PENDING_EVIDENCE');
+    assert.deepEqual(ready.consent(), beforePreview, 'a policy proposal cannot record a dispatch');
+    await assert.rejects(terminal({ ...ready.options('9944'), stage: 'baseline', requireDispatched: true,
+      observe: () => assert.fail('a successor without a fenced dispatch cannot complete baseline') }));
+    const baseline = await terminalRun('baseline', '9944', async ({ terminal: prior }) => {
+      assert.equal(prior.postcheck.receiptSha256, key);
+      return { result: 'BASELINE_VERIFIED', marker: 'disposable baseline' };
+    });
+    assert.equal(baseline.result, 'BASELINE_VERIFIED');
+    assert.equal(ready.consent().status, 'OPEN');
+    await assert.rejects(terminalRun('final-plan', '9945', async () => ({ result: 'DRIFT' })));
+    assert.equal(ready.consent().status, 'OPEN');
+    const close = await terminalRun('final-plan', '9946', async () => ({ result: 'NO_PRODUCTIVE_CHANGES' }));
+    assert.equal(close.result, 'NO_PRODUCTIVE_CHANGES');
+    assert.equal(ready.consent().status, 'COMPLETED');
+    await terminalRun('final-plan', '9947', () => assert.fail('closed release was observed again'));
+    assert.deepEqual(ready.launches, functions.map(item => item.name));
+  });
+  const baselinePull = {
+    approvedSha: reviewedSourceSha, expectedHeadSha: 'f'.repeat(40), policySha256: 'e'.repeat(64),
+    authorId: dispatcherId, ownerId: String(reviewer.id), pullRequestNumber: '203',
+    checkWorkflowRunId: '9900', checkRunId: '9901',
+  };
+
+  await t.test('owner baseline stamps the exact proposal before launch and recovers a lost merge response', async () => {
+    const ready = await completeFunctions();
+    const stage = (name, run, extra) => terminal({ ...ready.options(run), stage: name, ...extra });
+    const postcheckReceipt = await stage('postcheck', '9970', { observe: async () => postcheck });
+    let merges = 0;
+    let launched = false;
+    const launch = async verifyDispatch => {
+      const stamp = ready.consent().checkpoints.at(-1);
+      assert.equal(stamp.stage, 'baseline');
+      assert.equal(stamp.status, 'PENDING');
+      assert.ok(stamp.dispatchedAt);
+      const descriptor = JSON.parse(ready.archives.get(stamp.expectedPostStateSha256))['baseline-dispatch'];
+      assert.deepEqual(descriptor.pullRequest, baselinePull);
+      assert.equal(descriptor.binding.previous.postcheck, postcheckReceipt.checkpoint.providerReceiptSha256);
+      await assert.rejects(verifyDispatch({ ...baselinePull, ownerId: '98765' }));
+      await verifyDispatch({ ...baselinePull, checkRunId: '9902' });
+      launched = true;
+      merges += 1;
+      throw new Error('lost merge response');
+    };
+    await assert.rejects(stage('baseline', '9971', {
+      observe: async () => null, prepareBaselineMerge: async () => ({ pullRequest: baselinePull, launch }),
+    }), /lost merge response/u);
+    const stamped = ready.consent().checkpoints.at(-1);
+    assert.ok(launched && stamped.dispatchedAt);
+    assert.equal(ready.consent().status, 'OPEN');
+    await assert.rejects(stage('final-plan', '9972', {
+      requireDispatched: true, observe: () => assert.fail('baseline receipt still pending'),
+    }));
+    const resumed = await stage('baseline', '9973', {
+      observe: () => assert.fail('a dispatched launch must not prepare a different proposal'),
+      prepareBaselineMerge: () => assert.fail('a dispatched launch must not submit another merge'),
+    });
+    assert.equal(resumed.result, 'BASELINE_RECONCILIATION_REQUIRED');
+    const observe = async ({ baselineDispatch, baselineDispatchedAt }) => {
+      assert.deepEqual(baselineDispatch, baselinePull);
+      assert.equal(baselineDispatchedAt, stamped.dispatchedAt);
+      return { result: 'BASELINE_VERIFIED', marker: 'synthetic merged policy' };
+    };
+    const descriptor = ready.archives.get(stamped.expectedPostStateSha256);
+    ready.archives.set(stamped.expectedPostStateSha256, Buffer.from('{}'));
+    await assert.rejects(stage('baseline', '9974', {
+      requireDispatched: true, readOnlyBaseline: true,
+      observe: () => assert.fail('an altered dispatch must not reach provider readback'),
+    }));
+    ready.archives.set(stamped.expectedPostStateSha256, descriptor);
+    t.mock.timers.tick(2 * 60 * 60 * 1000 + 1);
+    const readback = await stage('baseline', '9975', { requireDispatched: true, readOnlyBaseline: true, observe });
+    assert.equal(readback.result, 'BASELINE_VERIFIED');
+    assert.equal(readback.consentStatus, 'OPEN');
+    assert.deepEqual(ready.consent().checkpoints.at(-1), stamped, 'pre-pin recovery is read-only');
+    const completed = await stage('baseline', '9976', { requireDispatched: true, observe });
+    assert.equal(completed.checkpoint.intentId, stamped.intentId);
+    assert.equal(completed.checkpoint.fence, stamped.fence);
+    assert.equal(completed.result, 'BASELINE_VERIFIED');
+    assert.equal((await stage('final-plan', '9977', { requireDispatched: true,
+      observe: async () => ({ result: 'NO_PRODUCTIVE_CHANGES' }),
+    })).result, 'NO_PRODUCTIVE_CHANGES');
+    assert.equal(ready.consent().status, 'COMPLETED');
+    assert.equal(merges, 1);
+  });
+
+  await t.test('owner baseline fails closed on journal loss and revocation before the provider call', async () => {
+    const ready = await completeFunctions();
+    await terminal({ ...ready.options('9980'), stage: 'postcheck', observe: async () => postcheck });
+    const options = ready.options('9981');
+    const original = options.store.compareAndSwap;
+    const rejectStamp = {
+      ...options.store,
+      async compareAndSwap(etag, bytes) {
+        const checkpoint = JSON.parse(bytes).consents[0].checkpoints.at(-1);
+        if (checkpoint.stage === 'baseline' && checkpoint.dispatchedAt) throw new Error('journal blocked');
+        return original(etag, bytes);
+      },
+    };
+    const attempt = (overrides, launch) => terminal({ ...options, ...overrides, stage: 'baseline',
+      observe: async () => null, prepareBaselineMerge: async () => ({ pullRequest: baselinePull, launch }),
+    });
+    await assert.rejects(attempt({ store: rejectStamp }, () => assert.fail('journal blocked before launch')), /journal blocked/u);
+    assert.equal(ready.consent().checkpoints.at(-1).dispatchedAt, null);
+    await assert.rejects(attempt(ready.options('9982'), async verifyDispatch => {
+      await ready.revoke();
+      await verifyDispatch(baselinePull);
+      assert.fail('revocation was ignored');
+    }));
+    const stamp = ready.consent().checkpoints.at(-1);
+    assert.ok(stamp.dispatchedAt, 'a claimed but unconfirmed effect remains pending and never replays');
+    assert.equal(stamp.status, 'PENDING');
+    assert.equal(ready.consent().status, 'REVOKED');
+    await assert.rejects(attempt(ready.options('9983'), () => assert.fail('revoked release was replayed')));
+  });
+
+  await t.test('revocation allows the same postcheck read but no new checkpoint or baseline promotion', async () => {
+    const ready = await completeFunctions();
+    await ready.revoke();
+    const before = ready.archives.size;
+    const audit = await terminal({ ...ready.options('9950'), stage: 'postcheck', observe: async () => postcheck });
+    assert.equal(audit.result, 'REVOKED');
+    assert.equal(audit.observation, 'POSTCHECK_VERIFIED');
+    assert.equal(ready.archives.size, before);
+    assert.match(ready.consent().checkpoints.at(-1).stage, /^function:/u);
+    await assert.rejects(terminal({ ...ready.options('9951'), stage: 'baseline',
+      observe: () => assert.fail('revoked baseline was attempted') }));
+  });
+  await t.test('terminal evidence expiring during observation cannot finalize the stage', async () => {
+    const ready = await completeFunctions();
+    const before = ready.archives.size;
+    await assert.rejects(terminal({ ...ready.options('9960'), stage: 'postcheck',
+      observe: async () => {
+        t.mock.timers.tick(2 * 60 * 60 * 1000 + 1);
+        return postcheck;
+      } }));
+    assert.equal(ready.consent().checkpoints.at(-1).status, 'PENDING');
+    assert.equal(ready.archives.size, before);
+    const recovered = await terminal({ ...ready.options('9961'), stage: 'postcheck', observe: async () => postcheck });
+    assert.equal(recovered.result, 'POSTCHECK_VERIFIED');
+    assert.equal(ready.launches.length, functions.length);
+  });
 });

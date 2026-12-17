@@ -7,7 +7,11 @@ import { assertB2IntegratedSource } from './nelyon-production-release.mjs';
 import {
   B2_ADVISOR_AUTHORIZATION_CONTRACT_SHA256,
   B2_ADVISOR_CHANGED_OBJECT_IDENTITIES,
+  B2_ADVISOR_CHANGED_OBJECT_IDENTITIES_V2,
+  B2_AUTHORITY_FUNCTION_SCOPE,
+  B2_AUTHORITY_FUNCTION_SCOPE_V2,
   B2_AUTHORITY_RELATION_SCOPE,
+  B2_AUTHORITY_RELATION_SCOPE_V2,
   verifyB2AdvisorAuthorizationClaims,
 } from './nelyon-b2-authority-preparation.mjs';
 
@@ -29,6 +33,8 @@ const SERVICE_FUNCTIONS = new Set([
   'publish_publication_schedule_v1',
   'fail_publication_schedule_v1',
   'reconcile_publication_schedules_v1',
+  'begin_publication_scheduler_tick_b2_v1',
+  'complete_publication_scheduler_tick_b2_v1',
 ]);
 const NO_EXECUTE_FUNCTIONS = new Set(['wake_scheduled_publications_b2_v1']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -241,10 +247,9 @@ function parseFunctions(migrationBytes) {
         definition_sha256: sha256(definition),
       };
     });
-  if (rows.length !== 31) reject();
   const identity = row => `${row.schema}.${row.name}(${row.argument_types.join(',').replaceAll(' ', '')})`;
   rows.sort((left, right) => identity(left).localeCompare(identity(right)));
-  if (new Set(rows.map(identity)).size !== 31) reject();
+  if (new Set(rows.map(identity)).size !== rows.length) reject();
   return { rows, identity, text };
 }
 
@@ -252,7 +257,9 @@ function compileDatabaseFunctions(migrationBytes, authority) {
   const { rows, identity } = parseFunctions(migrationBytes);
   const records = authority.successorCatalog.records.filter(record => record.kind === 'function');
   const aclRecords = authority.successorCatalog.records.filter(record => record.kind === 'function_acl');
-  if (records.length !== 31 || aclRecords.length !== records.length) reject();
+  const scope = authority.successorCatalog.schemaVersion === 2 ? B2_AUTHORITY_FUNCTION_SCOPE_V2 : B2_AUTHORITY_FUNCTION_SCOPE;
+  if (records.length !== scope.length || aclRecords.length !== records.length
+    || canonicalJson(rows.map(identity).sort()) !== canonicalJson([...scope].sort())) reject();
   const inherited = new Set(['public.create_photo_post_with_media', 'public.create_carousel_post',
     'public.update_my_publication_draft_v1', 'public.delete_my_publication_draft_v1', 'public.publish_my_publication_draft_v1']);
   for (const row of rows) {
@@ -278,6 +285,9 @@ function compileDatabaseRelations(migrationBytes, authority) {
   const text = migrationBytes.toString('utf8');
   const records = authority.successorCatalog.records.filter(record => record.kind === 'relation');
   const aclRecords = authority.successorCatalog.records.filter(record => record.kind === 'relation_acl');
+  const v2 = authority.successorCatalog.schemaVersion === 2;
+  const scope = v2 ? B2_AUTHORITY_RELATION_SCOPE_V2 : B2_AUTHORITY_RELATION_SCOPE;
+  const privateRelations = v2 ? [...PRIVATE_RELATIONS, 'private.publication_scheduler_ticks_b2'] : PRIVATE_RELATIONS;
   if (aclRecords.length !== records.length) reject();
   const rows = records.map(record => {
     let projection;
@@ -286,7 +296,7 @@ function compileDatabaseRelations(migrationBytes, authority) {
       || record.expectedSha256 !== sha256(record.expectedCanonicalJson)
       || record.identity !== projection.identity) reject();
     const [schema, name] = record.identity.split('.');
-    if (!schema || !name || schema === 'private' && PRIVATE_RELATIONS.includes(record.identity)
+    if (!schema || !name || schema === 'private' && privateRelations.includes(record.identity)
       && (!new RegExp(`create table private\\.${name}\\s*\\(`, 'i').test(text)
         || !new RegExp(`alter table private\\.${name} enable row level security`, 'i').test(text)
         || !new RegExp(`alter table private\\.${name} force row level security`, 'i').test(text))) reject();
@@ -296,13 +306,13 @@ function compileDatabaseRelations(migrationBytes, authority) {
     const row = { ...projection, access: security.access, acl: security.acl };
     const privateAcl = ['DELETE', 'INSERT', 'MAINTAIN', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE']
       .map(privilege_type => ({ grantee: 'postgres', privilege_type, is_grantable: false }));
-    if (PRIVATE_RELATIONS.includes(record.identity)
+    if (privateRelations.includes(record.identity)
       && (projection.owner !== 'postgres' || projection.rls !== true || projection.forceRls !== true
         || Object.values(row.access).some(Boolean)
         || compactCanonical(row.acl) !== compactCanonical(privateAcl))) reject();
     return row;
   }).sort((left, right) => left.identity.localeCompare(right.identity));
-  if (canonicalJson(rows.map(row => row.identity)) !== canonicalJson(B2_AUTHORITY_RELATION_SCOPE)) reject();
+  if (canonicalJson(rows.map(row => row.identity)) !== canonicalJson(scope)) reject();
   return rows;
 }
 
@@ -333,7 +343,8 @@ function advisorOrigin(authorityContext) {
     reviewedSourceTreeSha: contract.reviewed_source_tree_sha,
     integrationBaseSha: contract.integration_base_sha,
     migration: { path: migration.path, blob: migration.blob, sha256: migration.sha256, byteLength: migration.byte_length },
-    changedObjectIdentities: [...B2_ADVISOR_CHANGED_OBJECT_IDENTITIES],
+    changedObjectIdentities: [...(authorityContext.privateAuthority.successorCatalog.schemaVersion === 2
+      ? B2_ADVISOR_CHANGED_OBJECT_IDENTITIES_V2 : B2_ADVISOR_CHANGED_OBJECT_IDENTITIES)],
     contractSha256: contract.advisor_authorization_contract_sha256,
     verifierSha256: contract.advisor_authorization_verifier_sha256,
     testsSha256: contract.advisor_authorization_tests_sha256,

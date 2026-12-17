@@ -1,8 +1,11 @@
 import { execFile } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { isIPv4 } from 'node:net';
+import { isAbsolute } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { types } from 'node:util';
+import { B2_AUTHORITY_EDGE_FUNCTION_SCOPE } from './nelyon-b2-authority-preparation.mjs';
 import { verifyHermeticMigrationWorkspace, verifyHermeticMigrationManifest, verifyHermeticGitSource } from './nelyon-b2-hermetic-workspace.mjs';
 import { canonicalJson, canonicalB2MigrationConnectionDiagnostic, sha256Hex, verifyMigrationDryRun, executeB2ProtectedMutation, verifyB2ProtectedReleaseMutation } from './nelyon-production-release.mjs';
 import {
@@ -399,10 +402,20 @@ function primarySessionPooler(configs) {
 
 export async function runB2ExplicitConnection({ phase, projectRef, host, token, cwd, manifest, verifyContext, request, execute,
   wait = sleep, clock = Date.now, monotonicClock = performance.now.bind(performance),
-  networkReconciliationPermit, recordNetworkReconciliation = async () => {} }) {
+  networkReconciliationPermit, recordNetworkReconciliation = async () => {}, verifyMutation, dispatchApply }) {
   try {
-    const effectiveNetworkReconciliationPermit = networkReconciliationPermit
-      ?? createNetworkReconciliationPermit(phase === 'apply');
+    const guarded = verifyMutation !== undefined;
+    if (guarded && typeof verifyMutation !== 'function') fail();
+    if (dispatchApply !== undefined && (!guarded || phase !== 'apply' || typeof dispatchApply !== 'function')) fail();
+    if (networkReconciliationPermit !== undefined && !networkReconciliationPermits.has(networkReconciliationPermit)) fail();
+    // A migration dispatch authorizes role minting and the reviewed push.
+    // It does not authorize changing the provider's network bans.
+    const effectiveNetworkReconciliationPermit = guarded ? createNetworkReconciliationPermit(true)
+      : networkReconciliationPermit ?? createNetworkReconciliationPermit(phase === 'apply');
+    async function verifyMutationBoundary(boundary, minimumValidityMs) {
+      try { await verifyMutation({ boundary, minimumValidityMs }); }
+      catch { throw connectionDiagnosticError({ boundary, kind:'CONTEXT_INVALID', attempt:0 }); }
+    }
     if (projectRef !== PROJECT || host !== DIRECT_HOST
       || !['dry-run','apply'].includes(phase) || typeof cwd !== 'string' || !cwd
       || typeof token !== 'string' || !token || /[\r\n\0]/.test(token)
@@ -451,6 +464,8 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
       throw connectionDiagnosticError({ boundary:'POOLER_CONFIG', kind:'OUTPUT_INVALID', attempt:0,
         elapsedMs:poolerElapsedMs });
     }
+    if (guarded) await verifyMutationBoundary('LOGIN_ROLE',
+      NETWORK_REQUEST_TIMEOUT_MS + MIN_READINESS_TIMEOUT_MS + PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS);
     const roleRequestedAt = readClock();
     const roleStartedAt = monotonicClock();
     let role;
@@ -716,10 +731,16 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     if (finalContext?.cliVersion !== '2.120.0' || finalContext?.effectiveConfigVerified !== true) {
       throw connectionDiagnosticError({ boundary:pushBoundary, kind:'CONTEXT_INVALID', attempt:0 });
     }
-    const pushObservedAt = readClock();
-    if (roleExpiresAt - pushObservedAt < PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS) {
-      throw connectionDiagnosticError({ boundary:pushBoundary, kind:'EXPIRY_BUDGET', attempt:0 });
-    }
+    if (guarded) await verifyMutationBoundary(pushBoundary, PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS);
+    const minimumValidityMs = PUSH_TIMEOUT_MS + ROLE_EXPIRY_SAFETY_MS;
+    const verifyRoleBudget = () => {
+      const at = readClock();
+      if (roleExpiresAt - at < minimumValidityMs) {
+        throw connectionDiagnosticError({ boundary:pushBoundary, kind:'EXPIRY_BUDGET', attempt:0 });
+      }
+      return at;
+    };
+    if (dispatchApply !== undefined) verifyRoleBudget();
     const args=['db','push','--db-url',dsn,'--skip-vault','--yes'];
     if (phase === 'dry-run') args.push('--dry-run','--output-format','json');
     // Adapter MUST replace env, never merge process.env, use shell:false,
@@ -730,9 +751,17 @@ export async function runB2ExplicitConnection({ phase, projectRef, host, token, 
     let inherited;
     let executionThrew = false;
     try {
-      result = await execute({args,cwd,env:{PGPASSWORD:role.password},shell:false,timeoutMs:PUSH_TIMEOUT_MS,
-        notBeforeMs:pushObservedAt,deadlineMs:roleExpiresAt-ROLE_EXPIRY_SAFETY_MS,
-        maxBuffer:1024*1024});
+      const preparePush = () => {
+        const pushObservedAt = verifyRoleBudget();
+        return () => execute({args,cwd,env:{PGPASSWORD:role.password},shell:false,timeoutMs:PUSH_TIMEOUT_MS,
+          notBeforeMs:pushObservedAt,deadlineMs:roleExpiresAt-ROLE_EXPIRY_SAFETY_MS, maxBuffer:1024*1024});
+      };
+      if (dispatchApply === undefined) {
+        const launch = preparePush();
+        result = await launch();
+      } else {
+        result = await dispatchApply(preparePush, { minimumValidityMs });
+      }
     } catch (error) { executionThrew = true; inherited = readB2ExplicitConnectionDiagnostic(error); }
     const pushElapsedMs = boundedElapsed(pushStartedAt,monotonicClock());
     if (!executionThrew) {
@@ -965,12 +994,8 @@ export async function runB2ProtectedMigration({operation,connection,now=()=>new 
     return verifyB2ProtectedReleaseMutation({...operation,requestedAt:now()});
   };
   revalidate();
-  // The workflow's earlier protected dry-run is the sole stage allowed to
-  // reconcile a requester-scoped network ban. The apply process performs its
-  // own exact dry-run again, but both of its phases are intentionally given an
-  // already-consumed permit so one HIGH run cannot mutate provider security
-  // state twice across separate Node processes.
-  const networkReconciliationPermit = createNetworkReconciliationPermit(true);
+  // The earlier protected dry-run is the only stage allowed to reconcile a
+  // requester-scoped network ban. The guarded path below cannot remove one.
   const recordFailure=async(connectionPhase,error)=>{
     const diagnostic=readB2ExplicitConnectionDiagnostic(error);
     if(!diagnostic)return;
@@ -985,14 +1010,15 @@ export async function runB2ProtectedMigration({operation,connection,now=()=>new 
   let result;
   await executeB2ProtectedMutation({...operation,requestedAt:now(),stage:'migrations',mutate:async()=>{
     const verifyContext=async()=>{revalidate();return {cliVersion:'2.120.0',effectiveConfigVerified:true};};
+    const verifyMutation=()=>revalidate();
     try{
       await runB2HermeticConnection({...connection,phase:'dry-run',manifest:operation.manifest,verifyContext,
-        networkReconciliationPermit});
+        verifyMutation});
     }catch(error){await recordFailure('dry-run',error);throw error;}
     revalidate();
     try{
       result=await runB2HermeticConnection({...connection,manifest:operation.manifest,verifyContext,
-        networkReconciliationPermit});
+        verifyMutation});
     }catch(error){await recordFailure('apply',error);throw error;}
   }});
   return result;
@@ -1026,6 +1052,105 @@ function functionDeploymentFail() {
   const error = new Error('B2_FUNCTION_DEPLOYMENT_FAILED');
   error.code = 'B2_FUNCTION_DEPLOYMENT_FAILED';
   throw error;
+}
+
+const B2_FUNCTION_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+const B2_FUNCTION_DIGEST = /^[a-f0-9]{64}$/u;
+const B2_SCHEDULER_FUNCTION = 'process-scheduled-publications';
+const B2_FUNCTION_DEPLOY_TIMEOUT_MS = 120_000;
+const B2_FUNCTION_DEPLOY_MAX_BUFFER = 1_048_576;
+const b2FunctionPlans = new WeakSet();
+
+function approvedB2Function(name) {
+  return B2_AUTHORITY_EDGE_FUNCTION_SCOPE.find(candidate => candidate.name === name);
+}
+
+/** Prepare the existing protected CLI invocation. Only the caller holding the
+ * deployment permit may launch it; the closure can be consumed once. */
+export function prepareB2FunctionLaunch({ projectRef, binaryPath, repositoryRoot, token, name, execute }) {
+  if (projectRef !== PROJECT || !approvedB2Function(name)
+    || typeof binaryPath !== 'string' || !isAbsolute(binaryPath)
+    || typeof repositoryRoot !== 'string' || !isAbsolute(repositoryRoot)
+    || typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
+    || typeof execute !== 'function' || types.isProxy(execute)) functionDeploymentFail();
+  let launched = false;
+  return async () => {
+    if (launched) functionDeploymentFail();
+    launched = true;
+    return execute({
+      executable: binaryPath, cwd: repositoryRoot,
+      args: ['functions', 'deploy', name, '--project-ref', PROJECT, '--use-api'],
+      env: { SUPABASE_ACCESS_TOKEN: token }, shell: false,
+      timeoutMs: B2_FUNCTION_DEPLOY_TIMEOUT_MS, maxBuffer: B2_FUNCTION_DEPLOY_MAX_BUFFER,
+    });
+  };
+}
+
+function b2FunctionInventory(rows) {
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > 500) functionDeploymentFail();
+  const inventory = new Map();
+  for (const inventoryRow of rows) {
+    const { slug, status, version, verify_jwt, ezbr_sha256 } = inventoryRow ?? {};
+    if (typeof slug !== 'string' || !B2_FUNCTION_NAME.test(slug) || inventory.has(slug) || status !== 'ACTIVE'
+      || !Number.isSafeInteger(version) || version < 1 || typeof verify_jwt !== 'boolean'
+      || typeof ezbr_sha256 !== 'string' || !B2_FUNCTION_DIGEST.test(ezbr_sha256)) functionDeploymentFail();
+    inventory.set(slug, {
+      inventoryRow, identity: Object.freeze({ slug, status, version, verify_jwt, ezbr_sha256 }),
+    });
+  }
+  return inventory;
+}
+
+/** Resolve the next expected version from the archived predecessor and the
+ * reviewed Git contract, independently of any provider response. */
+export function planB2FunctionStage({ beforeRows, contract }) {
+  const { name, verify_jwt: verifyJwt, source_sha256: sourceSha256, config_sha256: configSha256 } = contract ?? {};
+  if (typeof verifyJwt !== 'boolean' || approvedB2Function(name)?.verifyJwt !== verifyJwt
+    || typeof sourceSha256 !== 'string' || !B2_FUNCTION_DIGEST.test(sourceSha256)
+    || typeof configSha256 !== 'string' || !B2_FUNCTION_DIGEST.test(configSha256)) functionDeploymentFail();
+  const inventory = b2FunctionInventory(beforeRows);
+  const before = inventory.get(name)?.identity ?? null;
+  if ((before === null) !== (name === B2_SCHEDULER_FUNCTION) || before?.version === Number.MAX_SAFE_INTEGER) {
+    functionDeploymentFail();
+  }
+  const beforeInventory = Object.freeze([...inventory.keys()].sort().map(slug => inventory.get(slug).identity));
+  const plan = Object.freeze({ name, before, beforeInventory, expectedVersion: (before?.version ?? 0) + 1,
+    verifyJwt, sourceSha256, configSha256 });
+  b2FunctionPlans.add(plan);
+  return plan;
+}
+
+/** Verify one complete inventory transition around the existing canonical
+ * source/EZBR readback. An unchanged provider read cannot authorize replay. */
+export async function reconcileB2FunctionStage({ plan, readRows, readback }) {
+  if (!b2FunctionPlans.has(plan) || [readRows, readback].some(call => typeof call !== 'function' || types.isProxy(call))) {
+    functionDeploymentFail();
+  }
+  const { name, before, beforeInventory, expectedVersion, verifyJwt, sourceSha256, configSha256 } = plan;
+  const unrelated = beforeInventory.filter(row => row.slug !== name);
+  const same = (left, right) => canonicalJson(left) === canonicalJson(right);
+  async function readTarget() {
+    const inventory = b2FunctionInventory(await readRows());
+    const target = inventory.get(name) ?? null;
+    if (inventory.size !== unrelated.length + (target === null ? 0 : 1)
+      || unrelated.some(row => !same(inventory.get(row.slug)?.identity ?? null, row))) functionDeploymentFail();
+    return target;
+  }
+  const target = await readTarget();
+  const after = target?.identity ?? null;
+  if (same(after, before)) return Object.freeze({ state: 'UNCHANGED' });
+  if (!after || after.version !== expectedVersion || after.verify_jwt !== verifyJwt
+    || after.ezbr_sha256 === before?.ezbr_sha256) functionDeploymentFail();
+
+  const observed = await readback({ inventoryRow: target.inventoryRow, expectedVersion });
+  if (!same(observed ?? null, { name, version: expectedVersion, verifyJwt, sourceSha256,
+    providerPackageSha256: after.ezbr_sha256 })) functionDeploymentFail();
+  const confirmed = await readTarget();
+  if (!confirmed || !same(confirmed.identity, after) || confirmed.inventoryRow.id !== target.inventoryRow.id) {
+    functionDeploymentFail();
+  }
+  return Object.freeze({ state: 'VERIFIED',
+    receipt: Object.freeze({ name, before, after, sourceSha256, configSha256 }) });
 }
 
 const PROOF_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
@@ -1065,10 +1190,12 @@ export async function executeB2FunctionDeploymentBatch({
   recordAttempt,
   revalidate,
   initialProof = null,
+  verifyRecoveredFunction,
 }) {
   if (!Array.isArray(manifest) || typeof manifestSha256 !== 'string'
     || (beforeRows !== undefined && !Array.isArray(beforeRows)) || typeof now !== 'function'
-    || ![verifyFunction, deploy, readRows, recordAttempt, revalidate].every(value => typeof value === 'function')) {
+    || ![verifyFunction, deploy, readRows, recordAttempt, revalidate].every(value => typeof value === 'function')
+    || (verifyRecoveredFunction !== undefined && typeof verifyRecoveredFunction !== 'function')) {
     functionDeploymentFail();
   }
   let proof;
@@ -1101,6 +1228,7 @@ export async function executeB2FunctionDeploymentBatch({
       });
     } else {
       latestRows = await readRows();
+      const previousReceiptCount = proof.receipts.length;
       proof = resumeB2FunctionDeploymentAttempt({
         proof,
         manifest,
@@ -1109,8 +1237,15 @@ export async function executeB2FunctionDeploymentBatch({
         currentRows: latestRows,
         capturedAt: proofNow(),
       });
+      if (proof.receipts.length > previousReceiptCount) {
+        if (!verifyRecoveredFunction) functionDeploymentFail();
+        const recovered = proof.receipts.at(-1);
+        const inventoryRow = latestRows.find(row => (row.slug ?? row.name) === recovered.name);
+        await verifyRecoveredFunction(recovered, inventoryRow);
+      }
     }
     await recordAttempt(proof);
+    if (proof.in_flight !== null) functionDeploymentFail();
     const originalRows = proof.before;
     for (const contract of manifest.slice(proof.receipts.length)) {
       revalidate({ completedNames: proof.receipts.map(receipt => receipt.name), proof });
@@ -1182,10 +1317,10 @@ export async function runB2ProtectedFunctions({operation,connection,now=()=>new 
   await executeB2ProtectedMutation({...operation,requestedAt:now(),stage:'functions',mutate:async()=>{
     result=await executeB2FunctionDeploymentBatch({manifest:contracts,manifestSha256,
       now,verifyFunction:connection.verifyFunction,initialProof:preparedProof,
+      verifyRecoveredFunction:connection.verifyRecoveredFunction,
       readRows:connection.readFunctionRows,recordAttempt:connection.recordFunctionAttempt,
-      revalidate:()=>revalidate(),deploy:functionName=>connection.execute({executable:connection.binaryPath,cwd:connection.repositoryRoot,
-        args:['functions','deploy',functionName,'--project-ref',PROJECT,'--use-api'],
-        env:{SUPABASE_ACCESS_TOKEN:connection.token},shell:false,timeoutMs:120000,maxBuffer:1048576})});
+      revalidate:()=>revalidate(),
+      deploy:functionName=>prepareB2FunctionLaunch({...connection,name:functionName})()});
   }});
   return {complete:true,count:functions.length,proof:result};
 }

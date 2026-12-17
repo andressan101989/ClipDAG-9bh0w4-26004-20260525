@@ -75,6 +75,52 @@ create table private.publication_schedule_materializations (
   unique(target_asset_id)
 );
 
+-- Credential-free proof that the canonical cron wake reached the existing
+-- Edge worker. Read-only evidence joins these identities to cron run details
+-- and the pg_net response; no Vault value or request header is persisted here.
+create table private.publication_scheduler_ticks_b2 (
+  request_id uuid primary key,
+  net_request_id bigint not null unique check (net_request_id > 0),
+  cron_job_id bigint not null check (cron_job_id > 0),
+  cron_backend_pid integer not null check (cron_backend_pid > 0),
+  state text not null default 'dispatched' check (state in (
+    'dispatched','running','completed_empty','completed_activity','failed','timed_out'
+  )),
+  claimed integer not null default 0 check (claimed between 0 and 10),
+  published integer not null default 0 check (published between 0 and 10),
+  retried integer not null default 0 check (retried between 0 and 10),
+  terminal integer not null default 0 check (terminal between 0 and 10),
+  stale integer not null default 0 check (stale between 0 and 10),
+  error_code text check (error_code ~ '^[a-z][a-z0-9_]{0,63}$'),
+  dispatched_at timestamptz not null,
+  deadline_at timestamptz not null,
+  started_at timestamptz,
+  finished_at timestamptz,
+  check (deadline_at > dispatched_at),
+  check (started_at is null or started_at >= dispatched_at),
+  check (finished_at is null or finished_at >= coalesce(started_at,dispatched_at)),
+  check (
+    (state='dispatched' and started_at is null and finished_at is null and error_code is null
+      and claimed+published+retried+terminal+stale=0)
+    or (state='running' and started_at is not null and finished_at is null and error_code is null
+      and claimed+published+retried+terminal+stale=0)
+    or (state='completed_empty' and started_at is not null and finished_at is not null and error_code is null
+      and claimed+published+retried+terminal+stale=0)
+    or (state='completed_activity' and started_at is not null and finished_at is not null and error_code is null
+      and claimed between 1 and 10 and claimed=published+retried+terminal+stale)
+    or (state='failed' and started_at is not null and finished_at is not null and error_code='worker_unavailable'
+      and claimed+published+retried+terminal+stale=0)
+    or (state='timed_out' and finished_at is not null and error_code='dispatch_timeout'
+      and claimed+published+retried+terminal+stale=0)
+  )
+);
+create index publication_scheduler_ticks_b2_pending_idx
+  on private.publication_scheduler_ticks_b2(deadline_at,request_id)
+  where state in ('dispatched','running');
+create index publication_scheduler_ticks_b2_retention_idx
+  on private.publication_scheduler_ticks_b2(finished_at)
+  where state in ('completed_empty','completed_activity','failed','timed_out');
+
 alter table private.publication_schedule_policy enable row level security;
 alter table private.publication_schedule_policy force row level security;
 alter table private.publication_schedules enable row level security;
@@ -85,9 +131,12 @@ alter table private.publication_schedule_attempts enable row level security;
 alter table private.publication_schedule_attempts force row level security;
 alter table private.publication_schedule_materializations enable row level security;
 alter table private.publication_schedule_materializations force row level security;
+alter table private.publication_scheduler_ticks_b2 enable row level security;
+alter table private.publication_scheduler_ticks_b2 force row level security;
 revoke all on private.publication_schedule_policy, private.publication_schedules,
   private.publication_schedule_commands, private.publication_schedule_attempts,
-  private.publication_schedule_materializations from public, anon, authenticated, service_role;
+  private.publication_schedule_materializations, private.publication_scheduler_ticks_b2
+  from public, anon, authenticated, service_role;
 
 -- Resolve only candidates that round-trip through the named IANA timezone.
 create function private.resolve_publication_schedule_time_v1(
@@ -1125,6 +1174,91 @@ grant execute on function public.claim_publication_schedules_v1(integer),public.
   public.confirm_publication_schedule_item_v1(uuid,bigint,uuid,integer,bigint,text,text,text),public.publish_publication_schedule_v1(uuid,bigint,uuid),
   public.fail_publication_schedule_v1(uuid,bigint,uuid,text,boolean),public.reconcile_publication_schedules_v1(integer) to service_role;
 
+-- The Edge worker must consume the exact one-time identity created by the
+-- cron wake before it can touch the publication queue. Unknown, expired and
+-- replayed identities all have the same fail-closed result.
+create function public.begin_publication_scheduler_tick_b2_v1(p_request_id uuid)
+returns jsonb language plpgsql security definer set search_path='' as $function$
+declare v_request_id uuid; v_now timestamptz:=pg_catalog.clock_timestamp();
+begin
+  perform private.require_publication_service_v1();
+  if p_request_id is null then
+    raise exception using errcode='40001',message='publication_scheduler_tick_invalid';
+  end if;
+  update private.publication_scheduler_ticks_b2
+    set state='running',started_at=v_now
+    where request_id=p_request_id and state='dispatched' and deadline_at>v_now
+    returning request_id into v_request_id;
+  if not found then
+    raise exception using errcode='40001',message='publication_scheduler_tick_invalid';
+  end if;
+  return pg_catalog.jsonb_build_object('request_id',v_request_id,'status','running');
+end;
+$function$;
+
+create function public.complete_publication_scheduler_tick_b2_v1(
+  p_request_id uuid,p_counters jsonb,p_error_code text default null
+) returns jsonb language plpgsql security definer set search_path='' as $function$
+declare
+  v_request_id uuid; v_now timestamptz:=pg_catalog.clock_timestamp(); v_state text;
+  v_claimed integer; v_published integer; v_retried integer; v_terminal integer; v_stale integer;
+begin
+  perform private.require_publication_service_v1();
+  if p_request_id is null then
+    raise exception using errcode='40001',message='publication_scheduler_tick_invalid';
+  end if;
+  if p_error_code is not null then
+    if p_error_code<>'worker_unavailable' or p_counters is not null then
+      raise exception using errcode='40001',message='publication_scheduler_tick_invalid';
+    end if;
+    update private.publication_scheduler_ticks_b2
+      set state='failed',error_code=p_error_code,finished_at=v_now
+      where request_id=p_request_id and state='running' and deadline_at>v_now
+      returning request_id into v_request_id;
+    v_state:='failed';
+  else
+    if p_counters is null or pg_catalog.jsonb_typeof(p_counters)<>'object'
+      or (select pg_catalog.count(*) from pg_catalog.jsonb_object_keys(p_counters))<>5
+      or exists(select 1 from pg_catalog.jsonb_object_keys(p_counters) as keys(name)
+        where keys.name not in ('claimed','published','retried','terminal','stale'))
+      or exists(select 1 from pg_catalog.unnest(array['claimed','published','retried','terminal','stale']) as keys(name)
+        where pg_catalog.jsonb_typeof(p_counters->keys.name)<>'number'
+          or p_counters->>keys.name !~ '^(0|[1-9][0-9]?)$') then
+      raise exception using errcode='40001',message='publication_scheduler_tick_invalid';
+    end if;
+    v_claimed:=(p_counters->>'claimed')::integer;
+    v_published:=(p_counters->>'published')::integer;
+    v_retried:=(p_counters->>'retried')::integer;
+    v_terminal:=(p_counters->>'terminal')::integer;
+    v_stale:=(p_counters->>'stale')::integer;
+    if v_claimed not between 0 and 10 or v_published not between 0 and 10
+      or v_retried not between 0 and 10 or v_terminal not between 0 and 10
+      or v_stale not between 0 and 10
+      or v_claimed<>v_published+v_retried+v_terminal+v_stale then
+      raise exception using errcode='40001',message='publication_scheduler_tick_invalid';
+    end if;
+    v_state:=case when v_claimed=0 then 'completed_empty' else 'completed_activity' end;
+    update private.publication_scheduler_ticks_b2
+      set state=v_state,claimed=v_claimed,published=v_published,retried=v_retried,
+          terminal=v_terminal,stale=v_stale,finished_at=v_now
+      where request_id=p_request_id and state='running' and deadline_at>v_now
+      returning request_id into v_request_id;
+  end if;
+  if not found then
+    raise exception using errcode='40001',message='publication_scheduler_tick_invalid';
+  end if;
+  return pg_catalog.jsonb_build_object('request_id',v_request_id,'status',v_state);
+end;
+$function$;
+
+alter function public.begin_publication_scheduler_tick_b2_v1(uuid) owner to postgres;
+alter function public.complete_publication_scheduler_tick_b2_v1(uuid,jsonb,text) owner to postgres;
+revoke all on function public.begin_publication_scheduler_tick_b2_v1(uuid),
+  public.complete_publication_scheduler_tick_b2_v1(uuid,jsonb,text)
+  from public,anon,authenticated,service_role;
+grant execute on function public.begin_publication_scheduler_tick_b2_v1(uuid),
+  public.complete_publication_scheduler_tick_b2_v1(uuid,jsonb,text) to service_role;
+
 -- Versioned B2 wake. It reuses the existing Vault-backed pg_net authority;
 -- no credential or project URL is embedded in migration bytes.
 do $dependency$
@@ -1132,6 +1266,7 @@ begin
   if pg_catalog.to_regprocedure('cron.schedule(text,text,text)') is null
      or pg_catalog.to_regprocedure('cron.alter_job(bigint,text,text,text,text,boolean)') is null
      or pg_catalog.to_regprocedure('net.http_post(text,jsonb,jsonb,jsonb,integer)') is null
+     or pg_catalog.to_regprocedure('extensions.hmac(bytea,bytea,text)') is null
      or pg_catalog.to_regclass('vault.decrypted_secrets') is null then
     raise exception using errcode='55000',message='publication_scheduler_dependency_missing';
   end if;
@@ -1148,7 +1283,12 @@ declare
   v_project_url text;
   v_publishable_key text;
   v_dispatch_secret text;
+  v_signature text;
+  v_tick_id uuid;
   v_request_id bigint;
+  v_job_count integer;
+  v_job_id bigint;
+  v_now timestamptz:=pg_catalog.clock_timestamp();
 begin
   select ds.decrypted_secret into v_project_url
     from vault.decrypted_secrets ds where ds.name='call_dispatch_project_url' limit 1;
@@ -1164,17 +1304,48 @@ begin
     raise exception using errcode='55000',message='publication_scheduler_secret_missing';
   end if;
 
+  select pg_catalog.count(*)::integer,pg_catalog.min(j.jobid)
+    into v_job_count,v_job_id from cron.job j
+    where j.jobname='process-scheduled-publications-b2';
+  if v_job_count<>1 or not exists(
+    select 1 from cron.job j where j.jobid=v_job_id
+      and j.schedule='* * * * *'
+      and j.command='select public.wake_scheduled_publications_b2_v1()'
+      and j.database=pg_catalog.current_database()
+      and j.username='postgres' and j.active
+  ) then
+    raise exception using errcode='55000',message='publication_scheduler_identity_invalid';
+  end if;
+
+  update private.publication_scheduler_ticks_b2
+    set state='timed_out',error_code='dispatch_timeout',finished_at=v_now
+    where state in ('dispatched','running') and deadline_at<=v_now;
+  delete from private.publication_scheduler_ticks_b2
+    where state in ('completed_empty','completed_activity','failed','timed_out')
+      and finished_at<v_now-interval '7 days';
+
+  v_tick_id:=pg_catalog.gen_random_uuid();
+  v_signature:=pg_catalog.encode(extensions.hmac(
+    pg_catalog.convert_to('nelyon:process-scheduled-publications:b2:'||v_tick_id::text,'UTF8'),
+    pg_catalog.convert_to(v_dispatch_secret,'UTF8'),'sha256'),'hex');
+
   select net.http_post(
     url:=pg_catalog.rtrim(v_project_url,'/')||'/functions/v1/process-scheduled-publications',
     headers:=pg_catalog.jsonb_build_object(
       'Content-Type','application/json',
       'apikey',v_publishable_key,
       'Authorization','Bearer '||v_publishable_key,
-      'x-scheduled-publications-secret',v_dispatch_secret
+      'x-scheduled-publications-request-id',v_tick_id::text,
+      'x-scheduled-publications-signature',v_signature
     ),
-    body:='{}'::pg_catalog.jsonb,
+    body:=pg_catalog.jsonb_build_object('request_id',v_tick_id),
     timeout_milliseconds:=10000
   ) into v_request_id;
+  insert into private.publication_scheduler_ticks_b2(
+    request_id,net_request_id,cron_job_id,cron_backend_pid,dispatched_at,deadline_at
+  ) values(
+    v_tick_id,v_request_id,v_job_id,pg_catalog.pg_backend_pid(),v_now,v_now+interval '5 minutes'
+  );
   return v_request_id;
 end;
 $function$;

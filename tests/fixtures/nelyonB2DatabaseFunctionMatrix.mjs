@@ -1,16 +1,28 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../../scripts/nelyon-production-release.mjs';
+import { B2_AUTHORITY_FUNCTION_SCOPE, B2_AUTHORITY_FUNCTION_SCOPE_V2 } from '../../scripts/nelyon-b2-authority-preparation.mjs';
+
+const path = '../../supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
+export function readHistoricalB2Migration() {
+  const bytes = execFileSync('git', ['--no-replace-objects', 'cat-file', 'blob', 'a1aa467303f9631baf3b3a6816393115c95d4297'],
+    { cwd: new URL('../..', import.meta.url), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), '16b1ae5286b8e9fe6e067c49df34769ea2b30df57828fd2309d1fadcbdca7639');
+  return bytes;
+}
 
 // Synthetic PostgreSQL 17 deparser transport over the real migration signatures.
 // No database, adapter normalizer or production source-parity compiler is used.
 // This unit fixture is not the independent proof: the disposable harness checks
-// all 31 real PostgreSQL rows against the compiler separately.
-export function b2DatabaseFunctionMatrix() {
-  const sql = readFileSync(new URL('../../supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql', import.meta.url), 'utf8');
+// every real PostgreSQL row against the compiler separately.
+export function b2DatabaseFunctionMatrix({ schemaVersion = 1 } = {}) {
+  const v2 = schemaVersion === 2;
+  const sql = v2 ? readFileSync(new URL(path, import.meta.url), 'utf8') : readHistoricalB2Migration().toString('utf8');
   const workers = new Set(['claim_publication_schedules_v1', 'prepare_publication_schedule_v1',
-    'confirm_publication_schedule_item_v1', 'publish_publication_schedule_v1', 'fail_publication_schedule_v1', 'reconcile_publication_schedules_v1']);
+    'confirm_publication_schedule_item_v1', 'publish_publication_schedule_v1', 'fail_publication_schedule_v1', 'reconcile_publication_schedules_v1',
+    'begin_publication_scheduler_tick_b2_v1', 'complete_publication_scheduler_tick_b2_v1']);
   const noExecute = new Set(['wake_scheduled_publications_b2_v1']);
   const hash = value => createHash('sha256').update(value).digest('hex');
   const types = { timestamp: 'timestamp without time zone', timestamptz: 'timestamp with time zone' };
@@ -24,10 +36,10 @@ export function b2DatabaseFunctionMatrix() {
       security_definer: /security\s+definer/i.test(attributes), owner: 'postgres', search_path: [/set\s+search_path\s*=\s*public/i.test(attributes) ? 'search_path=public' : 'search_path=""'],
       acl, execute: { public: false, anon: false, authenticated: role === 'authenticated', service_role: role === 'service_role' }, definition: pg17Definition(match[0], schema, name, parameters, attributes) };
   });
-  assert.equal(rows.length, 31);
+  assert.equal(rows.length, (v2 ? B2_AUTHORITY_FUNCTION_SCOPE_V2 : B2_AUTHORITY_FUNCTION_SCOPE).length);
   assert.deepEqual([rows.filter(row => row.schema === 'private' && !row.security_definer).length,
     rows.filter(row => row.schema === 'private' && row.security_definer).length,
-    rows.filter(row => row.execute.authenticated).length, rows.filter(row => row.execute.service_role).length], [13, 1, 10, 6]);
+    rows.filter(row => row.execute.authenticated).length, rows.filter(row => row.execute.service_role).length], [13, 1, 10, v2 ? 8 : 6]);
   const identity = row => `${row.schema}.${row.name}(${row.argument_types.join(',').replaceAll(' ', '')})`;
   const sourceRows = rows.map(({ definition, ...row }) => ({ ...row, definition_sha256: hash(definition.replace(/\r\n?/g, '\n')) }))
     .sort((a,b) => identity(a).localeCompare(identity(b)));
