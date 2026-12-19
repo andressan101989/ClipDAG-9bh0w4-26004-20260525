@@ -128,11 +128,74 @@ try {
   assert.match(unexpectedOwner.stderr,/publication_scheduler_unexpected_owner/);
   eq(scalar("select pg_catalog.row_to_json(j)::text from cron.job j where jobname='process-scheduled-publications-b2'"),unexpectedOwnerBefore,
     'unexpected owner rejection preserves the pre-existing job and rolls back B2 objects');
+  // Restore only the disposable stub after proving production reconciliation
+  // correctly refuses to seize a foreign-owned job.
+  sql("update cron.job set username='postgres' where jobname='process-scheduled-publications-b2'");
+  sql(activation);
   eq(scalar(`select prosecdef and proowner=(select oid from pg_roles where rolname='postgres') and proconfig=array['search_path=""'] and not has_function_privilege('public','public.wake_scheduled_publications_b2_v1()','EXECUTE') from pg_proc where oid='public.wake_scheduled_publications_b2_v1()'::regprocedure`),
     't','wake remains postgres-owned, SECURITY DEFINER, empty-search-path and non-public');
-  eq(scalar("select public.wake_scheduled_publications_b2_v1()"),'1','wake records one disposable pg_net request');
+  const emptyNetRequest=scalar("select public.wake_scheduled_publications_b2_v1()");
+  eq(emptyNetRequest,'1','wake records one disposable pg_net request');
+  const emptyTick=scalar(`select body->>'request_id' from net.http_requests where id=${emptyNetRequest}`);
+  assert.match(emptyTick,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);checks++;
+  eq(scalar(`select (headers->>'x-scheduled-publications-request-id'=body->>'request_id')::text from net.http_requests where id=${emptyNetRequest}`),'true',
+    'wake sends one exact non-secret tick identity in body and header');
+  eq(scalar(`select ((headers ? 'x-scheduled-publications-secret')=false
+      and headers->>'x-scheduled-publications-signature'=encode(extensions.hmac(
+        convert_to('nelyon:process-scheduled-publications:b2:'||(body->>'request_id'),'UTF8'),
+        convert_to(repeat('d',32),'UTF8'),'sha256'),'hex'))::text
+      from net.http_requests where id=${emptyNetRequest}`),'true',
+    'pg_net queue persists a one-time HMAC proof and never the reusable dispatch secret');
+  eq(scalar(`select request_id::text||':'||net_request_id||':'||state||':'||(to_jsonb(t)::text !~* 'secret|authorization|apikey|bearer') from private.publication_scheduler_ticks_b2 t where request_id='${emptyTick}'`),
+    `${emptyTick}:1:dispatched:true`,'durable tick persists exact pg_net correlation without credentials');
   eq(scalar("select url||':'||timeout_milliseconds||':'||(headers->>'Authorization'='Bearer '||(headers->>'apikey')) from net.http_requests"),
     'https://project.example/functions/v1/process-scheduled-publications:10000:true','wake uses the exact endpoint, matched gateway credential and bounded timeout');
+  const missingTick=sql("begin; set local role service_role; select public.begin_publication_scheduler_tick_b2_v1('82000000-0000-4000-8000-000000000002'); commit",true);
+  assert.notEqual(missingTick.status,0);assert.match(missingTick.stderr,/publication_scheduler_tick_invalid/);checks++;
+  denied(`select public.begin_publication_scheduler_tick_b2_v1('${emptyTick}')`,'permission denied');
+  eq(JSON.parse(scalar(`begin; set local role service_role; select public.begin_publication_scheduler_tick_b2_v1('${emptyTick}'); commit`)),
+    {request_id:emptyTick,status:'running'},'only service role can atomically accept the exact dispatched tick');
+  eq(JSON.parse(scalar(`begin; set local role service_role; select public.complete_publication_scheduler_tick_b2_v1('${emptyTick}',
+      '{"claimed":0,"published":0,"retried":0,"terminal":0,"stale":0}'::jsonb,null); commit`)),
+    {request_id:emptyTick,status:'completed_empty'},'zero work is a verified successful empty tick');
+  eq(scalar(`select state||':'||claimed||':'||published||':'||retried||':'||terminal||':'||stale||':'||(error_code is null) from private.publication_scheduler_ticks_b2 where request_id='${emptyTick}'`),
+    'completed_empty:0:0:0:0:0:true','empty tick counters and outcome are durable');
+  const replayTick=sql(`begin; set local role service_role; select public.begin_publication_scheduler_tick_b2_v1('${emptyTick}'); commit`,true);
+  assert.notEqual(replayTick.status,0);assert.match(replayTick.stderr,/publication_scheduler_tick_invalid/);checks++;
+
+  const activityNetRequest=scalar("select public.wake_scheduled_publications_b2_v1()");
+  const activityTick=scalar(`select body->>'request_id' from net.http_requests where id=${activityNetRequest}`);
+  scalar(`begin; set local role service_role; select public.begin_publication_scheduler_tick_b2_v1('${activityTick}'); commit`);
+  eq(JSON.parse(scalar(`begin; set local role service_role; select public.complete_publication_scheduler_tick_b2_v1('${activityTick}',
+      '{"claimed":1,"published":1,"retried":0,"terminal":0,"stale":0}'::jsonb,null); commit`)),
+    {request_id:activityTick,status:'completed_activity'},'a publication is distinguishable from a successful empty wake');
+
+  const failedNetRequest=scalar("select public.wake_scheduled_publications_b2_v1()");
+  const failedTick=scalar(`select body->>'request_id' from net.http_requests where id=${failedNetRequest}`);
+  scalar(`begin; set local role service_role; select public.begin_publication_scheduler_tick_b2_v1('${failedTick}'); commit`);
+  eq(JSON.parse(scalar(`begin; set local role service_role; select public.complete_publication_scheduler_tick_b2_v1('${failedTick}',null,'worker_unavailable'); commit`)),
+    {request_id:failedTick,status:'failed'},'worker failure is sanitized and durable');
+  eq(scalar(`select state||':'||error_code from private.publication_scheduler_ticks_b2 where request_id='${failedTick}'`),'failed:worker_unavailable');
+
+  const timeoutNetRequest=scalar("select public.wake_scheduled_publications_b2_v1()");
+  const timeoutTick=scalar(`select body->>'request_id' from net.http_requests where id=${timeoutNetRequest}`);
+  sql(`update private.publication_scheduler_ticks_b2
+    set dispatched_at=pg_catalog.clock_timestamp()-interval '10 minutes',
+        deadline_at=pg_catalog.clock_timestamp()-interval '1 second'
+    where request_id='${timeoutTick}'`);
+  scalar("select public.wake_scheduled_publications_b2_v1()");
+  eq(scalar(`select state||':'||error_code from private.publication_scheduler_ticks_b2 where request_id='${timeoutTick}'`),'timed_out:dispatch_timeout',
+    'the existing wake reconciles abandoned requests without a second scheduler');
+  sql(`update private.publication_scheduler_ticks_b2
+    set dispatched_at=pg_catalog.clock_timestamp()-interval '10 days',
+        deadline_at=pg_catalog.clock_timestamp()-interval '9 days',
+        finished_at=pg_catalog.clock_timestamp()-interval '8 days'
+    where request_id='${timeoutTick}'`);
+  scalar("select public.wake_scheduled_publications_b2_v1()");
+  eq(scalar(`select count(*) from private.publication_scheduler_ticks_b2 where request_id='${timeoutTick}'`),'0',
+    'terminal scheduler evidence retention is bounded to seven days');
+  eq(scalar(`select relrowsecurity||':'||relforcerowsecurity from pg_class where oid='private.publication_scheduler_ticks_b2'::regclass`),'true:true');
+  eq(scalar(`select count(*) from information_schema.role_table_grants where table_schema='private' and table_name='publication_scheduler_ticks_b2' and grantee in ('PUBLIC','anon','authenticated','service_role')`),'0');
   sql("update vault.decrypted_secrets set decrypted_secret='short' where name='call_dispatch_secret'");
   const shortWake=sql("select public.wake_scheduled_publications_b2_v1()",true);
   assert.notEqual(shortWake.status,0);

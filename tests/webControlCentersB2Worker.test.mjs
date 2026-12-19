@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { webcrypto } from 'node:crypto';
+import { createHmac, webcrypto } from 'node:crypto';
 import ts from 'typescript';
 import { Readable } from 'node:stream';
 
@@ -262,6 +262,43 @@ function edgeFixture(secret = 'internal-service-secret', f = fixture({ empty: tr
   });
   return { f, handle: req => { assert.equal(typeof handler, 'function', 'entrypoint must register handler'); return handler(req); }, get clients() { return clients; } };
 }
+const TICK_ID = '81000000-0000-4000-8000-000000000001';
+const tickSignature = (requestId = TICK_ID, secret = 'd'.repeat(32)) => createHmac('sha256', secret)
+  .update(`nelyon:process-scheduled-publications:b2:${requestId}`, 'utf8').digest('hex');
+const cronHeaders = (requestId = TICK_ID) => ({
+  authorization: 'Bearer publishable-test-key',
+  apikey: 'publishable-test-key',
+  'x-scheduled-publications-request-id': requestId,
+  'x-scheduled-publications-signature': tickSignature(requestId),
+});
+function cronEdgeFixture({ empty = true, beginError, completeError, workerError, throwBegin = false, throwComplete = false } = {}) {
+  const tickCalls = [];
+  const f = fixture({ empty, claim: { claim_expires_at: '2099-11-08T12:02:00Z' }, rpc: (name, args) => {
+    if (name === 'begin_publication_scheduler_tick_b2_v1') {
+      tickCalls.push({ name, args: plain(args) });
+      if (throwBegin) throw error('private begin transport detail');
+      return beginError
+        ? { data: null, error: { message: beginError } }
+        : { data: { request_id: TICK_ID, status: 'running' }, error: null };
+    }
+    if (name === 'complete_publication_scheduler_tick_b2_v1') {
+      tickCalls.push({ name, args: plain(args) });
+      if (throwComplete) throw error('private completion transport detail');
+      return completeError
+        ? { data: null, error: { message: completeError } }
+        : { data: { request_id: TICK_ID, status: args.p_error_code ? 'failed'
+          : args.p_counters.claimed === 0 ? 'completed_empty' : 'completed_activity' }, error: null };
+    }
+    if (workerError && name === 'reconcile_publication_schedules_v1') {
+      return { data: null, error: { message: 'private database detail' } };
+    }
+    return undefined;
+  } });
+  return { edge: edgeFixture('internal-service-secret', f, { CALL_DISPATCH_SECRET: 'd'.repeat(32) }), f, tickCalls };
+}
+const cronRequest = (body = { request_id: TICK_ID }, requestId = TICK_ID) => new Request('https://local.test', {
+  method: 'POST', headers: cronHeaders(requestId), body: JSON.stringify(body),
+});
 for (const [method, auth, secret, expected] of [['GET', 'Bearer internal-service-secret', 'internal-service-secret', 405], ['POST', null, 'internal-service-secret', 401], ['POST', 'Bearer wrong', 'internal-service-secret', 401], ['POST', 'Bearer internal-service-secret', '', 401], ['POST', 'Bearer eyJhbGciOiJub25lIn0.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.', 'internal-service-secret', 401]]) test(`auth before client construction: ${method}/${auth}/${secret}`, async () => {
   const f = edgeFixture(secret); const response = await f.handle(new Request('https://local.test', { method, headers: auth ? { authorization: auth } : {} })); assert.equal(response.status, expected); assert.equal(f.clients, 0); assert.equal(f.f.calls.length, 0);
 });
@@ -272,28 +309,85 @@ test('authorized endpoint accepts only empty object, fixed batch, no CORS or sen
   const f = edgeFixture(); const response = await f.handle(new Request('https://local.test', { method: 'POST', headers: { authorization: 'Bearer internal-service-secret' }, body: '{}' })); assert.equal(response.status, 200); assert.equal(f.clients, 1); assert.equal(response.headers.get('access-control-allow-origin'), null); assert.deepEqual(await response.json(), { ...success, claimed: 0, published: 0 });
 });
 
-test('cron dispatch requires matching bearer, apikey and constant-time dispatch secret', async () => {
-  const edge = edgeFixture('internal-service-secret', fixture({ empty: true }), {
-    CALL_DISPATCH_SECRET: 'd'.repeat(32),
-  });
-  const authorized = await edge.handle(new Request('https://local.test', {
-    method: 'POST',
-    headers: {
-      authorization: 'Bearer publishable-test-key',
-      apikey: 'publishable-test-key',
-      'x-scheduled-publications-secret': 'd'.repeat(32),
-    },
-    body: '{}',
-  }));
+test('cron dispatch requires matching bearer, apikey and constant-time HMAC signature', async () => {
+  const { edge, tickCalls } = cronEdgeFixture();
+  const authorized = await edge.handle(cronRequest());
   assert.equal(authorized.status, 200);
   assert.equal(edge.clients, 1);
+  assert.deepEqual(tickCalls, [
+    { name: 'begin_publication_scheduler_tick_b2_v1', args: { p_request_id: TICK_ID } },
+    { name: 'complete_publication_scheduler_tick_b2_v1', args: {
+      p_request_id: TICK_ID,
+      p_counters: { claimed: 0, published: 0, retried: 0, terminal: 0, stale: 0 },
+      p_error_code: null,
+    } },
+  ]);
+});
+
+for (const [label, body, headerId] of [
+  ['missing request identity', {}, TICK_ID],
+  ['foreign body field', { request_id: TICK_ID, owner_id: 'chosen' }, TICK_ID],
+  ['mismatched header identity', { request_id: TICK_ID }, '82000000-0000-4000-8000-000000000002'],
+  ['malformed request identity', { request_id: 'not-a-uuid' }, 'not-a-uuid'],
+]) test(`cron dispatch rejects ${label} before worker execution`, async () => {
+  const { edge, f, tickCalls } = cronEdgeFixture();
+  const response = await edge.handle(cronRequest(body, headerId));
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: 'invalid_request' });
+  assert.equal(f.calls.some(call => call.name === 'reconcile_publication_schedules_v1'), false);
+  assert.equal(tickCalls.length, 0);
+});
+
+test('cron dispatch rejects an unknown persisted identity before worker execution', async () => {
+  const { edge, f, tickCalls } = cronEdgeFixture({ beginError: 'publication_scheduler_tick_invalid' });
+  const response = await edge.handle(cronRequest());
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: 'invalid_dispatch' });
+  assert.equal(f.calls.some(call => call.name === 'reconcile_publication_schedules_v1'), false);
+  assert.deepEqual(tickCalls, [{ name: 'begin_publication_scheduler_tick_b2_v1', args: { p_request_id: TICK_ID } }]);
+});
+
+test('cron dispatch persists exact activity counters after canonical publication', async () => {
+  const { edge, f, tickCalls } = cronEdgeFixture({ empty: false });
+  const response = await edge.handle(cronRequest());
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), success);
+  assert.deepEqual(tickCalls.at(-1), { name: 'complete_publication_scheduler_tick_b2_v1', args: {
+    p_request_id: TICK_ID, p_counters: success, p_error_code: null,
+  } });
+});
+
+test('cron dispatch records a sanitized failed tick when the canonical worker fails', async () => {
+  const { edge, tickCalls } = cronEdgeFixture({ workerError: true });
+  const response = await edge.handle(cronRequest());
+  assert.equal(response.status, 503);
+  const payload = await response.json();
+  assert.deepEqual(payload, { error: 'scheduled_publication_unavailable' });
+  assert.deepEqual(tickCalls.at(-1), { name: 'complete_publication_scheduler_tick_b2_v1', args: {
+    p_request_id: TICK_ID, p_counters: null, p_error_code: 'worker_unavailable',
+  } });
+  assert.doesNotMatch(JSON.stringify(payload), /private|database|detail/);
+});
+
+test('cron dispatch cannot report success when durable tick completion is unavailable', async () => {
+  const { edge } = cronEdgeFixture({ completeError: 'private completion detail' });
+  const response = await edge.handle(cronRequest());
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'scheduled_publication_unavailable' });
+});
+
+for (const options of [{ throwBegin: true }, { throwComplete: true }]) test(`cron dispatch sanitizes rejected tick RPC transport: ${JSON.stringify(options)}`, async () => {
+  const { edge } = cronEdgeFixture(options);
+  const response = await edge.handle(cronRequest());
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'scheduled_publication_unavailable' });
 });
 
 for (const [label, headers] of [
-  ['publishable only', { authorization: 'Bearer publishable-test-key', apikey: 'publishable-test-key' }],
-  ['wrong dispatch secret', { authorization: 'Bearer publishable-test-key', apikey: 'publishable-test-key', 'x-scheduled-publications-secret': 'x'.repeat(32) }],
-  ['wrong bearer', { authorization: 'Bearer wrong', apikey: 'publishable-test-key', 'x-scheduled-publications-secret': 'd'.repeat(32) }],
-  ['wrong apikey', { authorization: 'Bearer publishable-test-key', apikey: 'wrong', 'x-scheduled-publications-secret': 'd'.repeat(32) }],
+  ['publishable only', { authorization: 'Bearer publishable-test-key', apikey: 'publishable-test-key', 'x-scheduled-publications-request-id': TICK_ID }],
+  ['wrong dispatch signature', { authorization: 'Bearer publishable-test-key', apikey: 'publishable-test-key', 'x-scheduled-publications-request-id': TICK_ID, 'x-scheduled-publications-signature': '0'.repeat(64) }],
+  ['wrong bearer', { authorization: 'Bearer wrong', apikey: 'publishable-test-key', 'x-scheduled-publications-request-id': TICK_ID, 'x-scheduled-publications-signature': tickSignature() }],
+  ['wrong apikey', { authorization: 'Bearer publishable-test-key', apikey: 'wrong', 'x-scheduled-publications-request-id': TICK_ID, 'x-scheduled-publications-signature': tickSignature() }],
 ]) test(`cron dispatch rejects ${label} before client construction`, async () => {
   const edge = edgeFixture('internal-service-secret', fixture({ empty: true }), {
     CALL_DISPATCH_SECRET: 'd'.repeat(32),
@@ -301,7 +395,7 @@ for (const [label, headers] of [
   const response = await edge.handle(new Request('https://local.test', {
     method: 'POST',
     headers,
-    body: '{}',
+    body: JSON.stringify({ request_id: TICK_ID }),
   }));
   assert.equal(response.status, 401);
   assert.equal(edge.clients, 0);

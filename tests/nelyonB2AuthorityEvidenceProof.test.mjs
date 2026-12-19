@@ -9,6 +9,9 @@ import {
   verifyB2ReviewedOciArchiveLayerBytes,
   verifyB2ReviewedOciDockerManifestRecord,
   verifyB2ReviewedOciLayerIdentity,
+  readB2DisposableProofMigration,
+  B2_V1_MIGRATION_SHA256,
+  runB2ReviewedAuthorityEvidenceProofs,
 } from '../scripts/nelyon-b2-authority-preparation.mjs';
 
 const hash = value => `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -259,7 +262,18 @@ test('Docker 28 classic archives stream DiffID paths while descriptor archives r
 });
 
 test('PG17 catalog evidence is branded as a component and excludes every synthetic cron row', () => {
-  assert.match(catalogProof, /kind:\s*'nelyon-b2-postgres-catalog-evidence-v1'/);
+  assert.match(catalogProof, /const catalogVersion = process\.argv\.includes\('--catalog-v2'\) \? 2 : 1;/u);
+  assert.match(catalogProof, /schemaVersion:\s*catalogVersion,\s*kind:\s*`nelyon-b2-postgres-catalog-evidence-v\$\{catalogVersion\}`/u);
+  assert.match(preparation, /!\[1, 2\]\.includes\(input\.schemaVersion\) \|\| input\.kind !== `nelyon-b2-postgres-catalog-evidence-v\$\{input\.schemaVersion\}`/u,
+    'the consumer must accept only matching explicit V1/V2 envelope kinds');
+  for (const [selected, v2, v1] of [
+    ['B2_CATALOG_SQL', 'B2_CATALOG_SQL_V2', 'catalogSqlV1'],
+    ['B2_DATABASE_FUNCTION_SCOPE', 'B2_DATABASE_FUNCTION_SCOPE_V2', 'functionsV1'],
+    ['B2_DATABASE_RELATION_SCOPE', 'B2_DATABASE_RELATION_SCOPE_V2', 'relationsV1'],
+    ['B2_RELATION_ACL_SQL', 'B2_RELATION_ACL_SQL_V2', 'relationAclSqlV1'],
+  ]) assert.ok(catalogProof.includes(`const ${selected} = catalogVersion === 2 ? ${v2} : ${v1};`),
+    `${selected} must select the exact V1 or V2 reviewed profile`);
+  assert.match(catalogProof, /catalogVersion === 2 \? reviewedB2DatabaseFunctionRequestsV2\(\) : reviewedB2DatabaseFunctionRequests\(\)/u);
   assert.match(catalogProof, /mintEligibility:\s*'CATALOG_COMPONENT_ONLY'/);
   assert.match(catalogProof, /syntheticCronAuthorityExcluded:\s*true/);
   assert.match(catalogProof, /pgCronExtension:\s*false/);
@@ -299,9 +313,23 @@ test('PG17 catalog predecessor replays the exact hosted ACLs retained by B2', ()
   ]) assert.ok(catalogProof.includes(statement), `missing production predecessor DCL: ${statement}`);
   assert.match(catalogProof, /sql\(productionEquivalentPredecessorAcl\)/u,
     'the production-equivalent DCL must execute before successor evidence is captured');
-  assert.ok(catalogProof.indexOf('sql(productionEquivalentPredecessorAcl)')
-    < catalogProof.indexOf("sql(read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql'))"),
-  'the hosted predecessor ACL must be installed before the B2 migration and successor catalog capture');
+  assert.match(catalogProof, /const b2Migration = readB2DisposableProofMigration\(catalogVersion\);/u);
+  assert.equal(B2_V1_MIGRATION_SHA256, '16b1ae5286b8e9fe6e067c49df34769ea2b30df57828fd2309d1fadcbdca7639');
+  assert.equal(hash(readB2DisposableProofMigration(1)), `sha256:${B2_V1_MIGRATION_SHA256}`,
+    'historical V1 must retain the reviewed migration bytes');
+  assert.equal(readB2DisposableProofMigration(2), readFileSync(new URL(
+    '../supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql', import.meta.url), 'utf8').replace(/\r\n/gu, '\n'),
+  'V2 must apply the current reviewed migration bytes');
+  for (const version of [0, 3, '1', null]) assert.throws(() => readB2DisposableProofMigration(version),
+    error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
+  const predecessorApplies = [...catalogProof.matchAll(/\bsql\(productionEquivalentPredecessorAcl\)/gu)];
+  const migrationApplies = [...catalogProof.matchAll(/\bsql\(b2Migration\)/gu)];
+  const proofCall = catalogProof.lastIndexOf('runB2PostgresQueryProof();');
+  assert.equal(predecessorApplies.length, 1);
+  assert.equal(migrationApplies.length, 2, 'both recovery and ordinary proof branches must apply the selected migration');
+  assert.ok(proofCall >= 0, 'the successor catalog proof must execute');
+  for (const apply of migrationApplies) assert.ok(predecessorApplies[0].index < apply.index && apply.index < proofCall,
+    'each B2 migration apply must follow hosted predecessor ACL setup and precede successor catalog proof');
   assert.match(catalogProof, /inherited create RPC ACL exactly matches production predecessor/u,
     'the real PostgreSQL proof must assert the inherited RPC ACL and effective execution matrix');
   assert.match(catalogProof, /public media relation ACL exactly matches production predecessor/u,
@@ -430,8 +458,19 @@ test('neither component alone claims complete private-authority mint eligibility
 
 test('only the fixed reviewed child-process boundary can mint opaque evidence capabilities', () => {
   assert.doesNotMatch(preparation, /export function attestB2(?:PostgresCatalog|RealPgCron)Evidence/u);
-  assert.match(preparation, /export function runB2ReviewedAuthorityEvidenceProofs\(\)/u);
-  assert.match(preparation, /execFileSync\(process\.execPath, \[runner, '--authority-evidence'\]/u);
+  assert.match(preparation, /export function runB2ReviewedAuthorityEvidenceProofs\(options = \{\}\)/u);
+  assert.match(preparation, /own\(options, Object\.hasOwn\(options, 'catalogVersion'\) \? \['catalogVersion'\] : \[\]\);\s*const catalogVersion = options\.catalogVersion \?\? 1;\s*catalogScope\(catalogVersion\);/u,
+    'the capability boundary must retain default V1 and allow only the reviewed version option');
+  assert.match(preparation, /if \(schemaVersion === 1\) return \{[^}]*rawCount: 66,[^}]*recordCount: B2_AUTHORITY_CATALOG_RECORD_COUNT_V1 \};\s*if \(schemaVersion === 2\) return \{[^}]*rawCount: 73,[^}]*recordCount: B2_AUTHORITY_CATALOG_RECORD_COUNT_V2 \};\s*fail\(\);/u,
+    'only exact V1 and V2 catalog scopes may reach the proof subprocess');
+  for (const [version, count] of [[1, 113], [2, 123]]) assert.ok(preparation.includes(
+    `export const B2_AUTHORITY_CATALOG_RECORD_COUNT_V${version} = ${count};`));
+  assert.match(preparation, /execFileSync\(process\.execPath, \[runner, '--authority-evidence',\s*\.\.\.\(catalogVersion === 2 \? \['--catalog-v2'\] : \[\]\)\]/u);
+  assert.match(preparation, /postgresCatalogEvidenceEnvelope\(runReviewedProof\(REVIEWED_PROOF_RUNNERS\.catalog, catalogVersion\)\);\s*if \(catalogValue\.schemaVersion !== catalogVersion\) fail\(\);/u);
+  assert.match(preparation, /realPgCronEvidenceEnvelope\(runReviewedProof\(REVIEWED_PROOF_RUNNERS\.cron, catalogVersion\)\)/u);
+  for (const options of [{ catalogVersion: 0 }, { catalogVersion: 3 }, { catalogVersion: '2' },
+    { catalogVersion: 2, runner: 'unreviewed' }]) assert.throws(() => runB2ReviewedAuthorityEvidenceProofs(options),
+    error => error?.code === 'B2_AUTHORITY_PREPARATION_INVALID');
   assert.match(preparation, /NELYON_B2_DOCKER_BIN/u);
   assert.match(preparation, /path: 'scripts\/prove-web-control-centers-b2-disposable\.mjs'/u);
   assert.match(preparation, /path: 'scripts\/prove-web-control-centers-b2-pg-cron-disposable\.mjs'/u);

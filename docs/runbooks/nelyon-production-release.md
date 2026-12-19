@@ -6,6 +6,38 @@ authority by itself. The policy file, GitHub Environment, exact workflow run,
 persistent owner declaration, dispatch authorization, and postchecks must all
 agree.
 
+## Five steps for a production change
+
+1. **Verify code and scope.** Bind the release to protected main and inspect the
+   manifest, including transitive dependencies. Determine risk from the
+   operations and reachable resources.
+2. **Run applicable checks.** Frontend-only changes need their build, focused
+   tests and smoke check. Backend and integration changes also need compatibility,
+   security and service recovery checks. Database, permission and financial
+   changes need the exact catalog, integrity and reconciliation checks that
+   apply to their impact. B2 is critical because it changes SQL, permissions and
+   creates an active scheduler.
+3. **Confirm recovery.** Use the existing current provider backup when data
+   recovery requires one, plus the approved source for affected services. A
+   frontend-only release with no data effect needs no database backup. B2 needs
+   a recent completed physical backup and a verified immutable journal.
+4. **Integrate and deploy.** Use the existing protected path. V2 registers a
+   single authenticated owner approval for the final material scope. Its
+   checkpoints handle technical renewal and resume without another owner review.
+   Record only verified provider effects and reconcile uncertain ones before retry.
+5. **Verify production and close.** Check the affected resources, the natural
+   scheduler tick and worker response when applicable, and the financial
+   attribution required by the manifest. Verify postcheck and baseline before
+   closing consent.
+
+The protected workflow keeps separate machine checkpoints for restart safety.
+A content-addressed publication already verified by the configured R2 publisher
+does not need another immediate download. Resume still reads the persisted bytes.
+The journal only supports immutable revisions. The live retention check protects
+persistent consent, revocations
+and checkpoints from loss or replay. The approval remains valid through technical
+evidence renewal while the material scope stays unchanged.
+
 ## Dormant Creator Premium F3 foundation
 
 `finance_authority_transition` authorizes only the exact foundation delta from
@@ -224,6 +256,43 @@ the exact committed policy bytes. The workflow has `contents: read` and cannot
 promote its own baseline. After a future successful release, record the prior
 release ID, manifest SHA-256, and postcheck evidence SHA-256 before advancing
 the baseline through the same external procedure.
+
+### Release V2 owner baseline promotion and recovery
+
+1. Run `release_v2_baseline` on the approved source and capture the completed
+   preview run ID and policy proposal. The protected workflow has read-only
+   GitHub permissions.
+2. Open a policy-only PR with the separate release dispatcher. Its signed head
+   must have the approved source as its only parent. Require the live
+   `nelyon-main-base-proof` from GitHub Actions in strict mode on `main`.
+3. From a checkout with the exact committed runtime bytes and LF line endings
+   outside GitHub Actions, the owner control plane calls `promoteProtectedB2OwnerBaseline` from
+   `scripts/nelyon-private-authority-cli.mjs` with
+   `{ environment: process.env, repositoryRoot: process.cwd() }`.
+   Use confirmation `RELEASE_V2_BASELINE_PROMOTE_ONLY`, the approved SHA,
+   release ID, preview run ID, exact PR number and head. Supply the pinned
+   predecessor policy, runtime closure, and separate owner read and merge
+   credentials through the protected local session. The journal verifies the
+   current retention, archives the exact PR and postcheck binding, and stamps
+   a fenced dispatch before the single exact-head squash. Only the owner
+   merge credential needs merge permission.
+4. Reconcile with `inspectProtectedB2OwnerBaselineSuccessor` from a checkout of
+   the observed protected successor. Set `INPUT_BASELINE_SUCCESSOR_SHA` to
+   that exact SHA, use `RELEASE_V2_BASELINE_READBACK_ONLY`, and keep the policy
+   pin on the predecessor. The read-only entry checks the original completed
+   preview, journal dispatch, exact merged PR and author, owner identity,
+   signature, successor policy bytes and fresh provider observations. It may
+   be used after loss of the merge response. Keep the stamped intent pending
+   if GitHub cannot prove the effect. The journal admits no second merge.
+5. With an open consent, update only the protected environment policy digest
+   to the verified successor in the owner control plane. Confirm the previous
+   value still matches the reviewed predecessor, and verify the exact new
+   value after saving. A pin already at the verified successor needs no
+   write. Treat any third value as drift. Keep environment administration
+   separate from the merge credential.
+6. Run protected `release_v2_baseline` to close the dispatched checkpoint,
+   then `release_v2_final_plan` on the verified successor. Reconcile all
+   receipts before recording `NO_PRODUCTIVE_CHANGES` and closing consent.
 
 ## Supabase automatic-deploy cutover
 

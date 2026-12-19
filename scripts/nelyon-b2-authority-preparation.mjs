@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, posix, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
@@ -12,6 +12,9 @@ const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
 const postgresCatalogEvidenceValues = new WeakMap();
 const pgCronEvidenceValues = new WeakMap();
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const B2_MIGRATION_PATH = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
+export const B2_V1_MIGRATION_SHA256 = '16b1ae5286b8e9fe6e067c49df34769ea2b30df57828fd2309d1fadcbdca7639';
+const B2_V1_MIGRATION_BLOB = 'a1aa467303f9631baf3b3a6816393115c95d4297';
 const REVIEWED_POSTGRES_IMAGE_INDEX_DIGEST = 'sha256:80d7b27c3e8d77cfa7226eee9508671796da214781ff15a35b3670d7ad5ee453';
 const REVIEWED_POSTGRES_AMD64_MANIFEST_DIGEST = 'sha256:b021e96054128399f84f24e39d29c21ee7c7169515e5d9e4e99ff15d5043d1d8';
 const REVIEWED_POSTGRES_IMAGE_ID = 'sha256:2d3ac69ad5c95d81458cc93a6cc6c31a98dfa00cd28f88a0a9358d315e1c357a';
@@ -116,6 +119,41 @@ export const B2_ADVISOR_CHANGED_OBJECT_IDENTITIES = Object.freeze([...new Set([
   ...B2_AUTHORITY_RELATION_SCOPE.filter(identity => identity !== 'public.media_assets')
     .map(identity => `relation:${identity}`),
 ])].sort());
+
+// V1 constants remain byte-for-byte semantic contracts for archived releases.
+// The unshipped passive-tick successor uses an explicit schema-2 catalog.
+export const B2_AUTHORITY_FUNCTION_SCOPE_V2 = Object.freeze([...B2_AUTHORITY_FUNCTION_SCOPE,
+  'public.begin_publication_scheduler_tick_b2_v1(uuid)',
+  'public.complete_publication_scheduler_tick_b2_v1(uuid,jsonb,text)',
+].sort());
+export const B2_AUTHORITY_RELATION_SCOPE_V2 = Object.freeze([...B2_AUTHORITY_RELATION_SCOPE,
+  'private.publication_scheduler_ticks_b2',
+].sort());
+export const B2_AUTHORITY_INDEX_SCOPE_V2 = Object.freeze([...B2_AUTHORITY_INDEX_SCOPE,
+  ...['pkey', 'net_request_id_key', 'pending_idx', 'retention_idx'].map(suffix =>
+    scoped(`private.publication_scheduler_ticks_b2_${suffix}`, 'private.publication_scheduler_ticks_b2')),
+].sort((a, b) => a.identity.localeCompare(b.identity)));
+export const B2_AUTHORITY_CATALOG_RECORD_COUNT_V1 = 113;
+export const B2_AUTHORITY_DATABASE_RECORD_COUNT_V1 = 105;
+export const B2_AUTHORITY_CATALOG_RECORD_COUNT_V2 = 123;
+export const B2_AUTHORITY_DATABASE_RECORD_COUNT_V2 = 115;
+export const B2_ADVISOR_CHANGED_OBJECT_IDENTITIES_V2 = Object.freeze([...new Set([
+  ...B2_AUTHORITY_FUNCTION_SCOPE_V2.map(identity => `function:${identity.replace(/\(.*$/u, '')}`),
+  ...B2_AUTHORITY_RELATION_SCOPE_V2.filter(identity => identity !== 'public.media_assets')
+    .map(identity => `relation:${identity}`),
+])].sort());
+
+function catalogScope(schemaVersion) {
+  if (schemaVersion === 1) return { functions: B2_AUTHORITY_FUNCTION_SCOPE,
+    relations: B2_AUTHORITY_RELATION_SCOPE, indexes: B2_AUTHORITY_INDEX_SCOPE,
+    changedObjects: B2_ADVISOR_CHANGED_OBJECT_IDENTITIES, rawCount: 66,
+    recordCount: B2_AUTHORITY_CATALOG_RECORD_COUNT_V1 };
+  if (schemaVersion === 2) return { functions: B2_AUTHORITY_FUNCTION_SCOPE_V2,
+    relations: B2_AUTHORITY_RELATION_SCOPE_V2, indexes: B2_AUTHORITY_INDEX_SCOPE_V2,
+    changedObjects: B2_ADVISOR_CHANGED_OBJECT_IDENTITIES_V2, rawCount: 73,
+    recordCount: B2_AUTHORITY_CATALOG_RECORD_COUNT_V2 };
+  fail();
+}
 
 export const B2_AUTHORITY_EDGE_FUNCTION_SCOPE = Object.freeze([
   ['ai-handoff', false],
@@ -539,8 +577,9 @@ function exactIdentityRows(rows, expected, relation = false) {
       || relation && rows[index].value.relation !== wanted.relation) fail();
   }
 }
-function catalogRows(input) {
-  if (!Array.isArray(input) || input.length !== 66) fail();
+function catalogRows(input, schemaVersion = 1) {
+  const scope = catalogScope(schemaVersion);
+  if (!Array.isArray(input) || input.length !== scope.rawCount) fail();
   const rows = input.map(row => {
     own(row, ['kind', 'value']);
     if (!['function', 'index', 'policy', 'relation', 'trigger'].includes(row.kind)) fail();
@@ -548,33 +587,68 @@ function catalogRows(input) {
   });
   const keys = rows.map(row => `${row.kind}\0${row.value.identity}`);
   if (new Set(keys).size !== keys.length || keys.some((key, index) => index > 0 && key <= keys[index - 1])) fail();
-  exactIdentityRows(rows.filter(row => row.kind === 'function'), B2_AUTHORITY_FUNCTION_SCOPE);
-  exactIdentityRows(rows.filter(row => row.kind === 'relation'), B2_AUTHORITY_RELATION_SCOPE);
+  exactIdentityRows(rows.filter(row => row.kind === 'function'), scope.functions);
+  exactIdentityRows(rows.filter(row => row.kind === 'relation'), scope.relations);
   exactIdentityRows(rows.filter(row => row.kind === 'policy'), B2_AUTHORITY_POLICY_SCOPE, true);
   exactIdentityRows(rows.filter(row => row.kind === 'trigger'), B2_AUTHORITY_TRIGGER_SCOPE, true);
-  exactIdentityRows(rows.filter(row => row.kind === 'index'), B2_AUTHORITY_INDEX_SCOPE, true);
+  exactIdentityRows(rows.filter(row => row.kind === 'index'), scope.indexes, true);
   return rows;
 }
-function functionSecurityRows(input) {
-  if (!Array.isArray(input) || input.length !== B2_AUTHORITY_FUNCTION_SCOPE.length) fail();
+function functionSecurityRows(input, schemaVersion = 1) {
+  const scope = catalogScope(schemaVersion);
+  if (!Array.isArray(input) || input.length !== scope.functions.length) fail();
   return input.map((row, index) => {
     own(row, ['identity', 'owner', 'securityDefiner', 'searchPath', 'definitionSha256', 'acl', 'execute']);
-    if (row.identity !== B2_AUTHORITY_FUNCTION_SCOPE[index]) fail();
+    if (row.identity !== scope.functions[index]) fail();
     text(row.owner); bool(row.securityDefiner); strings(row.searchPath); exactDigest(row.definitionSha256);
     acl(row.acl, ['EXECUTE']); access(row.execute);
     return copy(row);
   });
 }
-function relationAclRows(input) {
-  if (!Array.isArray(input) || input.length !== B2_AUTHORITY_RELATION_SCOPE.length) fail();
+function relationAclRows(input, schemaVersion = 1) {
+  const scope = catalogScope(schemaVersion);
+  if (!Array.isArray(input) || input.length !== scope.relations.length) fail();
   return input.map((row, index) => {
     own(row, ['identity', 'owner', 'rls', 'forceRls', 'acl', 'access']);
-    if (row.identity !== B2_AUTHORITY_RELATION_SCOPE[index]) fail();
+    if (row.identity !== scope.relations[index]) fail();
     text(row.owner); bool(row.rls); bool(row.forceRls);
     acl(row.acl, ['DELETE', 'INSERT', 'MAINTAIN', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE']);
     access(row.access);
     return { identity: row.identity, acl: copy(row.acl), access: copy(row.access) };
   });
+}
+
+function assertV2TickCatalogSecurity(rows, functions, relations) {
+  for (const identity of ['public.begin_publication_scheduler_tick_b2_v1(uuid)',
+    'public.complete_publication_scheduler_tick_b2_v1(uuid,jsonb,text)']) {
+    const facts = rows.find(row => row.kind === 'function' && row.value.identity === identity)?.value;
+    const security = functions.find(row => row.identity === identity);
+    if (!facts || facts.owner !== 'postgres' || facts.execute !== false || facts.securityDefiner !== true
+      || canonicalB2AuthorityJson(facts.searchPath) !== canonicalB2AuthorityJson(['search_path=""'])
+      || !security || canonicalB2AuthorityJson(security.execute)
+        !== canonicalB2AuthorityJson({ anon: false, authenticated: false, public: false, service_role: true })
+      || canonicalB2AuthorityJson(security.acl) !== canonicalB2AuthorityJson([
+        { grantee: 'postgres', privilege_type: 'EXECUTE', is_grantable: false },
+        { grantee: 'service_role', privilege_type: 'EXECUTE', is_grantable: false },
+      ])) fail();
+  }
+  const identity = 'private.publication_scheduler_ticks_b2';
+  const facts = rows.find(row => row.kind === 'relation' && row.value.identity === identity)?.value;
+  const security = relations.find(row => row.identity === identity);
+  if (security) {
+    access(security.access);
+    acl(security.acl, ['DELETE', 'INSERT', 'MAINTAIN', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE']);
+  }
+  if (!facts || facts.owner !== 'postgres' || facts.rls !== true || facts.forceRls !== true
+    || !security || Object.values(security.access).some(value => value !== false)
+    || security.acl.some(row => row.grantee !== 'postgres' || row.is_grantable !== false)
+    || (Object.hasOwn(security, 'rls') && (security.rls !== true || security.forceRls !== true || security.owner !== 'postgres'))) fail();
+  for (const suffix of ['pkey', 'net_request_id_key', 'pending_idx', 'retention_idx']) {
+    const row = rows.find(item => item.kind === 'index'
+      && item.value.identity === `private.publication_scheduler_ticks_b2_${suffix}`)?.value;
+    if (!row || row.relation !== identity || row.valid !== true || row.ready !== true
+      || row.unique !== ['pkey', 'net_request_id_key'].includes(suffix)) fail();
+  }
 }
 function capabilityCore(value) {
   const core = copy(value); delete core.capabilitySha256; return core;
@@ -585,7 +659,7 @@ function postgresCatalogEvidenceEnvelope(input) {
       'functionSecurityRows', 'relationAclRows', 'capabilitySha256']);
     exactDigest(input.capabilitySha256);
     if (sha256(canonicalB2AuthorityJson(capabilityCore(input))) !== input.capabilitySha256
-      || input.schemaVersion !== 1 || input.kind !== 'nelyon-b2-postgres-catalog-evidence-v1'
+      || ![1, 2].includes(input.schemaVersion) || input.kind !== `nelyon-b2-postgres-catalog-evidence-v${input.schemaVersion}`
       || input.result !== 'VERIFIED' || input.mintEligibility !== 'CATALOG_COMPONENT_ONLY') fail();
     own(input.provenance, ['image', 'imageId', 'imageRepoDigest', 'imageOs', 'imageArchitecture', 'imagePlatform',
       'postgresMajor', 'database', 'migrationSha256', 'catalogSqlSha256', 'rpcSecuritySqlSha256',
@@ -599,7 +673,10 @@ function postgresCatalogEvidenceEnvelope(input) {
       exactDigest(input.provenance[key]);
     }
     const value = copy(input);
-    catalogRows(value.catalogRows); functionSecurityRows(value.functionSecurityRows); relationAclRows(value.relationAclRows);
+    catalogRows(value.catalogRows, value.schemaVersion);
+    functionSecurityRows(value.functionSecurityRows, value.schemaVersion);
+    relationAclRows(value.relationAclRows, value.schemaVersion);
+    if (value.schemaVersion === 2) assertV2TickCatalogSecurity(value.catalogRows, value.functionSecurityRows, value.relationAclRows);
     return value;
 }
 
@@ -681,9 +758,23 @@ export function sanitizeB2ReviewedProofEnvironment(input) {
   } catch { fail(); }
 }
 
-function runReviewedProof(spec) {
+/** Read the exact input of the isolated proof, with the V1 fixture retained
+ * by digest for historical authority recovery and regression checks. */
+export function readB2DisposableProofMigration(catalogVersion) {
+  if (![1, 2].includes(catalogVersion)) fail();
+  if (catalogVersion === 2) {
+    return readFileSync(resolve(REPOSITORY_ROOT, B2_MIGRATION_PATH), 'utf8').replace(/\r\n/gu, '\n');
+  }
+  const bytes = execFileSync('git', ['--no-replace-objects', 'cat-file', 'blob', B2_V1_MIGRATION_BLOB],
+    { cwd: REPOSITORY_ROOT, windowsHide: true, timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] });
+  if (sha256(bytes) !== B2_V1_MIGRATION_SHA256) fail();
+  return bytes.toString('utf8');
+}
+
+function runReviewedProof(spec, catalogVersion = 1) {
   const runner = fixedReviewedRunnerPath(spec.path);
-  const output = execFileSync(process.execPath, [runner, '--authority-evidence'], {
+  const output = execFileSync(process.execPath, [runner, '--authority-evidence',
+    ...(catalogVersion === 2 ? ['--catalog-v2'] : [])], {
     cwd: REPOSITORY_ROOT, env: sanitizeB2ReviewedProofEnvironment(process.env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true, timeout: 20 * 60 * 1000, maxBuffer: 128 * 1024 * 1024,
   });
@@ -697,10 +788,14 @@ function runReviewedProof(spec) {
  * opaque in-process capabilities. No caller-provided JSON or digest crosses
  * this authority boundary.
  */
-export function runB2ReviewedAuthorityEvidenceProofs() {
+export function runB2ReviewedAuthorityEvidenceProofs(options = {}) {
   try {
-    const catalogValue = postgresCatalogEvidenceEnvelope(runReviewedProof(REVIEWED_PROOF_RUNNERS.catalog));
-    const cronValue = realPgCronEvidenceEnvelope(runReviewedProof(REVIEWED_PROOF_RUNNERS.cron));
+    own(options, Object.hasOwn(options, 'catalogVersion') ? ['catalogVersion'] : []);
+    const catalogVersion = options.catalogVersion ?? 1;
+    catalogScope(catalogVersion);
+    const catalogValue = postgresCatalogEvidenceEnvelope(runReviewedProof(REVIEWED_PROOF_RUNNERS.catalog, catalogVersion));
+    if (catalogValue.schemaVersion !== catalogVersion) fail();
+    const cronValue = realPgCronEvidenceEnvelope(runReviewedProof(REVIEWED_PROOF_RUNNERS.cron, catalogVersion));
     const catalogEvidence = Object.freeze(Object.create(null));
     const pgCronEvidence = Object.freeze(Object.create(null));
     postgresCatalogEvidenceValues.set(catalogEvidence, catalogValue);
@@ -712,13 +807,18 @@ export function runB2ReviewedAuthorityEvidenceProofs() {
 /** Build the exact private successor catalog from both branded real components. */
 export function normalizeB2SuccessorCatalogFromDisposableEvidence(input) {
   try {
-    own(input, ['catalogEvidence', 'pgCronEvidence', 'functionInventory']);
+    const hasDigest = Object.hasOwn(input, 'expectedMigrationSha256');
+    own(input, ['catalogEvidence', 'pgCronEvidence', 'functionInventory', ...(hasDigest ? ['expectedMigrationSha256'] : [])]);
     const catalogEvidence = postgresCatalogEvidenceValues.get(input.catalogEvidence);
     const pgCronEvidence = pgCronEvidenceValues.get(input.pgCronEvidence);
     if (!catalogEvidence || !pgCronEvidence
-      || catalogEvidence.provenance.migrationSha256 !== pgCronEvidence.provenance.migrationSha256) fail();
-    const base = catalogRows(catalogEvidence.catalogRows);
-    const functionSecurity = functionSecurityRows(catalogEvidence.functionSecurityRows);
+      || catalogEvidence.provenance.migrationSha256 !== pgCronEvidence.provenance.migrationSha256
+      || (hasDigest && (!HEX64.test(input.expectedMigrationSha256 ?? '')
+        || catalogEvidence.provenance.migrationSha256 !== input.expectedMigrationSha256))) fail();
+    const schemaVersion = catalogEvidence.schemaVersion;
+    const scope = catalogScope(schemaVersion);
+    const base = catalogRows(catalogEvidence.catalogRows, schemaVersion);
+    const functionSecurity = functionSecurityRows(catalogEvidence.functionSecurityRows, schemaVersion);
     const functionFacts = new Map(base.filter(row => row.kind === 'function').map(row => [row.value.identity, row.value]));
     const functions = functionSecurity.map(row => {
       const facts = functionFacts.get(row.identity);
@@ -727,7 +827,7 @@ export function normalizeB2SuccessorCatalogFromDisposableEvidence(input) {
         || facts.definitionSha256 !== row.definitionSha256) fail();
       return { identity: row.identity, acl: row.acl, execute: row.execute };
     });
-    const relations = relationAclRows(catalogEvidence.relationAclRows);
+    const relations = relationAclRows(catalogEvidence.relationAclRows, schemaVersion);
     const cron = catalogValue('cron_job', pgCronEvidence.cronRecord);
     const inventory = copy(input.functionInventory);
     if (inventory.length !== B2_AUTHORITY_EDGE_FUNCTION_SCOPE.length) fail();
@@ -744,8 +844,8 @@ export function normalizeB2SuccessorCatalogFromDisposableEvidence(input) {
       ...relations.map(value => record('relation_acl', value)),
       ...inventory.map(value => record('function_inventory', value)),
     ];
-    if (records.length !== 113) fail();
-    return Object.freeze({ schemaVersion: 1, records: Object.freeze(sortRecords(records)) });
+    if (records.length !== scope.recordCount) fail();
+    return Object.freeze({ schemaVersion, records: Object.freeze(sortRecords(records)) });
   } catch { fail(); }
 }
 
@@ -759,7 +859,8 @@ function baselineItem(value) {
 }
 function parsedCatalog(catalog) {
   own(catalog, ['schemaVersion', 'records']);
-  if (catalog.schemaVersion !== 1 || !Array.isArray(catalog.records)) fail();
+  const scope = catalogScope(catalog.schemaVersion);
+  if (!Array.isArray(catalog.records)) fail();
   const rows = catalog.records.map(item => {
     own(item, ['kind', 'identity', 'expectedCanonicalJson', 'expectedSha256']);
     exactDigest(item.expectedSha256);
@@ -768,7 +869,7 @@ function parsedCatalog(catalog) {
     if (value.identity !== item.identity || canonicalB2AuthorityJson(value) !== item.expectedCanonicalJson) fail();
     return { ...item, value };
   });
-  if (rows.length !== 113) fail();
+  if (rows.length !== scope.recordCount) fail();
   const keys = rows.map(row => `${row.kind}\0${row.identity}`);
   if (new Set(keys).size !== keys.length || keys.some((key, index) => index > 0 && key <= keys[index - 1])) fail();
   const exact = (kind, expected, relation = false) => {
@@ -780,13 +881,18 @@ function parsedCatalog(catalog) {
         || relation && selected[index].value.relation !== wanted.relation) fail();
     }
   };
-  exact('function', B2_AUTHORITY_FUNCTION_SCOPE);
-  exact('function_acl', B2_AUTHORITY_FUNCTION_SCOPE);
-  exact('relation', B2_AUTHORITY_RELATION_SCOPE);
-  exact('relation_acl', B2_AUTHORITY_RELATION_SCOPE);
+  exact('function', scope.functions);
+  exact('function_acl', scope.functions);
+  exact('relation', scope.relations);
+  exact('relation_acl', scope.relations);
   exact('policy', B2_AUTHORITY_POLICY_SCOPE, true);
   exact('trigger', B2_AUTHORITY_TRIGGER_SCOPE, true);
-  exact('index', B2_AUTHORITY_INDEX_SCOPE, true);
+  exact('index', scope.indexes, true);
+  if (catalog.schemaVersion === 2) {
+    assertV2TickCatalogSecurity(rows,
+      rows.filter(row => row.kind === 'function_acl').map(row => row.value),
+      rows.filter(row => row.kind === 'relation_acl').map(row => row.value));
+  }
   const cron = rows.filter(row => row.kind === 'cron_job');
   if (cron.length !== 1 || canonicalB2AuthorityJson(cron[0].value) !== canonicalB2AuthorityJson({
     active: true, commandSha256: sha256('select public.wake_scheduled_publications_b2_v1()'),
@@ -822,7 +928,7 @@ function finding(value) {
   if (!['INFO', 'WARN', 'ERROR'].includes(value.severity) || value.identity !== `advisor:${value.fingerprint}`) fail();
   return copy(value);
 }
-function advisorOrigin(value) {
+function advisorOrigin(value, schemaVersion = 1) {
   own(value, ['repository', 'transitionId', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'integrationBaseSha',
     'migration', 'changedObjectIdentities', 'contractSha256', 'verifierSha256', 'testsSha256']);
   if (value.repository !== 'andressan101989/ClipDAG-9bh0w4-26004-20260525'
@@ -836,7 +942,7 @@ function advisorOrigin(value) {
   if (!Number.isSafeInteger(value.migration.byteLength) || value.migration.byteLength < 1) fail();
   if (!Array.isArray(value.changedObjectIdentities)
     || canonicalB2AuthorityJson(value.changedObjectIdentities)
-      !== canonicalB2AuthorityJson(B2_ADVISOR_CHANGED_OBJECT_IDENTITIES)) fail();
+      !== canonicalB2AuthorityJson(catalogScope(schemaVersion).changedObjects)) fail();
   return copy(value);
 }
 function claimProjection(facts, successorRows, origin) {
@@ -865,7 +971,8 @@ function claimProjection(facts, successorRows, origin) {
 export function computeB2AdvisorAuthorizations({ baselineItems, findings, successorCatalog, origin }) {
   try {
     if (!Array.isArray(baselineItems) || !Array.isArray(findings)) fail();
-    const items = baselineItems.map(baselineItem); const facts = findings.map(finding); const context = advisorOrigin(origin);
+    const items = baselineItems.map(baselineItem); const facts = findings.map(finding);
+    const context = advisorOrigin(origin, successorCatalog?.schemaVersion);
     if (items.length !== facts.length || items.length > 1024) fail();
     const catalog = parsedCatalog(successorCatalog);
     items.sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));

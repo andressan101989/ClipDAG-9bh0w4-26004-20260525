@@ -28,6 +28,26 @@ function bootstrapMembers(source, plane) {
   });
 }
 
+test('main base check covers PRs regardless of changed paths and has no production capability', () => {
+  const baseCheck = readFileSync(new URL('../.github/workflows/nelyon-main-base-verification.yml', import.meta.url), 'utf8')
+    .replace(/\r\n?/gu, '\n');
+  assert.match(baseCheck, /^on:\n  pull_request:\n    branches:\n      - main\n    types:/mu);
+  assert.match(baseCheck, /\n      - (?:opened|synchronize|reopened|ready_for_review|edited)\n/u);
+  assert.match(baseCheck, /^permissions:\n  contents: read\n\njobs:/mu);
+  assert.match(baseCheck, /\n    name: nelyon-main-base-proof\n/u);
+  const verifyLiveBase = 'gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha';
+  const verifyAncestry = 'gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1"';
+  const beforeCompare = baseCheck.indexOf(verifyLiveBase);
+  const compare = baseCheck.indexOf(verifyAncestry);
+  const afterCompare = baseCheck.lastIndexOf(verifyLiveBase);
+  assert.ok(beforeCompare > 0 && beforeCompare < compare && compare < afterCompare,
+    'the check must read live main before and after comparison, because the PR event can report a stale base');
+  assert.equal((baseCheck.match(/"\$current_base" == "\$BASE_SHA"/gu) ?? []).length, 2);
+  assert.match(baseCheck, /gh api "repos\/\$GITHUB_REPOSITORY\/compare\/\$BASE_SHA\.\.\.\$HEAD_SHA\?per_page=1"/u);
+  assert.match(baseCheck, /--jq '\.merge_base_commit\.sha' \| grep --fixed-strings --line-regexp -- "\$BASE_SHA"/u);
+  assert.doesNotMatch(baseCheck, /paths(?:-ignore)?:|pull_request_target:|workflow_dispatch:|\n\s+(?:if|uses|environment):|secrets\.|:\s*write\b/u);
+});
+
 test('authority observation is a separate terminal workflow mode and skips the normal plan plane', () => {
   assert.match(workflow, /\n\s+- authority_observe\n/u);
   assert.match(workflow, /run-name:.*authority_observe/u);
@@ -36,6 +56,127 @@ test('authority observation is a separate terminal workflow mode and skips the n
   const observer = job('authority-observation', 'authority-issue');
   assert.match(observer, /if:\s*\$\{\{ inputs\.mode == 'authority_observe' \}\}/u);
   assert.doesNotMatch(observer, /needs:\s*\[?plan/u);
+});
+
+test('V2 material preparation is a terminal read-only path in the canonical release workflow', () => {
+  assert.match(workflow, /\n\s+- release_v2_material\n/u);
+  const material = job('release-v2-material', 'release-v2-owner-review');
+  assert.match(material, /if:\s*\$\{\{ inputs\.mode == 'release_v2_material'/u);
+  assert.match(material, /prepareB2ReleaseMaterialScope/u);
+  assert.match(material, /GITHUB_SHA/u);
+  assert.match(material, /persist-credentials:\s*false/u);
+  assert.match(material, /node-version:\s*'24\.21\.0'/u);
+  assert.match(material, /name:\s*nelyon-b2-release-material-/u);
+  assert.doesNotMatch(material, /environment:|secrets\.|actions:\s*write|deployments:\s*write|\bauthority-issue\b/u);
+  const plan = job('plan', 'private-authority-check');
+  assert.match(plan, /inputs\.mode != 'release_v2_material'/u);
+});
+
+test('V2 owner review uses a dedicated environment and cannot enter the production plan plane', () => {
+  const review = job('release-v2-owner-review', 'r2-runtime-access-probe');
+  assert.match(review, /environment:\s*nelyon-release-owner-consent/u);
+  assert.match(review, /name:\s*Record persistent B2 owner consent/u);
+  assert.match(review, /inputs\.mode == 'release_v2_approve'/u);
+  assert.match(review, /inputs\.mode == 'release_v2_revoke'/u);
+  assert.match(review, /needs:\s*release-v2-material/u);
+  assert.match(review, /github\.actor_id == vars\.NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.doesNotMatch(review, /secrets\.|:\s*write\b|env:\s*production/u);
+  const plan = job('plan', 'private-authority-check');
+  for (const mode of ['release_v2_approve', 'release_v2_revoke']) {
+    assert.ok(plan.includes(`inputs.mode != '${mode}'`), `${mode} must skip production`);
+  }
+});
+
+test('V2 registration authenticates an already completed review and cannot enter deployment', () => {
+  const registrar = job('release-v2-consent', 'release-v2-material');
+  assert.match(registrar, /inputs\.mode == 'release_v2_record'/u);
+  assert.match(registrar, /environment:\s*production/u);
+  assert.match(registrar, /actions:\s*read/u);
+  assert.match(registrar, /Authenticate and record completed B2 review/u);
+  assert.match(registrar, /authenticatePersistentOwnerDecision/u);
+  assert.match(registrar, /dispatcherId:\s*env\.NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.match(registrar, /createProtectedB2JournalStore/u);
+  assert.match(registrar, /prepareB2ReleaseMaterialScope/u);
+  const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');
+  assert.ok(planBoundary > 0);
+  const steps = registrar.split('\n      - name: ');
+  const journalStepNames = [
+    'Initialize only the protected B2 journal genesis',
+    'Authenticate and record completed B2 review',
+    'Verify exact B2 migration plan with persistent consent',
+  ];
+  const [initialize, record] = journalStepNames.map(name => steps.find(step => step.startsWith(name + '\n')));
+  assert.ok(initialize && record);
+  assert.match(initialize, /if:.*inputs\.mode == 'release_v2_journal_initialize' \}\}/u);
+  assert.match(initialize, /initializeProtectedB2JournalGenesis\(\{ environment: process\.env \}\)/u);
+  assert.doesNotMatch(initialize, /SUPABASE_|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|control\.record|executeProtectedB2Persistent|createProtectedB2JournalStore/u);
+  assert.match(record, /if:.*inputs\.mode == 'release_v2_record' \}\}/u);
+  assert.doesNotMatch(record, /initializeProtectedB2JournalGenesis|executeProtectedB2Persistent/u);
+  assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
+  assert.match(record, /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER:.*secrets\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
+  assert.match(record, /signB2PersistentOwnerDecision\(review, env\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER\)/u);
+  assert.match(record, /control\.record\(attested, evidence\)/u);
+  assert.doesNotMatch(registrar, /deployments:\s*write|id-token:\s*write|cancel-in-progress:\s*true/u);
+  assert.match(registrar, /group:.*release_v2_record.*nelyon-owner-decision.*\|\| 'nelyon-supabase-production'/u);
+  assert.match(registrar, /queue:\s*max/u);
+  for (const group of workflow.matchAll(/group: nelyon-supabase-production\n([^\n]+)/gu)) {
+    assert.match(group[1], /queue:\s*max/u);
+  }
+  const controlledPlan = registrar.slice(planBoundary);
+  assert.match(controlledPlan, /NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY:.*vars\.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY/u);
+  assert.doesNotMatch(controlledPlan, /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
+  assert.match(controlledPlan, /inputs\.mode == 'release_v2_plan'/u);
+  assert.match(controlledPlan, /executeProtectedB2PersistentPlan/u);
+  assert.match(controlledPlan, /NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.doesNotMatch(controlledPlan, /db push|functions deploy|authority-issue|release_v2_record|release_v2_journal_initialize/u);
+  assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY:'));
+  assert.ok(registrar.indexOf('Verify exact protected runtime') < registrar.indexOf('NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN:'));
+  for (const [binding, source] of [
+    ['NELYON_RELEASE_JOURNAL_GENESIS_SHA256', 'vars'],
+    ['NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN', 'secrets'],
+  ]) {
+    const assignment = new RegExp(`^[ \t]+${binding}: (.*)$`, 'gmu');
+    const scopedBindings = steps.flatMap(step => [...step.matchAll(assignment)].map(([, value]) =>
+      [step.split('\n', 1)[0], value]));
+    assert.deepEqual(scopedBindings, journalStepNames.map(name => [name, `\${{ ${source}.${binding} }}`]), binding);
+  }
+  assert.doesNotMatch(registrar, /createR2B2ReleaseJournalStore/u);
+  const plan = job('plan', 'private-authority-check');
+  assert.match(plan, /inputs\.mode != 'release_v2_record'/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_journal_initialize'/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_plan'/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_gate'/u);
+  assert.match(controlledPlan, /executeProtectedB2PersistentGate/u);
+  assert.match(workflow, /\n\s+- release_v2_authority\n/u);
+  assert.match(controlledPlan, /inputs\.mode == 'release_v2_authority'/u);
+  assert.match(controlledPlan, /executeProtectedB2PersistentAuthority/u);
+  assert.match(controlledPlan, /NELYON_B2_DOCKER_BIN: \/usr\/bin\/docker/u);
+  assert.match(plan, /inputs\.mode != 'release_v2_authority'/u);
+  for (const [mode, executor] of [['migrations', 'executeProtectedB2PersistentMigrations'],
+    ['functions', 'executeProtectedB2PersistentFunctions']]) {
+    assert.ok(registrar.includes(`['release_v2_${mode}', ${executor}]`));
+    assert.ok(plan.includes(`inputs.mode != 'release_v2_${mode}'`));
+  }
+  assert.match(registrar, /supabase\/setup-cli@[a-f0-9]{40}\n\s*with:\n\s*version: '2\.120\.0'/u);
+  assert.match(controlledPlan, /NELYON_SUPABASE_CLI_SHA256:.*vars\.NELYON_SUPABASE_CLI_SHA256/u);
+});
+
+test('V2 closure modes use the protected dispatcher, journal and exact checkout', () => {
+  const closure = job('release-v2-consent', 'release-v2-material');
+  const plan = job('plan', 'private-authority-check');
+  for (const [mode, stage] of [['postcheck', 'Postcheck'], ['baseline', 'Baseline'], ['final_plan', 'FinalPlan']]) {
+    const name = `release_v2_${mode}`;
+    assert.ok(workflow.includes(`- ${name}\n`));
+    assert.ok(closure.includes(`['${name}', executeProtectedB2Persistent${stage}]`));
+    assert.ok(plan.includes(`inputs.mode != '${name}'`));
+  }
+  assert.match(closure, /github\.actor_id == vars\.NELYON_RELEASE_DISPATCHER_ID/u);
+  assert.match(closure, /environment:\s*production/u);
+  assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
+  assert.match(closure, /git diff --name-only "\$INPUT_APPROVED_SHA" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);
+  assert.match(closure, /release_v2_migrations\|release_v2_functions\) export NELYON_SUPABASE_CLI_SHIM/u);
+  assert.match(closure, /if: .*release_v2_baseline.*steps\.release-v2-stage\.outputs\.baseline_proposal/u);
+  assert.doesNotMatch(closure, /(?:contents|pull-requests):\s*write|\b(?:git push|gh pr merge)\b/u);
 });
 
 test('authority issuance is an isolated terminal owner-dispatch path with protected concurrency and no deployment plane', () => {

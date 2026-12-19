@@ -19,7 +19,7 @@ import {
 } from '../scripts/nelyon-b2-authority-preparation.mjs';
 import { buildPrivateRuntimeClosure } from '../scripts/nelyon-private-runtime-closure.mjs';
 import { createReleaseAuthorityContext } from '../scripts/nelyon-release-authority-context.mjs';
-import { b2DatabaseFunctionMatrix } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
+import { b2DatabaseFunctionMatrix, readHistoricalB2Migration } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
 import { b2SyntheticCompleteSuccessorCatalog } from './fixtures/nelyonB2CompleteAuthorityFixture.mjs';
 import { b2HistoricalCapture, b2ChainedCapture } from './fixtures/nelyonB2HistoricalCapture.mjs';
 
@@ -2830,6 +2830,62 @@ test('B2 cron postcheck accepts only the exact scheduled-publication wake delta'
   const pre = snapshot([existing]);
   const post = snapshot([existing, added]);
   assert.equal(adapter.verifyCronSnapshotTransition(pre, post, transition), true);
+  const earlier = { version: '20260107053930', name: 'baseline' };
+  const deployed = { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' };
+  const beforeItems = [{ fingerprint: 'a'.repeat(64), level: 'WARN', resource_kind: 'auth' }];
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const baseline = { migration_count: 1, latest_migration: earlier.version + '_' + earlier.name,
+    evidence_digests: {
+      migrations: hash(JSON.stringify([earlier.version + '_' + earlier.name]) + '\n'),
+      cron_security: hash(canonicalJson({ complete: true, cron: adapter.projectCronBaselineItems(pre.items, true),
+        security_findings: beforeItems })),
+    } };
+  const capture = (rows, cron, predecessors = beforeItems) => ({
+    policy: { baseline, security_advisor: { exceptions: [] } }, token: 'fixture-secret', advisorBaselineItems: predecessors,
+    fetchImpl: async (url, init) => {
+      if (url.pathname.endsWith('/database/migrations')) {
+        assert.equal(init.method, 'GET');
+        return Response.json(rows);
+      }
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      assert.equal(init.method, 'POST');
+      assert.deepEqual(JSON.parse(init.body), { query: adapter.CRON_SNAPSHOT_SQL });
+      return Response.json([{ snapshot: cron }], { status: 201 });
+    },
+  });
+  const predecessor = await adapter.captureB2ReleaseMigrationPrestate(capture([earlier], pre));
+  assert.deepEqual(predecessor.cron, pre);
+  const excludedFinding = { fingerprint: 'b'.repeat(64), level: 'WARN', resource_kind: 'function' };
+  const rpcObject = { schema: 'public', name: 'fixture_reviewed_rpc', argument_types: [], identity_arguments: '' };
+  const rpcDefinition = 'CREATE FUNCTION public.fixture_reviewed_rpc() RETURNS int LANGUAGE sql AS $$select 1$$';
+  const rpcAttestation = { acl: [{ grantee: 'postgres', privilege_type: 'EXECUTE', is_grantable: false }],
+    execute: { public: false, anon: false, authenticated: true, service_role: false },
+    owner: 'postgres', search_path: ['search_path=""'], security_definer: true };
+  const exception = { advisor_fingerprint: excludedFinding.fingerprint, object: rpcObject,
+    attestation: { ...rpcAttestation, definition_sha256: hash(rpcDefinition) } };
+  const historic = capture([earlier], pre, [...beforeItems, excludedFinding]);
+  historic.policy.security_advisor.exceptions = [exception];
+  const fetchBase = historic.fetchImpl;
+  let reportedDefinition = rpcDefinition;
+  historic.fetchImpl = async (url, init) => {
+    if (init.body && JSON.parse(init.body).query === adapter.RPC_SECURITY_ATTESTATION_SQL) {
+      assert.deepEqual(JSON.parse(init.body).parameters, [JSON.stringify([{ schema: 'public',
+        name: 'fixture_reviewed_rpc', argument_types: [] }])]);
+      return Response.json([{ ...rpcObject, ...rpcAttestation, definition: reportedDefinition }], { status: 201 });
+    }
+    return fetchBase(url, init);
+  };
+  assert.deepEqual(await adapter.captureB2ReleaseMigrationPrestate(historic), predecessor);
+  reportedDefinition = 'different reviewed definition';
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(historic), /RPC_SECURITY_ATTESTATION_FAILED/u);
+  assert.equal((await adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier], pre), predecessor })).state, 'UNCHANGED');
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], post),
+    predecessor }), { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], post)));
+  await assert.rejects(adapter.captureB2ReleaseMigrationPrestate(capture([earlier], pre, [])));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, deployed], pre), predecessor }));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier], post), predecessor }));
+  await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...capture([earlier, { ...deployed, name: 'other' }], post), predecessor }));
   const mutations = [
     items => items.filter(item => item.jobid !== existing.jobid),
     items => [...items, { ...added, jobid: '20' }],
@@ -2845,6 +2901,435 @@ test('B2 cron postcheck accepts only the exact scheduled-publication wake delta'
   for (const mutate of mutations) assert.throws(() => adapter.verifyCronSnapshotTransition(
     pre, snapshot(mutate(post.items)), transition,
   ), /REMOTE_POSTCHECK_FAILED|INVALID_SNAPSHOT/);
+});
+
+const b2CronOperationBoundary = Object.freeze({jobId:'57',after:'2026-12-12T12:00:00.000Z'});
+function b2CronOperationRow(overrides = {}) {
+  return {
+    jobId:'57',cronCount:1,runId:'3182',cronStatus:'succeeded',
+    cronStart:'2026-12-12T12:01:00.000Z',cronEnd:'2026-12-12T12:01:00.030Z',backendPid:4281,
+    requestId:'10000000-0000-4000-8000-000000000001',netRequestId:'7628',state:'completed_empty',
+    dispatchedAt:'2026-12-12T12:01:00.020Z',workerStart:'2026-12-12T12:01:00.100Z',
+    workerEnd:'2026-12-12T12:01:00.200Z',
+    counters:{claimed:0,published:0,retried:0,terminal:0,stale:0},
+    httpCount:1,httpStatus:200,httpAt:'2026-12-12T12:01:00.210Z',httpOk:true,bodyMatches:true,
+    observedAt:'2026-12-12T12:01:00.300Z',
+    ...overrides,
+  };
+}
+
+test('B2 cron operation verifies an empty natural tick without claiming a publication', async () => {
+  const adapter=await loadAdapter();
+  const proof=adapter.verifyB2ReleaseCronOperation([b2CronOperationRow()],b2CronOperationBoundary);
+  assert.deepEqual(proof,{
+    jobId:'57',runId:'3182',backendPid:4281,requestId:'10000000-0000-4000-8000-000000000001',netRequestId:'7628',
+    cronStartedAt:'2026-12-12T12:01:00.000Z',dispatchedAt:'2026-12-12T12:01:00.020Z',
+    workerFinishedAt:'2026-12-12T12:01:00.200Z',httpRecordedAt:'2026-12-12T12:01:00.210Z',
+    responseObservedAt:'2026-12-12T12:01:00.300Z',
+    httpStatus:200,status:'completed_empty',counts:{claimed:0,published:0,retried:0,terminal:0,stale:0},publicationObserved:false,
+  });
+});
+
+test('B2 cron operation accepts native pg_net recording before worker start without inventing a response-completion timestamp', async () => {
+  const adapter=await loadAdapter();
+  const proof=adapter.verifyB2ReleaseCronOperation([b2CronOperationRow({
+    dispatchedAt:'2026-12-12T12:01:00.053989Z',cronEnd:'2026-12-12T12:01:00.070531Z',
+    httpAt:'2026-12-12T12:01:00.066584Z',workerStart:'2026-12-12T12:01:00.116301Z',
+    workerEnd:'2026-12-12T12:01:00.133572Z',observedAt:'2026-12-12T12:01:00.400000Z',
+  })],b2CronOperationBoundary);
+  assert.equal(proof.status,'completed_empty');
+  assert.equal(proof.httpRecordedAt,'2026-12-12T12:01:00.066Z');
+  assert.equal(proof.responseObservedAt,'2026-12-12T12:01:00.400Z');
+  assert.equal(Object.hasOwn(proof,'httpRespondedAt'),false);
+});
+
+test('B2 cron operation verifies matching activity and derives publication only from published count', async () => {
+  const adapter=await loadAdapter();
+  for(const [counters,publicationObserved] of [
+    [{claimed:3,published:1,retried:1,terminal:1,stale:0},true],
+    [{claimed:2,published:0,retried:1,terminal:0,stale:1},false],
+  ]) {
+    const proof=adapter.verifyB2ReleaseCronOperation([b2CronOperationRow({state:'completed_activity',counters})],b2CronOperationBoundary);
+    assert.deepEqual(proof.counts,counters);assert.equal(proof.publicationObserved,publicationObserved);
+  }
+});
+
+test('B2 cron operation remains pending for a green cron without correlated HTTP or worker completion', async () => {
+  const adapter=await loadAdapter();
+  assert.equal(adapter.verifyB2ReleaseCronOperation([],b2CronOperationBoundary),null);
+  for(const pending of [
+    {httpCount:0,httpStatus:null,httpAt:null,httpOk:null,bodyMatches:null},
+    {cronCount:0,runId:null,cronStatus:null,cronStart:null,cronEnd:null},
+    {cronStatus:'running',cronEnd:null},
+    {state:'dispatched',workerStart:null,workerEnd:null,httpCount:0,httpStatus:null,httpAt:null,httpOk:null,bodyMatches:null},
+    {state:'running',workerEnd:null,httpCount:0,httpStatus:null,httpAt:null,httpOk:null,bodyMatches:null},
+  ]) assert.equal(adapter.verifyB2ReleaseCronOperation([b2CronOperationRow(pending)],b2CronOperationBoundary),null);
+});
+
+test('B2 cron operation rejects wrong or ambiguous tick, cron, and HTTP correlation', async () => {
+  const adapter=await loadAdapter(),verify=row=>adapter.verifyB2ReleaseCronOperation([b2CronOperationRow(row)],b2CronOperationBoundary);
+  const divergent=[
+    {jobId:'58'},{requestId:null},{requestId:'not-a-request'},{netRequestId:null},{netRequestId:'0'},
+    {backendPid:0},{backendPid:1.5},{runId:null},{runId:'0'},{cronCount:2},{httpCount:2},
+    {bodyMatches:false},{state:'unknown'},
+  ];
+  for(const row of divergent) assert.throws(()=>verify(row),{code:'B2_CRON_OPERATION_FAILED'});
+  assert.throws(()=>adapter.verifyB2ReleaseCronOperation([b2CronOperationRow(),b2CronOperationRow()],b2CronOperationBoundary),
+    {code:'B2_CRON_OPERATION_FAILED'});
+  const missing=b2CronOperationRow();delete missing.requestId;
+  assert.throws(()=>adapter.verifyB2ReleaseCronOperation([missing],b2CronOperationBoundary),{code:'B2_CRON_OPERATION_FAILED'});
+});
+
+test('B2 cron operation rejects worker, cron, and HTTP failures even when another correlated subsystem is green', async () => {
+  const adapter=await loadAdapter();
+  for(const failed of [{state:'failed'},{state:'timed_out'},{cronStatus:'failed'},
+    {httpStatus:503},{httpStatus:204},{httpOk:false},{httpOk:null}]) {
+    assert.throws(()=>adapter.verifyB2ReleaseCronOperation([b2CronOperationRow(failed)],b2CronOperationBoundary),
+      {code:'B2_CRON_OPERATION_FAILED'});
+  }
+});
+
+test('B2 cron operation rejects inconsistent or out-of-bounds batch counters and body', async () => {
+  const adapter=await loadAdapter();
+  for(const counters of [
+    {claimed:0,published:1,retried:0,terminal:0,stale:0},
+    {claimed:2,published:1,retried:0,terminal:0,stale:0},
+    {claimed:1,published:-1,retried:2,terminal:0,stale:0},
+    {claimed:1,published:0.5,retried:0.5,terminal:0,stale:0},
+    {claimed:11,published:11,retried:0,terminal:0,stale:0},
+    {claimed:1,published:1,retried:0,terminal:0},
+  ]) {
+    assert.throws(()=>adapter.verifyB2ReleaseCronOperation([b2CronOperationRow({state:'completed_activity',counters})],
+      b2CronOperationBoundary),{code:'B2_CRON_OPERATION_FAILED'});
+  }
+  assert.throws(()=>adapter.verifyB2ReleaseCronOperation([b2CronOperationRow({state:'completed_activity'})],
+    b2CronOperationBoundary),{code:'B2_CRON_OPERATION_FAILED'});
+});
+
+test('B2 cron operation requires a post-deployment tick and chronological provider and worker evidence', async () => {
+  const adapter=await loadAdapter();
+  for(const reversed of [
+    {dispatchedAt:b2CronOperationBoundary.after},
+    {dispatchedAt:'2026-12-12T11:59:59.000Z'},
+    {cronStart:'2026-12-12T12:01:00.021Z'},
+    {cronEnd:'2026-12-12T12:01:00.019Z'},
+    {workerStart:'2026-12-12T12:01:00.019Z'},
+    {workerEnd:'2026-12-12T12:01:00.099Z'},
+    {httpAt:'2026-12-12T12:01:00.019Z'},
+    {httpAt:'2026-12-12T12:01:00.301Z'},
+    {observedAt:'2026-12-12T12:01:00.199Z'},
+    {cronEnd:'2026-12-12T12:01:00.301Z'},
+    {cronStart:null},{cronEnd:null},{workerStart:null},{workerEnd:null},{httpAt:null},{observedAt:null},
+  ]) assert.throws(()=>adapter.verifyB2ReleaseCronOperation([b2CronOperationRow(reversed)],b2CronOperationBoundary),
+    {code:'B2_CRON_OPERATION_FAILED'});
+});
+
+test('V2 B2 database requests include scheduler receipt RPCs while historical requests retain their original scope', async () => {
+  const adapter=await loadAdapter();
+  const oldRequests=adapter.reviewedB2DatabaseFunctionRequests();
+  const requests=adapter.reviewedB2DatabaseFunctionRequestsV2();
+  const id=row=>`${row.schema}.${row.name}(${row.argument_types.join(',').replaceAll(' ','')})`;
+  assert.equal(oldRequests.length,31);assert.equal(requests.length,33);
+  assert.deepEqual(requests.filter(row=>!oldRequests.some(old=>id(old)===id(row))),[
+    {schema:'public',name:'begin_publication_scheduler_tick_b2_v1',argument_types:['uuid']},
+    {schema:'public',name:'complete_publication_scheduler_tick_b2_v1',argument_types:['uuid','jsonb','text']},
+  ]);
+  assert.equal(adapter.B2_DATABASE_RELATION_SCOPE.includes('private.publication_scheduler_ticks_b2'),false);
+  assert.equal(adapter.B2_DATABASE_RELATION_SCOPE_V2.includes('private.publication_scheduler_ticks_b2'),true);
+});
+
+test('V2 B2 migration capture uses the complete new catalog scope and rejects missing tick authority or grants drift', async () => {
+  const adapter=await loadAdapter(),matrix=b2DatabaseFunctionMatrix({schemaVersion:2});
+  const successorCatalog=b2SyntheticCompleteSuccessorCatalog({schemaVersion:2});
+  const beforeRows=[{version:'20261107053930',name:'web_control_centers_b1_qa_c3_draft_list_recovery'}];
+  const postRows=[...beforeRows,{version:'20261108061946',name:'web_control_centers_b2_scheduled_publishing'}];
+  const cron=cronSnapshot(),contract=adapter.B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job;
+  const afterCron={...cron,count:1,items:[{jobid:'57',jobname:contract.jobname,schedule:contract.schedule,
+    database:contract.database,username:contract.username,active:true,nodename:'localhost',nodeport:5432,
+    command_sha256:sha256(contract.command),legacy_normalized_command_sha256:contract.normalized_command_sha256}]};
+  const baseline={migration_count:1,latest_migration:'20261107053930_web_control_centers_b1_qa_c3_draft_list_recovery',
+    evidence_digests:{migrations:sha256(canonicalJson(['20261107053930_web_control_centers_b1_qa_c3_draft_list_recovery'])),
+      cron_security:sha256(canonicalJson({complete:true,cron:[],security_findings:[]}))}};
+  const predecessor={ledgerSha256:sha256(canonicalJson(beforeRows)),cron,historicalAdvisorItems:[]};
+  const databaseRecords=successorCatalog.records.filter(row=>row.kind!=='function_inventory');
+  const catalog=databaseRecords.filter(row=>!['function_acl','relation_acl'].includes(row.kind))
+    .map(row=>({kind:row.kind,value:JSON.parse(row.expectedCanonicalJson)}));
+  const relationRows=databaseRecords.filter(row=>row.kind==='relation_acl').map(row=>({
+    ...JSON.parse(row.expectedCanonicalJson),owner:'postgres',rls:true,forceRls:true}));
+  let mode='exact';const queries=[];
+  const capture=selected=>adapter.captureB2ReleaseMigrationProgress({policy:{baseline},predecessor,
+    successorCatalog:selected??successorCatalog,token:'synthetic-catalog-only',fetchImpl:async(url,options)=>{
+      if(options.method==='GET')return jsonResponse(postRows);
+      assert.equal(url.pathname,'/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      const {query,parameters}=JSON.parse(options.body);queries.push(query);
+      if(query===adapter.CRON_SNAPSHOT_SQL)return jsonResponse([{snapshot:afterCron}],201);
+      if(query===adapter.B2_CATALOG_SQL_V2) return jsonResponse(mode==='missing'
+        ?catalog.filter(row=>row.value.identity!=='private.publication_scheduler_ticks_b2'):catalog,201);
+      if(query===adapter.RPC_SECURITY_ATTESTATION_SQL) {
+        assert.deepEqual(JSON.parse(parameters[0]),adapter.reviewedB2DatabaseFunctionRequestsV2());
+        return jsonResponse(matrix.rows,201);
+      }
+      assert.equal(query,adapter.B2_RELATION_ACL_SQL_V2);
+      const rows=structuredClone(relationRows);
+      if(mode==='grants')rows.find(row=>row.identity==='private.publication_scheduler_ticks_b2').access.authenticated=true;
+      return jsonResponse(rows,201);
+    }});
+  const result=await capture();
+  assert.equal(result.state,'VERIFIED');assert.equal(result.catalog.count,115);
+  assert.equal(result.catalog.sha256,sha256(canonicalJson(databaseRecords)));
+  assert.equal(queries.includes(adapter.B2_CATALOG_SQL),false);
+  assert.equal(queries.includes(adapter.B2_RELATION_ACL_SQL),false);
+  for(mode of ['missing','grants'])await assert.rejects(capture(),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
+  mode='exact';
+  await assert.rejects(capture({...successorCatalog,schemaVersion:1}),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
+  await assert.rejects(capture({...successorCatalog,records:successorCatalog.records.filter(row=>
+    row.identity!=='private.publication_scheduler_ticks_b2')}),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
+});
+
+test('protected B2 plan rejects drift in earlier migration names with the same count and latest row', async () => {
+  const adapter = await loadAdapter();
+  const rows = [{ version: '20261102000000', name: 'earlier' }, { version: '20261107053930', name: 'baseline' }];
+  const names = rows.map(row => row.version + '_' + row.name);
+  const baseline = { migration_count: rows.length, latest_migration: names.at(-1), evidence_digests: {
+    migrations: createHash('sha256').update(JSON.stringify(names) + '\n').digest('hex'),
+  } };
+  const capture = remoteRows => adapter.captureB2ReleaseMigrationLedger({ baseline, token: 'fixture-secret',
+    fetchImpl: async (url, init) => {
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/migrations');
+      assert.equal(init.method, 'GET');
+      return Response.json(remoteRows);
+    } });
+  assert.deepEqual((await capture(rows)).items, rows);
+  await assert.rejects(capture([{ ...rows[0], name: 'divergent' }, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
+  await assert.rejects(capture([...rows, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
+});
+
+function b2FinanceInputFixture(adapter) {
+  const controlled = structuredClone(installedPolicy);
+  const functions = new Map(controlled.finance_authority.f3_foundation.functions.map(row => [row.identity, row]));
+  for (const phase of ['f3_c2', 'f4_general', 'f5_autonomous']) {
+    for (const row of [...controlled.finance_authority[phase].function_overrides,
+      ...controlled.finance_authority[phase].function_additions]) functions.set(row.identity, row);
+  }
+  const authority = { schema_version: 1, complete: true, phase: 'f5_autonomous',
+    relations: controlled.finance_authority.f5_autonomous.relations,
+    functions: [...functions.values()].sort((left, right) => left.identity.localeCompare(right.identity)),
+    legacy_functions: controlled.finance_authority.f3_foundation.legacy_function_identities
+      .map(identity => ({ identity, sha256: sha256(identity) })),
+    legacy_relations: ['public.financial_transactions', 'public.ledger_accounts', 'public.ledger_entries']
+      .map(identity => ({ identity, sha256: sha256(identity) })) };
+  const financeAuthority = { ...authority, sha256: sha256(canonicalJson(authority)) };
+  const financePolicy = { purchase_enabled: true, subscription_enabled: true, refunds_enabled: true, platform_fee_bps: 2000 };
+  const finance = financeSnapshot({ policy: { ...financePolicy, policy_version: 'creator-premium-f4-general-v1' },
+    schema_sha256: controlled.finance_authority.f5_autonomous.schema_sha256 });
+  const authorizationId = 'f4000000-0000-4000-8000-000000000001';
+  const digest = sha256('synthetic finance evidence');
+  const generalNullFields = ['buyer_id','creator_id','buyer_account_id','creator_account_id','purchase_content_id',
+    'purchase_offer_version_id','subscription_plan_id','purchase_amount_bdag','subscription_amount_bdag',
+    'max_purchase_count','max_subscription_count','max_refund_count','max_gross_bdag','charge_expires_at','refund_expires_at'];
+  const binding = { configuration_digest: digest, approval_digest: digest, fact_sha256: digest };
+  const financeFacts = { schema_version: 1, complete: true, phase: 'f5_autonomous',
+    policy: { ...financePolicy, activation_mode: 'general', active_authorization_id: authorizationId },
+    attestations: [binding], authorizations: [{ ...binding, id: sha256(authorizationId),
+      authorization_scope: 'GENERAL', client_contract: 'creator-premium-f3-v2', status: 'OPEN', platform_fee_bps: 2000,
+      ...Object.fromEntries(generalNullFields.map(field => [field, null])) }],
+    receipts: [], periods: [], subscriptions: [], transactions: [], mandates: [], attempts: [],
+    acquisition_exposure_bdag: '0.00000000', release_movement_bdag: '0.00000000',
+    reconciliation: { purchase_binding_mismatches: 0, period_binding_mismatches: 0, orphan_premium_transactions: 0,
+      orphan_premium_ledger_entries: 0, subscriptions_without_period: 0, multiple_periods_per_relationship: 0,
+      duplicate_open_relationships: 0 } };
+  controlled.baseline.evidence_digests.finance = sha256(canonicalJson(
+    adapter.projectProductionBaselineFinance(finance, controlled.baseline.latest_migration)));
+  const releaseId = 'nelyon-b2-v2-' + 'e'.repeat(64);
+  const input = { policy: controlled, releaseId, runId: '719', ledgerSha256: '8'.repeat(64), finance, financeAuthority, financeFacts };
+  return input;
+}
+
+test('V2 Finance predecessor retains complete private normalized evidence for exact historical deltas', async () => {
+  const adapter = await loadAdapter();
+  const input = b2FinanceInputFixture(adapter);
+  const {finance,financeAuthority,financeFacts} = input;
+  const verified = adapter.projectB2ReleaseFinancePrestate(input);
+  assert.equal(verified.schemaVersion, 2);
+  assert.deepEqual(verified.privateEvidence, {finance,financeAuthority,financeFacts});
+  assert.notEqual(verified.privateEvidence.finance, finance);
+  assert.equal(verified.authoritySha256, financeAuthority.sha256);
+  assert.equal(verified.ledgerSha256, input.ledgerSha256);
+  assert.equal(verified.releaseMovementBdag, '0.00000000');
+  assert.equal(verified.ledgerAccounts[0].identitySha256, sha256(finance.ledger_accounts.items[0].id));
+  const {privateEvidence, ...publicCommitments} = verified;
+  assert.doesNotMatch(JSON.stringify(publicCommitments), /11111111-1111-4111-8111-111111111111|f4000000-0000-4000-8000-000000000001/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, financeFacts: { ...financeFacts, release_movement_bdag: '1.00000000' },
+  }), /FINANCE_FACTS_REJECTED/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, finance: { ...finance, policy: { ...finance.policy, policy_version: 'changed-runtime-policy' } },
+  }), /REMOTE_BASELINE_MISMATCH/u);
+  assert.throws(() => adapter.projectB2ReleaseFinancePrestate({
+    ...input, finance: { ...finance, premium_transaction_count: 1 },
+  }), /FINANCE_FACTS_REJECTED/u);
+});
+
+function b2FinanceAttributionFixture(input, runIds = ['719', '720']) {
+  return {schemaVersion:1,complete:true,releaseId:input.releaseId,runIds,
+    transactionCount:0,ledgerEntryCount:0,premiumFactCount:0};
+}
+
+function b2ConcurrentFinanceFixture(input) {
+  const account = input.finance.ledger_accounts.items[0].id;
+  const transaction = {id:'90000000-0000-4000-8000-000000000001',from_account_id:account,to_account_id:account,
+    operation_type:'transfer',amount:'5.00000000',fee_amount:'0.00000000',currency:'BDAG',status:'completed',
+    blockchain_txid_sha256:null,reference_type:null,reference_id_sha256:null,idempotency_key_sha256:null,
+    initiated_by_sha256:null,chain_id:null,created_at:'2026-10-12T12:00:30.000000Z',release_attributed:false};
+  const entries = ['debit','credit'].map((entry_type,index)=>({
+    id:`90000000-0000-4000-8000-00000000000${index+2}`,txn_id:transaction.id,account_id:account,entry_type,
+    amount:'5.00000000',balance_after:'0.00000000',description_sha256:null,metadata_sha256:null,
+    created_at:transaction.created_at,release_attributed:false,
+  }));
+  return {...structuredClone(input.finance),database_time:'2026-10-12T12:01:00.000000Z',
+    watermark:{id:transaction.id,created_at:transaction.created_at},
+    transactions:{complete:true,count:1,items:[transaction]},ledger_entries:{complete:true,count:2,items:entries}};
+}
+
+test('V2 Finance integral postcheck classifies legitimate concurrent transfer and returns only a sanitized proof publicly', async () => {
+  const adapter=await loadAdapter(),input=b2FinanceInputFixture(adapter);
+  const predecessor=adapter.projectB2ReleaseFinancePrestate(input),finance=b2ConcurrentFinanceFixture(input);
+  const result=adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,finance,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)});
+  assert.equal(result.verification.integrity,'PASS');
+  assert.deepEqual(result.verification.countGrowth,{transactions:1,ledger_entries:2});
+  assert.equal(result.verification.concurrentActivity,true);
+  assert.deepEqual(result.finance,finance);
+  assert.doesNotMatch(JSON.stringify(result.verification),/90000000|11111111|5\.00000000/u);
+  const changed=structuredClone(predecessor);
+  changed.privateEvidence.finance.ledger_accounts.items[0].account_type='platform';
+  assert.throws(()=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor:changed,finance,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)}));
+});
+
+test('V2 Finance integral postcheck rejects historical mutation, unclassified ledger growth and policy or permission drift', async () => {
+  const adapter=await loadAdapter(),input=b2FinanceInputFixture(adapter);
+  input.finance=b2ConcurrentFinanceFixture(input);
+  const predecessor=adapter.projectB2ReleaseFinancePrestate(input);
+  const verify=finance=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,finance,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)});
+  const mutated=structuredClone(input.finance);mutated.transactions.items[0].amount='6.00000000';
+  assert.throws(()=>verify(mutated),{code:'HISTORICAL_FINANCE_MUTATION'});
+  const orphan=structuredClone(input.finance);orphan.ledger_entries.items.push({...orphan.ledger_entries.items[0],id:'orphan'});orphan.ledger_entries.count++;
+  assert.throws(()=>verify(orphan),{code:'FINANCE_RECONCILIATION_FAILED'});
+  const policyDrift=structuredClone(input.finance);policyDrift.policy.policy_version='other';
+  assert.throws(()=>verify(policyDrift));
+  const permissions=structuredClone(input.financeAuthority);permissions.legacy_functions[0].sha256='0'.repeat(64);
+  const {sha256:ignored,...unsigned}=permissions;permissions.sha256=sha256(canonicalJson(unsigned));
+  assert.throws(()=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,financeAuthority:permissions,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)}));
+});
+
+test('V2 Finance integral postcheck rejects an inventory commitment changing without a classified Premium fact delta', async () => {
+  const adapter=await loadAdapter(),input=b2FinanceInputFixture(adapter),predecessor=adapter.projectB2ReleaseFinancePrestate(input);
+  const finance=structuredClone(input.finance);finance.premium_bindings.purchase_receipts.sha256='e'.repeat(64);
+  assert.throws(()=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,finance,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)}),{code:'FINANCE_ACTIVITY_UNCLASSIFIED'});
+});
+
+test('V2 Finance integral postcheck requires complete independent live attribution covering every release run', async () => {
+  const adapter=await loadAdapter(),input=b2FinanceInputFixture(adapter),predecessor=adapter.projectB2ReleaseFinancePrestate(input);
+  for(const attribution of [null,{...b2FinanceAttributionFixture(input),complete:false},
+    b2FinanceAttributionFixture(input,['719']),{...b2FinanceAttributionFixture(input),transactionCount:1},
+    {...b2FinanceAttributionFixture(input),ledgerEntryCount:1},{...b2FinanceAttributionFixture(input),premiumFactCount:1}]) {
+    assert.throws(()=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,
+      runIds:['719','720'],attribution}));
+  }
+  const changed=structuredClone(input.financeFacts);changed.subscriptions=[{id:'a'.repeat(64),fact_sha256:'b'.repeat(64)}];
+  assert.throws(()=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,financeFacts:changed,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)}),/FINANCE.*UNCLASSIFIED/u);
+});
+
+test('V2 Finance integral postcheck allows a pre-existing pending confirmation but rejects hidden financial row loss', async () => {
+  const adapter=await loadAdapter(),input=b2FinanceInputFixture(adapter),completed=b2ConcurrentFinanceFixture(input);
+  input.finance={...structuredClone(completed),ledger_entries:{complete:true,count:0,items:[]}};
+  input.finance.transactions.items[0].status='pending';
+  const predecessor=adapter.projectB2ReleaseFinancePrestate(input);
+  const verify=finance=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,finance,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)});
+  assert.equal(verify(completed).verification.concurrentActivity,true);
+  const missing=structuredClone(completed);missing.transactions={complete:true,count:0,items:[]};missing.watermark=null;
+  assert.throws(()=>verify(missing),{code:'HISTORICAL_FINANCE_MUTATION'});
+  const attributed=structuredClone(completed);attributed.transactions.items[0].release_attributed=true;
+  assert.throws(()=>verify(attributed),{code:'RELEASE_ATTRIBUTED_FINANCE'});
+});
+
+test('V2 Finance integral postcheck accepts newly reconciled Premium purchase facts only when tied to classified canonical movement', async () => {
+  const adapter=await loadAdapter(),input=b2FinanceInputFixture(adapter),predecessor=adapter.projectB2ReleaseFinancePrestate(input);
+  const finance=b2ConcurrentFinanceFixture(input);
+  finance.transactions.items[0].operation_type='creator_premium_purchase';finance.premium_transaction_count=1;
+  finance.premium_bindings.purchase_receipts={count:1,sha256:'a'.repeat(64)};
+  const financeFacts=structuredClone(input.financeFacts),transactionId=sha256(finance.transactions.items[0].id);
+  financeFacts.transactions=[{id:transactionId,fact_sha256:'b'.repeat(64)}];
+  financeFacts.receipts=[{id:'c'.repeat(64),financial_transaction_id:transactionId,fact_sha256:'d'.repeat(64)}];
+  const verify=facts=>adapter.verifyB2ReleaseFinancePostcheck({...input,predecessor,finance,financeFacts:facts,
+    runIds:['719','720'],attribution:b2FinanceAttributionFixture(input)});
+  assert.equal(verify(financeFacts).verification.concurrentActivity,true);
+  financeFacts.receipts[0].financial_transaction_id='0'.repeat(64);
+  assert.throws(()=>verify(financeFacts),{code:'FINANCE_ACTIVITY_UNCLASSIFIED'});
+});
+
+test('V2 Finance capture independently detects a secondary release run in raw live Finance before projecting rows', async () => {
+  const adapter=await loadAdapter(),input=b2FinanceInputFixture(adapter),predecessor=adapter.projectB2ReleaseFinancePrestate(input);
+  const rows=[
+    {version:'20261025011000',name:'creator_premium_f3_bounded_financial_activation'},
+    {version:'20261025160452',name:'creator_premium_f3_c2_isolated_canary_governance'},
+    {version:'20261026030000',name:'creator_premium_f4_general_bdag_activation'},
+    {version:'20261026072512',name:'creator_premium_f5_autonomous_subscriptions'},
+  ];
+  const observed=[];
+  await assert.rejects(adapter.captureB2ReleaseFinancePostcheck({...input,predecessor,
+    runIds:['719','720'],ledgerSha256:sha256(canonicalJson(rows)),token:'synthetic-finance-only',
+    fetchImpl:async(url,options)=>{
+      assert.equal(url.origin,'https://api.supabase.com');
+      if(options.method==='GET')return jsonResponse(rows);
+      assert.equal(url.pathname,'/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      const {query,parameters}=JSON.parse(options.body);observed.push(query);
+      assert.equal(query,adapter.B2_FINANCE_RELEASE_ATTRIBUTION_SQL);
+      assert.deepEqual(parameters,[input.releaseId,'["719","720"]']);
+      return jsonResponse([{snapshot:{...b2FinanceAttributionFixture(input),transactionCount:1}}],201);
+    },
+  }),{code:'RELEASE_ATTRIBUTED_FINANCE'});
+  assert.equal(observed.length,1);
+});
+
+test('V2 Finance predecessor queries only the reviewed ledger and read-only finance transport', async () => {
+  const adapter = await loadAdapter();
+  const controlled = structuredClone(installedPolicy);
+  const latest = { version: '20261026072512', name: 'creator_premium_f5_autonomous_subscriptions' };
+  const rows = [
+    { version: '20261025011000', name: 'creator_premium_f3_bounded_financial_activation' },
+    { version: '20261025160452', name: 'creator_premium_f3_c2_isolated_canary_governance' },
+    { version: '20261026030000', name: 'creator_premium_f4_general_bdag_activation' },
+    latest,
+  ];
+  controlled.baseline.migration_count = rows.length;
+  controlled.baseline.latest_migration = latest.version + '_' + latest.name;
+  controlled.baseline.evidence_digests.migrations = sha256(canonicalJson(rows.map(row => row.version + '_' + row.name)));
+  const releaseId = 'nelyon-b2-v2-' + 'e'.repeat(64);
+  const methods = [];
+  await assert.rejects(adapter.captureB2ReleaseFinancePrestate({ policy: controlled,
+    releaseId, runId: '719', ledgerSha256: sha256(canonicalJson(rows)), token: 'synthetic-finance-only',
+    fetchImpl: async (url, options) => {
+      methods.push(options.method);
+      assert.equal(url.origin, 'https://api.supabase.com');
+      if (options.method === 'GET') return jsonResponse(rows);
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      const body = JSON.parse(options.body);
+      if (body.query === adapter.FINANCE_SNAPSHOT_SQL) {
+        assert.deepEqual(body.parameters, [releaseId, '719']);
+        return jsonResponse([{ snapshot: financeSnapshot() }], 201);
+      }
+      assert.equal(body.query, adapter.FINANCE_AUTHORITY_SQL);
+      return jsonResponse([{ snapshot: { schema_version: 1, complete: true, relations: [], functions: [] } }], 201);
+    },
+  }), /FINANCE_AUTHORITY_MISMATCH/u);
+  assert.deepEqual(methods, ['GET', 'POST', 'POST']);
 });
 
 test('F5 post-release facts forbid retroactive enrollment and any release-window financial delta', async () => {
@@ -4112,7 +4597,9 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
     reviewed_policy_sha256: '8'.repeat(64), verified_by: p.owner, verified_at: '2026-10-12T11:59:00.000Z',
     authority_source: 'owner-control-plane', requires_separate_policy_commit: true };
   const migrationPath = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
-  const migrationBytes = Buffer.from(gitSql(migrationPath), 'utf8');
+  // This schema-1 catalog and function matrix attest the frozen V1 release,
+  // independently of the unshipped schema-2 migration now present at HEAD.
+  const migrationBytes = readHistoricalB2Migration();
   const migrationSha256 = sha256(migrationBytes);
   const migrationBlob = 'c'.repeat(40);
   const syntheticFunctionSources = B2_AUTHORITY_EDGE_FUNCTION_SCOPE.map(item => {
@@ -4540,6 +5027,60 @@ test('B2 pre capture preserves runner-local baseline checks and deserialized rec
       return successfulFetchWithFunctionVersion([], 35, { cron: postCron })(url, options);
     } };
   let post;
+  await t.test('migration catalog covers every reviewed database object and rejects grants drift', async () => {
+    const securityFindings = [];
+    const cron = cronSnapshot();
+    const baseline = {
+      ...p.baseline,
+      evidence_digests: {
+        ...p.baseline.evidence_digests,
+        cron_security: sha256(canonicalJson({ complete: true, cron: adapter.projectCronBaselineItems(cron.items, true),
+          security_findings: securityFindings })),
+      },
+    };
+    const ledger = await adapter.captureB2ReleaseMigrationLedger({ token: postArgs.token, fetchImpl: preFetch, baseline });
+    const predecessor = { ledgerSha256: ledger.sha256, cron, historicalAdvisorItems: securityFindings };
+    const succeededCron = { ...cron, count: cron.count + 1,
+      items: [...cron.items, { ...postCron.items[0], jobid: '999999' }] };
+    const scopeRows = [];
+    const captureScope = (url, options) => {
+      if (url.pathname.endsWith('/database/migrations')) return jsonResponse([
+        { version: '20261009021414', name: 'creator_premium_b5_creator_management_ux' },
+        { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' },
+      ]);
+      const request = JSON.parse(options.body);
+      if (request.query === adapter.CRON_SNAPSHOT_SQL) return jsonResponse([{ snapshot: succeededCron }], 201);
+      if (request.query === adapter.RPC_SECURITY_ATTESTATION_SQL) {
+        scopeRows.push(...JSON.parse(request.parameters[0]));
+      }
+      return postArgs.fetchImpl(url, options);
+    };
+    const migrationCatalog = { token: postArgs.token, fetchImpl: captureScope, predecessor, successorCatalog,
+      policy: { baseline } };
+    const progress = await adapter.captureB2ReleaseMigrationProgress(migrationCatalog);
+    assert.equal(progress.state, 'VERIFIED');
+    const catalogProof = progress.catalog;
+    const databaseRecords = successorCatalog.records.filter(record => record.kind !== 'function_inventory');
+    assert.equal(catalogProof.count, 105);
+    assert.equal(catalogProof.sha256, sha256(canonicalJson(databaseRecords)));
+    assert.deepEqual(scopeRows.map(canonicalJson).sort(), databaseMatrix.rows
+      .map(({ schema, name, argument_types }) => canonicalJson({ schema, name, argument_types })).sort());
+    for (const changed of ['missing', 'extra']) {
+      catalogMode = changed;
+      await assert.rejects(adapter.captureB2ReleaseMigrationProgress(migrationCatalog),
+        { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+    }
+    catalogMode = 'exact';
+    const changedAcl = async (url, options) => {
+      const response = await migrationCatalog.fetchImpl(url, options);
+      if (!options.body || JSON.parse(options.body).query !== adapter.B2_RELATION_ACL_SQL) return response;
+      const rows = await response.json();
+      rows[0].access.anon = !rows[0].access.anon;
+      return jsonResponse(rows, 201);
+    };
+    await assert.rejects(adapter.captureB2ReleaseMigrationProgress({ ...migrationCatalog, fetchImpl: changedAcl }),
+      { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+  });
   await assert.doesNotReject(async () => { post = await adapter.captureProductionSnapshot(postArgs); }, 'positive post capture');
   assert.equal(post.authority_verification.stage, 'post_snapshot');
   assert.match(adapter.buildProductionBaselineDigests({ evidence: post, policy: p, authorityContext, requestedAt: at }).migrations, /^[0-9a-f]{64}$/);

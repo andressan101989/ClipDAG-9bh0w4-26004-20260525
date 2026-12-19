@@ -1,18 +1,25 @@
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { get as httpsGet } from 'node:https';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { publicAuthorityReceipt, assertAuthorityReceiptMatch } from './nelyon-release-authority-context.mjs';
 import { assertTrustedB2SourceParity, assertB2CatalogSecurityCoverage } from './nelyon-b2-source-parity.mjs';
+import { B2_AUTHORITY_FUNCTION_SCOPE_V2, B2_AUTHORITY_RELATION_SCOPE_V2,
+  B2_AUTHORITY_CATALOG_RECORD_COUNT_V1, B2_AUTHORITY_CATALOG_RECORD_COUNT_V2,
+  B2_AUTHORITY_DATABASE_RECORD_COUNT_V1, B2_AUTHORITY_DATABASE_RECORD_COUNT_V2,
+} from './nelyon-b2-authority-preparation.mjs';
 import {
   b2FunctionManifestSha256,
   verifyB2FunctionDeploymentProof,
 } from './nelyon-b2-function-deployment-proof.mjs';
-import { types } from 'node:util';
+import { promisify, types } from 'node:util';
+import { brotliCompress, constants as zlibConstants } from 'node:zlib';
 // Deliberate function-only ESM edge: source provenance is minted solely by the
 // compiler's artifact verifier. Neither module invokes this edge at import time.
-import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2RecoveryPreflight } from './nelyon-production-release.mjs';
+import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2RecoveryPreflight,
+  verifyFinancePostcheckFromRaw } from './nelyon-production-release.mjs';
 
 // Only this module can mint a diagnostic. Readers never inspect thrown values.
 const snapshotErrors = new WeakSet();
@@ -180,6 +187,19 @@ function b2Verification(stage, receipt) {
       manifest: true, functionInventory: true, sourceParity: stage !== 'pre_snapshot' }) });
 }
 
+function verifyReviewedB2Catalog(catalog, expected) {
+  if (!Array.isArray(catalog) || catalog.length !== expected.length) b2SnapshotReject();
+  const seen = new Set();
+  for (const actual of catalog) {
+    b2Exact(actual, ['kind', 'value']); b2Data(actual.value);
+    const key = `${actual.kind}\0${actual.value.identity}`;
+    if (seen.has(key)) b2SnapshotReject();
+    seen.add(key);
+    const record = expected.find(item => item.kind === actual.kind && item.identity === actual.value.identity);
+    if (!record || canonicalJson(actual.value).trimEnd() !== record.expectedCanonicalJson) b2SnapshotReject();
+  }
+}
+
 // Pure private projection comparison. Capture separately verifies protected
 // source parity, full ACLs, Finance and canonical evidence before retaining it.
 export function verifyB2PrivateObservations({ authorityContext, manifest, stage, requestedAt,
@@ -190,16 +210,7 @@ export function verifyB2PrivateObservations({ authorityContext, manifest, stage,
       || financeVerified !== true || sourceParityVerified !== true) b2SnapshotReject();
     const authority = authorityContext.privateAuthority;
     const expected = authority.successorCatalog.records;
-    if (!Array.isArray(catalog) || catalog.length !== expected.length) b2SnapshotReject();
-    const seen = new Set();
-    for (const actual of catalog) {
-      b2Exact(actual, ['kind', 'value']); b2Data(actual.value);
-      const key = `${actual.kind}\0${actual.value.identity}`;
-      if (seen.has(key)) b2SnapshotReject();
-      seen.add(key);
-      const record = expected.find(item => item.kind === actual.kind && item.identity === actual.value.identity);
-      if (!record || canonicalJson(actual.value).trimEnd() !== record.expectedCanonicalJson) b2SnapshotReject();
-    }
+    verifyReviewedB2Catalog(catalog, expected);
     const expectedAdvisors = authority.securityAdvisor.records.filter(record => record.action !== 'remove');
     if (!Array.isArray(advisors) || advisors.length !== expectedAdvisors.length) b2SnapshotReject();
     const identities = new Set();
@@ -274,6 +285,22 @@ function b2ValidateSourceParity(sourceParity, authorityContext, manifest, reques
 
 function b2DatabaseIdentity(row) {
   return `${row.schema}.${row.name}(${row.argument_types.join(',').replaceAll(' ', '')})`;
+}
+
+function b2CatalogAcl(acl) {
+  return [...acl].sort((a, b) => `${a.grantee}\0${a.privilege_type}` < `${b.grantee}\0${b.privilege_type}` ? -1 : 1);
+}
+
+function b2FunctionAclRecord(row) {
+  return { kind: 'function_acl', value: {
+    identity: b2DatabaseIdentity(row), execute: row.execute, acl: b2CatalogAcl(row.acl),
+  } };
+}
+
+function b2RelationAclRecord(row) {
+  return { kind: 'relation_acl', value: {
+    identity: row.identity, access: row.access, acl: b2CatalogAcl(row.acl),
+  } };
 }
 
 export function verifyB2DatabaseFunctionScope(rows, authorityContext) {
@@ -744,17 +771,32 @@ export const B2_DATABASE_RELATION_SCOPE = Object.freeze([
   'public.media_asset_links',
   'public.media_assets',
 ]);
+
+export const B2_DATABASE_FUNCTION_SCOPE_V2 = B2_AUTHORITY_FUNCTION_SCOPE_V2;
+export const B2_DATABASE_RELATION_SCOPE_V2 = B2_AUTHORITY_RELATION_SCOPE_V2;
+
+function b2DatabaseFunctionRequests(functionScope) {
+  const timestampTypes = { timestampwithouttimezone: 'timestamp without time zone',
+    timestampwithtimezone: 'timestamp with time zone' };
+  return functionScope.map(identity => {
+    const [, schema, name, argumentsText] = /^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\((.*)\)$/u.exec(identity);
+    const argument_types = argumentsText ? argumentsText.split(',').map(type => timestampTypes[type] ?? type) : [];
+    return { schema, name, argument_types };
+  });
+}
+export function reviewedB2DatabaseFunctionRequests() { return b2DatabaseFunctionRequests(B2_DATABASE_FUNCTION_SCOPE); }
+export function reviewedB2DatabaseFunctionRequestsV2() { return b2DatabaseFunctionRequests(B2_DATABASE_FUNCTION_SCOPE_V2); }
 // Fixed catalog scope. No query text, object locator or SQL expression comes
 // from an authority envelope. Digests below cover PostgreSQL's canonical
 // definitions; function execute means the authenticated role's effective ACL.
-export const B2_CATALOG_SQL = `with
+function b2CatalogSql(functionScope, relationScope, queryId) { return `with
 canonical_context as materialized (select pg_catalog.set_config('search_path','',true) search_path),
 scope as (select c.oid,n.nspname,c.relname,c.relowner,c.relrowsecurity,c.relforcerowsecurity
  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace
  cross join canonical_context
  where n.nspname in ('private','public') and c.relkind in ('r','p')
  and n.nspname||'.'||c.relname
- = any(array[${B2_DATABASE_RELATION_SCOPE.map(identity => `'${identity}'`).join(',')}]::text[])),
+ = any(array[${relationScope.map(identity => `'${identity}'`).join(',')}]::text[])),
 function_arguments as (
  select p.oid function_oid,args.ordinality,
  case when argument_type.typelem<>0 and argument_type.typlen=-1 then
@@ -790,7 +832,7 @@ records as (
  'securityDefiner',f.prosecdef,'searchPath',(select coalesce(jsonb_agg(v order by v),'[]'::jsonb) from pg_catalog.unnest(f.proconfig) v where v like 'search_path=%'),
  'definitionSha256',encode(sha256(convert_to(pg_catalog.pg_get_functiondef(f.oid),'UTF8')),'hex'))
  from functions f where f.identity
- = any(array[${B2_DATABASE_FUNCTION_SCOPE.map(identity => `'${identity}'`).join(',')}]::text[])
+ = any(array[${functionScope.map(identity => `'${identity}'`).join(',')}]::text[])
  union all select 'policy',jsonb_build_object('identity',s.nspname||'.'||s.relname||'.'||p.polname,
  'relation',s.nspname||'.'||s.relname,'command',case p.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT'
  when 'w' then 'UPDATE' when 'd' then 'DELETE' else 'ALL' end,
@@ -811,9 +853,11 @@ records as (
  union all select 'cron_job',jsonb_build_object('identity',j.jobname,'schedule',j.schedule,
  'commandSha256',encode(sha256(convert_to(j.command,'UTF8')),'hex'),'database',j.database,'username',j.username,'active',j.active)
  from cron.job j where j.jobname='process-scheduled-publications-b2'
-) select kind,value from records where 'nelyon-b2-catalog-v1'='nelyon-b2-catalog-v1' order by kind,value->>'identity'`;
+) select kind,value from records where '${queryId}'='${queryId}' order by kind,value->>'identity'`; }
+export const B2_CATALOG_SQL = b2CatalogSql(B2_DATABASE_FUNCTION_SCOPE, B2_DATABASE_RELATION_SCOPE, 'nelyon-b2-catalog-v1');
+export const B2_CATALOG_SQL_V2 = b2CatalogSql(B2_DATABASE_FUNCTION_SCOPE_V2, B2_DATABASE_RELATION_SCOPE_V2, 'nelyon-b2-catalog-v2');
 
-export const B2_RELATION_ACL_SQL = `select n.nspname||'.'||c.relname as identity,
+function b2RelationAclSql(relationScope, queryId) { return `select n.nspname||'.'||c.relname as identity,
  pg_catalog.pg_get_userbyid(c.relowner) as owner,c.relrowsecurity as rls,c.relforcerowsecurity as "forceRls",
  coalesce((select jsonb_agg(jsonb_build_object('grantee',case when a.grantee=0 then 'PUBLIC' else r.rolname end,
  'privilege_type',a.privilege_type,'is_grantable',a.is_grantable) order by case when a.grantee=0 then 'PUBLIC' else r.rolname end,a.privilege_type,a.is_grantable)
@@ -826,8 +870,10 @@ export const B2_RELATION_ACL_SQL = `select n.nspname||'.'||c.relname as identity
  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace
  where n.nspname in ('private','public') and c.relkind in ('r','p')
  and n.nspname||'.'||c.relname
- = any(array[${B2_DATABASE_RELATION_SCOPE.map(identity => `'${identity}'`).join(',')}]::text[])
- and 'nelyon-b2-relation-acl-v1'='nelyon-b2-relation-acl-v1' order by identity`;
+ = any(array[${relationScope.map(identity => `'${identity}'`).join(',')}]::text[])
+ and '${queryId}'='${queryId}' order by identity`; }
+export const B2_RELATION_ACL_SQL = b2RelationAclSql(B2_DATABASE_RELATION_SCOPE, 'nelyon-b2-relation-acl-v1');
+export const B2_RELATION_ACL_SQL_V2 = b2RelationAclSql(B2_DATABASE_RELATION_SCOPE_V2, 'nelyon-b2-relation-acl-v2');
 const RECONCILIATION_KEYS = [
   'account_balance_ledger_mismatch',
   'completed_credit_account_mismatch',
@@ -5177,6 +5223,23 @@ export function validateFinanceAuthority(snapshot, policy, phase) {
   return true;
 }
 
+function validateFinanceEvidenceCoverage(finance, financeAuthority, financeFacts, policy, phase) {
+  validateFinanceAuthority(financeAuthority, policy, phase);
+  validateFinanceFacts(financeFacts, phase);
+  if (finance.schema_sha256 !== effectiveFinanceAuthority(policy, phase).schema_sha256) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'finance schema differs from exact phase catalog');
+  }
+  const expectedCounts = ['f4_general', 'f5_autonomous'].includes(phase)
+    ? finance.premium_transaction_count === financeFacts.transactions.length
+      && finance.premium_bindings.purchase_receipts.count === financeFacts.receipts.length
+      && finance.premium_bindings.subscription_periods.count === financeFacts.periods.length
+    : finance.premium_transaction_count === 0
+      && Object.values(finance.premium_bindings).every(value => value.count === 0);
+  if (!expectedCounts || RECONCILIATION_KEYS.some(key => finance.reconciliation[key] !== 0)) {
+    fail('FINANCE_FACTS_REJECTED', 'finance facts, bindings, or reconciliation differ from the active authority');
+  }
+}
+
 function validateCapturedEvidence({ evidence, phase, policy, request, manifest, adapterSourceSha256, authorityContext, recoveryAuthorization, requestedAt = new Date().toISOString() }) {
   const b2 = isB2Snapshot(manifest, authorityContext);
   if (b2) requireB2Captured(evidence, phase === 'pre' ? 'pre_snapshot' : phase === 'post' ? 'post_snapshot' : 'recovery',
@@ -5388,20 +5451,7 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
       && policy.baseline.latest_migration < expectedBaselineMigration)) {
       fail('FINANCE_AUTHORITY_MISMATCH', 'migration/catalog/release phase differs');
     }
-    validateFinanceAuthority(evidence.finance_authority, policy, expectedPhase);
-    validateFinanceFacts(evidence.finance_facts, expectedPhase);
-    if (evidence.finance.schema_sha256 !== effectiveFinanceAuthority(policy, expectedPhase).schema_sha256) {
-      fail('FINANCE_AUTHORITY_MISMATCH', 'finance schema differs from exact phase catalog');
-    }
-    const expectedCounts = ['f4_general','f5_autonomous'].includes(expectedPhase)
-      ? evidence.finance.premium_transaction_count === evidence.finance_facts.transactions.length
-        && evidence.finance.premium_bindings.purchase_receipts.count === evidence.finance_facts.receipts.length
-        && evidence.finance.premium_bindings.subscription_periods.count === evidence.finance_facts.periods.length
-      : evidence.finance.premium_transaction_count === 0
-        && Object.values(evidence.finance.premium_bindings).every(value => value.count === 0);
-    if (!expectedCounts || RECONCILIATION_KEYS.some(key => evidence.finance.reconciliation[key] !== 0)) {
-      fail('FINANCE_FACTS_REJECTED', 'finance facts, bindings, or reconciliation differ from the active authority');
-    }
+    validateFinanceEvidenceCoverage(evidence.finance, evidence.finance_authority, evidence.finance_facts, policy, expectedPhase);
   }
   const phaseExceptions = advisorExceptionsForPhase(policy, manifest, phase, {
     request,
@@ -5504,6 +5554,12 @@ function baselineMigrationName(item) {
   return `${item.version}_${item.name}`;
 }
 
+function hasExactBaselineMigrationPrefix(baseline, items) {
+  const names = items.slice(0, baseline.migration_count).map(baselineMigrationName);
+  return names.length === baseline.migration_count
+    && sha256(canonicalJson(names)) === baseline.evidence_digests?.migrations;
+}
+
 function hasExactBaselineMigrationAppend(policy, migrations, expectedLatestMigration, expectedAppendCount = 1) {
   const baseline = policy?.baseline;
   const baselineCount = baseline?.migration_count;
@@ -5514,8 +5570,29 @@ function hasExactBaselineMigrationAppend(policy, migrations, expectedLatestMigra
     || !Array.isArray(migrations.items) || migrations.items.length !== migrations.count
     || `${migrations.latest?.version}_${migrations.latest?.name}` !== expectedLatestMigration
     || canonicalJson(migrations.latest) !== canonicalJson(migrations.items.at(-1) ?? null)) return false;
-  const baselineNames = migrations.items.slice(0, baselineCount).map(baselineMigrationName);
-  return sha256(canonicalJson(baselineNames)) === baseline.evidence_digests.migrations;
+  return hasExactBaselineMigrationPrefix(baseline, migrations.items);
+}
+
+function projectProductionBaselineCronSecurity({ cron, advisorItems, attestedRpcIdentities, effectiveExceptions, removedFindings }) {
+  const deployedExceptionFingerprints = new Set(effectiveExceptions
+    .filter(exception => !Array.isArray(exception?.object?.argument_types)
+      || attestedRpcIdentities.has(rpcIdentity(exception.object)))
+    .map(exception => exception.advisor_fingerprint));
+  let historicalAdvisorItems = advisorItems.filter(item => !deployedExceptionFingerprints.has(item.fingerprint));
+  if (removedFindings) {
+    const removed = removedFindings.map(item => ({
+      fingerprint: item?.fingerprint, level: item?.level, resource_kind: item?.resource_kind,
+    }));
+    if (removed.some(item => !HASH_PATTERN.test(item.fingerprint ?? '')
+      || typeof item.level !== 'string' || typeof item.resource_kind !== 'string')
+      || new Set(removed.map(item => item.fingerprint)).size !== removed.length
+      || removed.some(item => advisorItems.some(current => current.fingerprint === item.fingerprint))) {
+      fail('REMOTE_BASELINE_MISMATCH', 'Stories B1 removed Advisor evidence is invalid or still present');
+    }
+    historicalAdvisorItems = [...historicalAdvisorItems, ...removed]
+      .sort((left, right) => left.fingerprint.localeCompare(right.fingerprint));
+  }
+  return { complete: true, cron: projectCronBaselineItems(cron.items, true), security_findings: historicalAdvisorItems };
 }
 
 export function verifyRecoveryInfrastructureBaseline({
@@ -5799,39 +5876,11 @@ function calculateProductionBaselineDigests({ evidence, policy, managedFunctions
   const effectiveExceptions = advisorExceptionsForPhase(policy, null, 'post', {
     migrations: evidence.migrations,
   });
-  const deployedExceptionFingerprints = new Set(effectiveExceptions
-    .filter(exception => !Array.isArray(exception?.object?.argument_types)
-      || attestedRpcIdentities.has(rpcIdentity(exception.object)))
-    .map(exception => exception.advisor_fingerprint));
-  let historicalAdvisorItems = evidence.cron_security.advisors.items
-    .filter(item => !deployedExceptionFingerprints.has(item.fingerprint));
-  if (storiesB1Installed) {
-    const removedFindings = storiesAdvisor.removed_findings.map(item => ({
-      fingerprint: item?.fingerprint,
-      level: item?.level,
-      resource_kind: item?.resource_kind,
-    }));
-    if (removedFindings.some(item => !HASH_PATTERN.test(item.fingerprint ?? '')
-      || typeof item.level !== 'string' || typeof item.resource_kind !== 'string')
-      || new Set(removedFindings.map(item => item.fingerprint)).size !== removedFindings.length
-      || removedFindings.some(item => evidence.cron_security.advisors.items
-        .some(current => current.fingerprint === item.fingerprint))) {
-      fail('REMOTE_BASELINE_MISMATCH', 'Stories B1 removed Advisor evidence is invalid or still present');
-    }
-    historicalAdvisorItems = [...historicalAdvisorItems, ...removedFindings]
-      .sort((left, right) => left.fingerprint.localeCompare(right.fingerprint));
-  }
   // Production baselines are signed over the exact cron command bytes. Keep
   // the legacy normalized identity only for validating the F5 cron contract.
-  const baselineCronItems = projectCronBaselineItems(
-    evidence.cron_security.cron.items,
-    true,
-  );
-  const cronSecurity = {
-    complete: true,
-    cron: baselineCronItems,
-    security_findings: historicalAdvisorItems,
-  };
+  const cronSecurity = projectProductionBaselineCronSecurity({ cron: evidence.cron_security.cron,
+    advisorItems: evidence.cron_security.advisors.items, attestedRpcIdentities, effectiveExceptions,
+    removedFindings: storiesB1Installed ? storiesAdvisor.removed_findings : null });
   const f4GeneralBaseline = policy?.baseline?.latest_migration
     >= '20261026030000_creator_premium_f4_general_bdag_activation';
   if (f4GeneralBaseline && RECONCILIATION_KEYS.some(key => evidence.finance.reconciliation[key] !== 0)) {
@@ -6481,13 +6530,17 @@ function nativeResponse(response) {
   }
   return response;
 }
-async function readJson(response, { expectedStatus, label, sensitive = false }) {
+function checkResponseStatus(response, expectedStatus, label) {
   const status = responseStatus.call(response);
   if (status !== expectedStatus) {
     if (status === 401 || status === 403) fail('REMOTE_READ_FAILED', `${label} HTTP ${status}`, 'TRANSPORT', 'ACCESS_DENIED');
     if (status === 429 || (status >= 500 && status <= 599)) fail('REMOTE_READ_FAILED', `${label} HTTP ${status}`, 'TRANSPORT', 'UNAVAILABLE');
     fail('REMOTE_READ_FAILED', `${label} HTTP ${status}`, 'RESPONSE_VALIDATION', 'INVALID');
   }
+}
+
+async function readJson(response, { expectedStatus, label, sensitive = false }) {
+  checkResponseStatus(response, expectedStatus, label);
   const headers = responseHeaders.call(response);
   const contentType = headerGet.call(headers, 'content-type') ?? '';
   if (!/^application\/json(?:;|$)/i.test(contentType)) fail('REMOTE_READ_FAILED', `${label} returned a non-JSON response`, 'RESPONSE_VALIDATION', 'INVALID');
@@ -6508,8 +6561,39 @@ async function readJson(response, { expectedStatus, label, sensitive = false }) 
   }
 }
 
+async function readEdgeSourceFiles(response) {
+  checkResponseStatus(response, 200, 'Edge function source');
+  const contentType = headerGet.call(responseHeaders.call(response), 'content-type');
+  if (!/^multipart\/form-data\s*;/iu.test(contentType ?? '') || !response.body) {
+    fail('INVALID_EDGE_SOURCE', 'Edge function source transport is invalid');
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_RESPONSE_BYTES || chunks.length >= 2048) {
+        fail('REMOTE_RESPONSE_TOO_LARGE', 'Edge function source exceeds the limit');
+      }
+      chunks.push(value);
+    }
+    const bytes = Buffer.concat(chunks, total);
+    try {
+      return await new Response(bytes, { headers: { 'content-type': contentType } }).formData();
+    } finally {
+      bytes.fill(0);
+    }
+  } finally {
+    for (const chunk of chunks) chunk.fill(0);
+    void reader.cancel().catch(() => {});
+  }
+}
+
 async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expectedStatus, timeoutMs, label,
-  sensitive = false }) {
+  sensitive = false, edgeSource = false }) {
   const url = new URL(path, API_ORIGIN);
   if (url.protocol !== 'https:' || url.hostname !== 'api.supabase.com' || url.origin !== API_ORIGIN) {
     fail('UNSAFE_REMOTE_ENDPOINT', 'remote endpoint is not the fixed Supabase Management API');
@@ -6522,13 +6606,14 @@ async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expe
       redirect: 'error',
       signal: controller.signal,
       headers: {
-        Accept: 'application/json',
+        Accept: edgeSource ? 'multipart/form-data' : 'application/json',
         Authorization: `Bearer ${token}`,
         ...(body ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
     }));
     if (responseRedirected.call(response)) fail('UNSAFE_REMOTE_REDIRECT', `${label} redirected unexpectedly`, 'RESPONSE_VALIDATION', 'INVALID');
+    if (edgeSource) return { body: await readEdgeSourceFiles(response) };
     const parsed = await readJson(response, { expectedStatus, label, sensitive });
     return sensitive ? { body: parsed.body } : {
       body: parsed.body,
@@ -6541,6 +6626,150 @@ async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expe
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/** Keep the exact management API bytes, including any Brotli content encoding. */
+export async function readB2EdgeArchive({ token, projectRef, name }) {
+  const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed');
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
+    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '') || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '')) reject();
+  const url = new URL(`/v1/projects/${projectRef}/functions/${name}/body`, API_ORIGIN);
+  let response;
+  const chunks = [];
+  try {
+    response = await new Promise((resolve, rejectRequest) => {
+      httpsGet(url, { signal: AbortSignal.timeout(GET_TIMEOUT_MS), headers: { accept: '*/*',
+        'accept-encoding': 'br, identity', authorization: `Bearer ${token}` } }, resolve).once('error', rejectRequest);
+    });
+    const encoding = response.headers['content-encoding'] ?? 'identity';
+    if (response.statusCode !== 200 || !['br', 'identity'].includes(encoding)) reject();
+    let length = 0;
+    for await (const chunk of response) {
+      chunks.push(chunk);
+      length += chunk.length;
+      if (length > MAX_RESPONSE_BYTES || chunks.length > 2048) reject();
+    }
+    if (length < 5) reject();
+    return { bytes: Buffer.concat(chunks, length), encoding };
+  } catch {
+    reject();
+  } finally {
+    for (const chunk of chunks) chunk.fill(0);
+    response?.destroy();
+  }
+}
+
+const compressEdgeArchive = promisify(brotliCompress);
+
+async function edgeArchiveSha256(bytes, encoding, deno2, reject) {
+  if (bytes.length < 5 || bytes.length > MAX_RESPONSE_BYTES) reject();
+  const digest = createHash('sha256');
+  if (encoding === 'br') return digest.update('EZBR').update(bytes).digest('hex');
+  if (encoding !== 'identity') reject();
+  if (bytes.subarray(0, 4).toString() === 'EZBR') return digest.update(bytes).digest('hex');
+
+  // Hosted Deno 2 QA returned decoded ESZIP. Rebuild the observed EZBR encoding and require the provider hash.
+  if (!deno2 || bytes.length !== deno2.original_size
+    || !/^ESZIP(?:_V2|2\.[0-9])$/u.test(bytes.subarray(0, 8).toString())) reject();
+  const compressed = await compressEdgeArchive(bytes, { params: {
+    [zlibConstants.BROTLI_PARAM_QUALITY]: 2,
+    [zlibConstants.BROTLI_PARAM_LGWIN]: 22,
+  } });
+  try {
+    if (compressed.length + 4 !== deno2.compressed_size) reject();
+    return digest.update('EZBR').update(compressed).digest('hex');
+  } finally {
+    compressed.fill(0);
+  }
+}
+
+/** Read a candidate recovery effect without invoking a function or returning its source. */
+export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow,
+  projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive }) {
+  const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function readback differs from the reviewed deployment');
+  const { name, entrypoint, import_map, source_files, source_sha256, verify_jwt } = contract;
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function'
+    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '')
+    || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '') || typeof verify_jwt !== 'boolean'
+    || (expectedVersion === undefined ? readArchive !== undefined
+      : (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1 || typeof readArchive !== 'function'))
+    || !Array.isArray(source_files) || source_files.length < 1 || source_files.length > 256
+    || sha256(canonicalJson({ entrypoint, import_map, source_files })) !== source_sha256) reject();
+  const inventory = normalizeFunctions([inventoryRow]).items[0];
+  if (inventory.slug !== name || inventory.verify_jwt !== verify_jwt
+    || (expectedVersion !== undefined && inventory.version !== expectedVersion)) reject();
+  const path = `/v1/projects/${projectRef}/functions/${name}`;
+  const read = (suffix, edgeSource = false) => fixedRequest({ fetchImpl, token, path: `${path}${suffix}`,
+    label: 'Edge function readback', expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, edgeSource, sensitive: true });
+
+  function checkedMetadata(row) {
+    if (!row || typeof row.id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(row.id)
+      || canonicalJson(normalizeFunctions([row]).items[0]) !== canonicalJson(inventory)) reject();
+    const deploymentId = `${projectRef}_${row.id}_${row.version}`;
+    const prefix = `/tmp/user_fn_${deploymentId}/`;
+    function sourcePath(value, requireDeploymentPrefix = false) {
+      if (typeof value !== 'string' || value.length > 1024 || /[\\%?#]/u.test(value)
+        || value.split('/').some(segment => segment === '.' || segment === '..')) reject();
+      let path = value;
+      if (path.startsWith('file://')) {
+        try { path = fileURLToPath(path, { windows: false }); } catch { reject(); }
+      }
+      if (path.startsWith(prefix)) path = path.slice(prefix.length);
+      else if (requireDeploymentPrefix) reject();
+      if (path.startsWith('source/')) path = path.slice(7);
+      if (path.startsWith('functions/')) path = `supabase/${path}`;
+      if (!/^supabase\/functions\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+$/u.test(path)
+        || path.split('/').some(segment => segment === '.' || segment === '..')) reject();
+      return path;
+    }
+    if (sourcePath(row.entrypoint_path) !== entrypoint || row.import_map !== (import_map !== null)
+      || (import_map === null ? (row.import_map_path ?? null) !== null : sourcePath(row.import_map_path) !== import_map)) reject();
+    return { id: row.id, deploymentId, sourcePath };
+  }
+
+  const before = checkedMetadata((await read('')).body);
+  const expected = new Map(source_files.map(file => [file.path, file.sha256]));
+  if (expected.size !== source_files.length || !expected.has(entrypoint)
+    || (import_map !== null && !expected.has(import_map))) reject();
+  const form = (await read('/body', true)).body;
+  const metadata = form.getAll('metadata');
+  let deno2;
+  if (metadata.length > 0) {
+    if (metadata.length !== 1 || typeof metadata[0] !== 'string' || metadata[0].length > 4096) reject();
+    try { deno2 = JSON.parse(metadata[0]); } catch { reject(); }
+    exactKeys(deno2, ['deployment_id', 'original_size', 'compressed_size', 'module_count',
+      'deno2_entrypoint_path'], 'INVALID_EDGE_SOURCE');
+    if (deno2.deployment_id !== before.deploymentId
+      || typeof deno2.deno2_entrypoint_path !== 'string'
+      || `supabase/functions/${deno2.deno2_entrypoint_path}` !== entrypoint
+      || [deno2.original_size, deno2.compressed_size, deno2.module_count]
+        .some(size => !Number.isSafeInteger(size) || size < 1)) reject();
+  }
+  for (const [field, file] of form) {
+    if (field === 'metadata') continue;
+    if (!(file instanceof File) || (deno2 && field !== 'file')) reject();
+    const path = deno2 ? before.sourcePath(`supabase/functions/${file.name}`) : before.sourcePath(file.name, true);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    try {
+      if (expected.get(path) !== sha256(bytes)) reject();
+      expected.delete(path);
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  if (expected.size !== 0) reject();
+  if (readArchive) {
+    const { bytes, encoding } = await readArchive({ token, projectRef, name });
+    if (!Buffer.isBuffer(bytes)) reject();
+    try {
+      if (await edgeArchiveSha256(bytes, encoding, deno2, reject) !== inventory.ezbr_sha256) reject();
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  if (checkedMetadata((await read('')).body).id !== before.id) reject();
+  return Object.freeze({ name, version: inventory.version, verifyJwt: verify_jwt, sourceSha256: source_sha256,
+    providerPackageSha256: inventory.ezbr_sha256 });
 }
 
 function singleSnapshot(body, validator, label) {
@@ -6576,6 +6805,393 @@ function normalizeMigrations(body) {
     fail('INVALID_REMOTE_INVENTORY', 'migration inventory contains an invalid row');
   }
   return { complete: true, count: items.length, latest: items.at(-1) ?? null, items, sha256: sha256(canonicalJson(items)) };
+}
+
+// Read-only planning produces no CLI-shaped evidence or release authority.
+// Reconciliation semantics: supabase/cli v2.120.0 migration-pending.ts,
+// default path only (no include-all, roles, seeds, vault or disabled migrations).
+const VERSION = /^20[0-9]{12}$/;
+const PATH = /^supabase\/migrations\/(20[0-9]{12})_[A-Za-z0-9][A-Za-z0-9_-]*\.sql$/;
+const reject = code => { throw new Error(code); };
+function canonical(value) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && Object.getPrototypeOf(value) === Object.prototype) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
+  }
+  reject('INVALID_JSON');
+}
+
+export function planReadOnlyMigrations({ projectRef, sourceSha, migrationsEnabled, localFiles, remoteRows, manifest }) {
+  if (projectRef !== PRODUCTION_PROJECT_REF) reject('PROJECT_MISMATCH');
+  if (typeof sourceSha !== 'string' || !/^[a-f0-9]{40}$/.test(sourceSha)) reject('SOURCE_SHA_INVALID');
+  if (migrationsEnabled !== true) reject('MIGRATIONS_DISABLED_OR_UNKNOWN');
+  if (!Array.isArray(localFiles)) reject('LOCAL_INVENTORY_INVALID');
+  const local = localFiles.map(file => {
+    const match = typeof file?.path === 'string' && file.path.match(PATH);
+    if (!match || !(typeof file.content === 'string' || Buffer.isBuffer(file.content))) reject('LOCAL_INVENTORY_INVALID');
+    return { path: file.path, version: match[1], sha256: sha256(file.content) };
+  }).sort((a,b) => a.version < b.version ? -1 : a.version > b.version ? 1 : 0);
+  if (new Set(local.map(f=>f.version)).size !== local.length) reject('LOCAL_INVENTORY_DUPLICATE');
+  if (!Array.isArray(remoteRows)) reject('REMOTE_LEDGER_INVALID');
+  const remote = remoteRows.map(row => {
+    if (!row || Object.keys(row).length !== 1 || typeof row.version !== 'string' || !VERSION.test(row.version)) reject('REMOTE_LEDGER_INVALID');
+    return row.version;
+  });
+  if (remote.some((version,i)=>i > 0 && remote[i-1] >= version)) reject('REMOTE_LEDGER_UNSORTED_OR_DUPLICATE');
+  let i=0, j=0;
+  const missing=[], unapplied=[];
+  while (i < remote.length && j < local.length) {
+    if (remote[i] === local[j].version) { i++; j++; }
+    else if (remote[i] < local[j].version) missing.push(remote[i++]);
+    else unapplied.push(local[j++].path);
+  }
+  if (j === local.length) missing.push(...remote.slice(i));
+  if (missing.length) reject('MISSING_LOCAL');
+  if (unapplied.length) reject('MISSING_REMOTE');
+  const pending=local.slice(remote.length);
+  if (manifest?.identity?.approved_sha !== sourceSha) reject('MANIFEST_SOURCE_SHA_MISMATCH');
+  const declared=manifest?.resources?.migrations;
+  if (!Array.isArray(declared) || declared.length !== pending.length) reject('MANIFEST_MISMATCH');
+  const expected=[...declared].sort((a,b)=>String(a?.version).localeCompare(String(b?.version)));
+  if (expected.some((item,index)=>item?.path !== pending[index].path || item?.version !== pending[index].version || item?.sha256 !== pending[index].sha256)) reject('MANIFEST_MISMATCH');
+  return {
+    source:'supabase-management-read-only-ledger-plan/v1',
+    cli_version_semantics:'2.120.0',
+    project_ref:projectRef, source_sha:sourceSha,
+    deployment_authorized:false,
+    pending_versions:pending.map(f=>f.version), pending_files:pending.map(f=>f.path),
+    local_inventory_sha256:sha256(canonical(local)),
+    remote_ledger_sha256:sha256(canonical(remote)),
+    manifest_sha256:sha256(canonical(manifest)),
+  };
+}
+
+async function readB2ReleaseMigrationLedger({ token, fetchImpl }) {
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function') {
+    fail('INVALID_REMOTE_INVENTORY', 'B2 ledger capture input is invalid');
+  }
+  const remote = await fixedRequest({ fetchImpl, token, path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/migrations',
+    expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'migration inventory' });
+  const ledger = normalizeMigrations(remote.body);
+  validateNormalizedMigrations(ledger);
+  return ledger;
+}
+
+function isB2MigrationBaseline(ledger, baseline) {
+  return ledger.latest && ledger.count === baseline?.migration_count
+    && baselineMigrationName(ledger.latest) === baseline.latest_migration
+    && hasExactBaselineMigrationPrefix(baseline, ledger.items);
+}
+
+/** The ledger reader used for the V2 plan never mints a PostgreSQL role. */
+export async function captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline }) {
+  const ledger = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  if (!isB2MigrationBaseline(ledger, baseline)) {
+    fail('INVALID_REMOTE_INVENTORY', 'B2 migration history differs from the reviewed baseline');
+  }
+  return ledger;
+}
+
+async function readB2ReleaseCron({ token, fetchImpl }) {
+  assertReadOnlySql(CRON_SNAPSHOT_SQL);
+  const result = await fixedRequest({ fetchImpl, token, path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
+    method: 'POST', body: { query: CRON_SNAPSHOT_SQL }, expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 cron state' });
+  return singleSnapshot(result.body, validateCronSnapshot, 'B2 cron state');
+}
+
+function verifyB2ReleaseCronBaseline(cron, baseline, advisorBaselineItems) {
+  validateCronSnapshot(cron);
+  const jobname = B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job.jobname;
+  const cronSecurity = { complete: true, cron: projectCronBaselineItems(cron.items, true),
+    security_findings: advisorBaselineItems };
+  if (!Array.isArray(advisorBaselineItems) || cron.items.some(item => item.jobname === jobname)
+    || sha256(canonicalJson(cronSecurity)) !== baseline?.evidence_digests?.cron_security) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 cron and Security Advisor history must match the reviewed baseline');
+  }
+}
+
+/** Record the reviewed predecessor before the migration can create its cron job. */
+export async function captureB2ReleaseMigrationPrestate({ token, fetchImpl, policy, advisorBaselineItems }) {
+  const { baseline } = policy;
+  const ledger = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline });
+  const cron = await readB2ReleaseCron({ token, fetchImpl });
+  const effectiveExceptions = advisorExceptionsForPhase(policy, null, 'post', { migrations: ledger });
+  const identities = rpcIdentitiesFromExceptions(effectiveExceptions);
+  const attestedRpcIdentities = new Set();
+  if (identities.length > 0) {
+    assertReadOnlySql(RPC_SECURITY_ATTESTATION_SQL);
+    const { body } = await fixedRequest({ fetchImpl, token,
+      path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
+      method: 'POST', body: { query: RPC_SECURITY_ATTESTATION_SQL, parameters: [JSON.stringify(identities)] },
+      expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 predecessor RPC authority' });
+    const attestation = normalizeRpcSecurityAttestations(body);
+    validateRpcSecurityAttestations(attestation, effectiveExceptions);
+    for (const item of attestation.items) attestedRpcIdentities.add(rpcIdentity(item));
+  }
+  const storiesInstalled = ledger.items.some(item => baselineMigrationName(item) === STORIES_B1_MIGRATION);
+  const removedFindings = storiesInstalled ? policy.stories_b1_transition?.security_advisor?.removed_findings : null;
+  if (storiesInstalled && (!Array.isArray(removedFindings) || removedFindings.length !== 2)) {
+    fail('REMOTE_BASELINE_MISMATCH', 'Stories B1 removed Advisor evidence is unavailable');
+  }
+  const cronSecurity = projectProductionBaselineCronSecurity({ cron, advisorItems: advisorBaselineItems,
+    attestedRpcIdentities, effectiveExceptions, removedFindings });
+  const historicalAdvisorItems = cronSecurity.security_findings;
+  verifyB2ReleaseCronBaseline(cron, baseline, historicalAdvisorItems);
+  return Object.freeze({ ledgerSha256: ledger.sha256, cron, historicalAdvisorItems });
+}
+
+/** Reconcile the database portion of a dispatched B2 release. An unchanged
+ * state does not authorize a retry of an ambiguous dispatch. */
+export async function captureB2ReleaseMigrationProgress({ token, fetchImpl, policy: { baseline }, predecessor, successorCatalog }) {
+  verifyB2ReleaseCronBaseline(predecessor.cron, baseline, predecessor.historicalAdvisorItems);
+  const ledger = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  const cron = await readB2ReleaseCron({ token, fetchImpl });
+  if (isB2MigrationBaseline(ledger, baseline) && ledger.sha256 === predecessor.ledgerSha256) {
+    verifyCronSnapshotTransition(predecessor.cron, cron);
+    return Object.freeze({ state: 'UNCHANGED', ledgerSha256: ledger.sha256, cron });
+  }
+  if (!hasExactBaselineMigrationAppend({ baseline }, ledger, '20261108061946_web_control_centers_b2_scheduled_publishing')
+    || sha256(canonicalJson(ledger.items.slice(0, -1))) !== predecessor.ledgerSha256) {
+    fail('INVALID_REMOTE_INVENTORY', 'B2 migration history differs from the reviewed transition');
+  }
+  verifyCronSnapshotTransition(predecessor.cron, cron, B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION);
+  const catalog = await captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCatalog });
+  return Object.freeze({ state: 'VERIFIED', ledgerSha256: ledger.sha256, ledger, cron, catalog });
+}
+
+/** Baseline projections from exact, authenticated provider inventories.
+ * The baseline "source_sha256" column refers to the deployed package. */
+export function projectB2BaselineFunctions(rows, managedFunctions, blockedResources) {
+  const { items } = normalizeFunctions(rows);
+  const names = new Set(managedFunctions);
+  const blocked = new Set(blockedResources);
+  const managed = items.filter(item => names.has(item.slug))
+    .map(item => ({ name: item.slug, version: item.version, verify_jwt: item.verify_jwt,
+      source_sha256: item.ezbr_sha256, source_parity: !blocked.has(item.slug) }));
+  if (managed.length !== names.size || names.size !== managedFunctions.length) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 managed function inventory is incomplete');
+  }
+  return {
+    functions: { complete: true, managed,
+      unmanaged: items.filter(item => !names.has(item.slug)).map(item => ({ name: item.slug, version: item.version })) },
+    config: { complete: true, managed_functions: managed.map(({ name, verify_jwt }) => ({ name, verify_jwt })) },
+  };
+}
+
+export function verifyB2FunctionBaselinePrestate(rows, { supabase, baseline }) {
+  const { functions, config } = projectB2BaselineFunctions(rows, supabase.managed_functions, baseline.blocked_resources);
+  const sections = {
+    managed_functions: functions.managed.map(({ name, version, verify_jwt }) => ({ name, version, verify_jwt })),
+    unmanaged_functions: functions.unmanaged,
+    function_source_parity: functions.managed.map(({ name, source_sha256, source_parity }) =>
+      ({ name, source_sha256, source_parity })),
+    config_verify_jwt: config,
+  };
+  if (rows.length !== supabase.expected_remote_function_count
+    || Object.entries(sections).some(([key, value]) => sha256(canonicalJson(value)) !== baseline.evidence_digests[key])) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 predecessor Edge inventory differs from the verified baseline');
+  }
+}
+
+export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, database, authority, policy }) {
+  if (database?.state !== 'VERIFIED' || database.ledger.sha256 !== database.ledgerSha256) b2SnapshotReject();
+  const base = `/v1/projects/${PRODUCTION_PROJECT_REF}`;
+  const [advisor, health] = await Promise.all([
+    fixedRequest({ fetchImpl, token, path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
+      label: 'B2 postcheck Security Advisor inventory' }),
+    fixedRequest({ fetchImpl, token, path: `${base}/health?services=${REQUIRED_HEALTH_SERVICES.join(',')}`, expectedStatus: 200,
+      timeoutMs: GET_TIMEOUT_MS, label: 'B2 postcheck service health' }),
+  ]);
+  const items = normalizeSecurityAdvisors(advisor.body).items;
+  validateB2PostReleaseAdvisorDelta(authority.securityAdvisor.baselineItems, items);
+  const exceptions = advisorExceptionsForPhase(policy, null, 'post', { migrations: database.ledger });
+  const identities = rpcIdentitiesFromExceptions(exceptions);
+  const attestedRpcIdentities = new Set();
+  if (identities.length > 0) {
+    assertReadOnlySql(RPC_SECURITY_ATTESTATION_SQL);
+    const { body } = await fixedRequest({ fetchImpl, token, path: `${base}/database/query/read-only`, method: 'POST',
+      body: { query: RPC_SECURITY_ATTESTATION_SQL, parameters: [JSON.stringify(identities)] },
+      expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 postcheck inherited RPC authority' });
+    const attestation = normalizeRpcSecurityAttestations(body);
+    validateRpcSecurityAttestations(attestation, exceptions);
+    for (const item of attestation.items) attestedRpcIdentities.add(rpcIdentity(item));
+  }
+  const removedFindings = database.ledger.items.some(item => baselineMigrationName(item) === STORIES_B1_MIGRATION)
+    ? policy.stories_b1_transition?.security_advisor?.removed_findings : null;
+  const cron_security = projectProductionBaselineCronSecurity({ cron: database.cron, advisorItems: items,
+    attestedRpcIdentities, effectiveExceptions: exceptions, removedFindings });
+  if (canonicalJson(cron_security.security_findings) !== canonicalJson(authority.migrationPrestate.historicalAdvisorItems)) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 postcheck inherited Security Advisor projection changed');
+  }
+  return {
+    migrations: { complete: true, items: database.ledger.items.map(baselineMigrationName),
+      latest: baselineMigrationName(database.ledger.latest) },
+    cron_security,
+    health: normalizeHealth(health.body),
+  };
+}
+
+// Retain only fixed request/response facts. The query never returns a header,
+// raw response, URL, publication identity, or sensitive provider error.
+export const B2_RELEASE_CRON_OPERATION_SQL = `with candidate as materialized (
+  select t.* from private.publication_scheduler_ticks_b2 t
+  where t.cron_job_id = $1::bigint and t.dispatched_at > $2::timestamptz
+  order by t.dispatched_at desc, t.request_id desc limit 1
+)
+select j.jobid::text as "jobId", r."cronCount", r."runId", r."cronStatus", r."cronStart", r."cronEnd",
+  t.cron_backend_pid as "backendPid", t.request_id::text as "requestId", t.net_request_id::text as "netRequestId",
+  t.state, t.dispatched_at as "dispatchedAt", t.started_at as "workerStart", t.finished_at as "workerEnd",
+  pg_catalog.jsonb_build_object('claimed', t.claimed, 'published', t.published,
+    'retried', t.retried, 'terminal', t.terminal, 'stale', t.stale) as counters,
+  h."httpCount", h."httpStatus", h."httpAt", h."httpOk", h."bodyMatches",
+  pg_catalog.statement_timestamp() as "observedAt"
+from candidate t
+join cron.job j on j.jobid = t.cron_job_id
+cross join lateral (
+  select pg_catalog.count(*)::integer as "cronCount", pg_catalog.min(d.runid)::text as "runId",
+    pg_catalog.min(d.status) as "cronStatus", pg_catalog.min(d.start_time) as "cronStart",
+    pg_catalog.min(d.end_time) as "cronEnd"
+  from cron.job_run_details d where d.jobid = j.jobid and d.job_pid = t.cron_backend_pid
+    and d.database = j.database and d.username = j.username and d.command = j.command
+    and d.start_time <= t.dispatched_at and (d.end_time is null or d.end_time >= t.dispatched_at)
+) r
+cross join lateral (
+  select pg_catalog.count(*)::integer as "httpCount", pg_catalog.min(h.status_code) as "httpStatus",
+    pg_catalog.min(h.created) as "httpAt",
+    pg_catalog.bool_and(h.timed_out is not true and h.error_msg is null) as "httpOk",
+    pg_catalog.bool_and(case when pg_catalog.octet_length(h.content) <= 512
+      and pg_catalog.pg_input_is_valid(h.content, 'jsonb')
+      then h.content::jsonb = pg_catalog.jsonb_build_object('claimed',t.claimed,'published',t.published,
+        'retried',t.retried,'terminal',t.terminal,'stale',t.stale)
+      else false end) as "bodyMatches"
+  from net._http_response h where h.id = t.net_request_id
+) h
+where j.active and j.jobname = 'process-scheduled-publications-b2' and j.schedule = '* * * * *'
+  and j.username = 'postgres' and j.command = 'select public.wake_scheduled_publications_b2_v1()';`;
+
+const TICK_COUNTERS = ['claimed', 'published', 'retried', 'terminal', 'stale'];
+const B2_TICK_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+/** Provider evidence is pending until there is an exact run/request join and
+ * its worker receipt agrees with the corresponding successful HTTP response. */
+export function verifyB2ReleaseCronOperation(rows, { jobId, after }) {
+  const code = 'B2_CRON_OPERATION_FAILED';
+  const block = message => fail(code, message);
+  const positiveId = value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/u.test(value);
+  const earliest = Date.parse(after);
+  if (!positiveId(jobId) || !Number.isFinite(earliest) || !Array.isArray(rows) || rows.length > 1) {
+    block('B2 operational evidence query returned an invalid inventory');
+  }
+  if (rows.length === 0) return null;
+  const row = rows[0];
+  exactKeys(row, ['jobId', 'cronCount', 'runId', 'cronStatus', 'cronStart', 'cronEnd', 'backendPid', 'requestId',
+    'netRequestId', 'state', 'dispatchedAt', 'workerStart', 'workerEnd', 'counters', 'httpCount', 'httpStatus',
+    'httpAt', 'httpOk', 'bodyMatches', 'observedAt'], code);
+  const dispatch = Date.parse(row.dispatchedAt);
+  if (row.jobId !== jobId || !B2_TICK_UUID.test(row.requestId ?? '') || !positiveId(row.netRequestId)
+    || !Number.isSafeInteger(row.backendPid) || row.backendPid < 1 || !(dispatch > earliest)
+    || ![0, 1].includes(row.cronCount) || ![0, 1].includes(row.httpCount)
+    || !['dispatched', 'running', 'completed_empty', 'completed_activity', 'failed', 'timed_out'].includes(row.state)) {
+    block('B2 operational evidence has a divergent request or ambiguous provider identity');
+  }
+  if (['failed', 'timed_out'].includes(row.state)
+    || (row.cronCount === 1 && !['running', 'succeeded'].includes(row.cronStatus))
+    || (row.httpCount === 1 && (row.httpOk !== true || row.httpStatus !== 200))) {
+    block('The correlated B2 cron, HTTP or worker execution failed');
+  }
+  if (row.cronCount === 0 || row.httpCount === 0 || row.cronStatus === 'running'
+    || ['dispatched', 'running'].includes(row.state)) return null;
+  exactKeys(row.counters, TICK_COUNTERS, code);
+  const { claimed, published } = row.counters;
+  if (!positiveId(row.runId) || !['completed_empty', 'completed_activity'].includes(row.state)
+    || row.bodyMatches !== true || row.state !== (claimed === 0 ? 'completed_empty' : 'completed_activity')
+    || TICK_COUNTERS.some(name => !Number.isSafeInteger(row.counters[name]) || row.counters[name] < 0 || row.counters[name] > 10)
+    || TICK_COUNTERS.slice(1).reduce((sum, name) => sum + row.counters[name], 0) !== claimed
+    || !(Date.parse(row.cronStart) <= dispatch && Date.parse(row.cronEnd) >= dispatch
+      && Date.parse(row.cronEnd) <= Date.parse(row.observedAt)
+      && dispatch <= Date.parse(row.workerStart) && Date.parse(row.workerStart) <= Date.parse(row.workerEnd)
+      && Date.parse(row.workerEnd) <= Date.parse(row.observedAt)
+      && dispatch <= Date.parse(row.httpAt) && Date.parse(row.httpAt) <= Date.parse(row.observedAt))) {
+    block('B2 worker and HTTP evidence do not match');
+  }
+  return Object.freeze({
+    jobId, runId: row.runId, backendPid: row.backendPid, requestId: row.requestId, netRequestId: row.netRequestId,
+    cronStartedAt: new Date(row.cronStart).toISOString(), dispatchedAt: new Date(dispatch).toISOString(),
+    // pg_net.created records row/request timing, not response completion. The
+    // successful matched response and worker receipt were visible by this SQL
+    // statement's database timestamp; never invent a provider completion time.
+    workerFinishedAt: new Date(row.workerEnd).toISOString(), httpRecordedAt: new Date(row.httpAt).toISOString(),
+    responseObservedAt: new Date(row.observedAt).toISOString(),
+    httpStatus: row.httpStatus, status: row.state, counts: row.counters, publicationObserved: published > 0,
+  });
+}
+
+export async function captureB2ReleaseCronOperation({ token, fetchImpl, cron, after }) {
+  validateCronSnapshot(cron);
+  const jobs = cron.items.filter(item => item.jobname === B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job.jobname);
+  if (jobs.length !== 1 || jobs[0].active !== true || !Number.isFinite(Date.parse(after))) {
+    fail('B2_CRON_OPERATION_FAILED', 'B2 cron identity or post-deployment observation boundary is invalid');
+  }
+  const jobId = jobs[0].jobid;
+  assertReadOnlySql(B2_RELEASE_CRON_OPERATION_SQL);
+  const { body } = await fixedRequest({ fetchImpl, token, path: `/v1/projects/${PRODUCTION_PROJECT_REF}/database/query/read-only`,
+    method: 'POST', body: { query: B2_RELEASE_CRON_OPERATION_SQL, parameters: [jobId, after] },
+    expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 natural cron and Edge activity' });
+  return verifyB2ReleaseCronOperation(body, { jobId, after });
+}
+
+/** Compare the installed database with the reviewed successor independently of
+ * the later Edge deployment. */
+async function captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCatalog }) {
+  try {
+    b2Exact(successorCatalog, ['schemaVersion', 'records']);
+    const version = successorCatalog.schemaVersion;
+    if (![1,2].includes(version) || !Array.isArray(successorCatalog.records)
+      || successorCatalog.records.length !== (version === 2
+        ? B2_AUTHORITY_CATALOG_RECORD_COUNT_V2 : B2_AUTHORITY_CATALOG_RECORD_COUNT_V1)) b2SnapshotReject();
+    const expected = successorCatalog.records.filter(record => record.kind !== 'function_inventory');
+    if (expected.length !== (version === 2
+      ? B2_AUTHORITY_DATABASE_RECORD_COUNT_V2 : B2_AUTHORITY_DATABASE_RECORD_COUNT_V1)) b2SnapshotReject();
+    if (version === 2) {
+      for (const [kind,scope] of [['function',B2_DATABASE_FUNCTION_SCOPE_V2],['relation',B2_DATABASE_RELATION_SCOPE_V2]]) {
+        const identities = expected.filter(record => record.kind === kind).map(record => record.identity).sort();
+        if (canonicalJson(identities) !== canonicalJson(scope)) b2SnapshotReject();
+      }
+    }
+    const read = async (query, label, parameters) => {
+      assertReadOnlySql(query.replace(/'(?:''|[^'])*'/gu, "''"));
+      const result = await fixedRequest({ fetchImpl, token,
+        path: `/v1/projects/${PRODUCTION_PROJECT_REF}/database/query/read-only`,
+        method: 'POST', body: { query, ...(parameters ? { parameters } : {}) },
+        expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label });
+      if (!Array.isArray(result.body)) b2SnapshotReject();
+      return result.body;
+    };
+    const catalog = await read(version === 2 ? B2_CATALOG_SQL_V2 : B2_CATALOG_SQL, 'B2 migration catalog');
+    const functions = await read(RPC_SECURITY_ATTESTATION_SQL, 'B2 migration RPC authority',
+      [JSON.stringify(version === 2 ? reviewedB2DatabaseFunctionRequestsV2() : reviewedB2DatabaseFunctionRequests())]);
+    const relations = await read(version === 2 ? B2_RELATION_ACL_SQL_V2 : B2_RELATION_ACL_SQL, 'B2 migration relation authority');
+    const normalized = normalizeB2DatabaseFunctionAttestations(functions);
+    const functionsByIdentity = new Map(catalog.filter(record => record.kind === 'function')
+      .map(record => [record.value.identity, record.value]));
+    const relationsByIdentity = new Map(catalog.filter(record => record.kind === 'relation')
+      .map(record => [record.value.identity, record.value]));
+    for (const row of normalized.items) {
+      const value = functionsByIdentity.get(b2DatabaseIdentity(row));
+      if (!value || value.definitionSha256 !== row.definition_sha256 || value.owner !== row.owner
+        || value.securityDefiner !== row.security_definer || value.execute !== row.execute.authenticated
+        || canonicalJson(value.searchPath) !== canonicalJson(row.search_path)) b2SnapshotReject();
+    }
+    for (const row of relations) {
+      b2Exact(row, ['identity', 'owner', 'rls', 'forceRls', 'acl', 'access']);
+      const value = relationsByIdentity.get(row.identity);
+      if (!value || value.owner !== row.owner || value.rls !== row.rls || value.forceRls !== row.forceRls) b2SnapshotReject();
+    }
+    verifyReviewedB2Catalog([...catalog, ...normalized.items.map(b2FunctionAclRecord), ...relations.map(b2RelationAclRecord)], expected);
+    return Object.freeze({ count: expected.length, sha256: sha256(canonicalJson(expected)) });
+  } catch (error) { b2SnapshotReject(error); }
 }
 
 function normalizeFunctions(body) {
@@ -6828,7 +7444,7 @@ async function authorityObservationStage(stage, operation) {
   }
 }
 
-export async function captureB2AuthorityObservation(options) {
+async function captureB2BackupAndParity(options, captureInventory) {
   const { approvedSha, approvedTreeSha, backupPolicy, fetchImpl, repository, token } = options ?? {};
   const now = options?.now ?? (() => new Date().toISOString());
   const randomBytesImpl = options?.randomBytesImpl ?? randomBytes;
@@ -6852,15 +7468,7 @@ export async function captureB2AuthorityObservation(options) {
   try {
     const backupResponse = await authorityObservationStage('BACKUP_READ', () => fixedRequest({ fetchImpl, token,
       path: `${base}/database/backups`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'database backups' }));
-    const functionsResponse = await authorityObservationStage('FUNCTION_READ', () => fixedRequest({ fetchImpl, token,
-      path: `${base}/functions`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'Edge function inventory' }));
-    const advisorsResponse = await authorityObservationStage('ADVISOR_READ', () => fixedRequest({ fetchImpl, token,
-      path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
-      label: 'Security Advisor inventory' }));
-    const functionInventory = await authorityObservationStage('FUNCTION_NORMALIZE',
-      () => normalizeB2AuthorityFunctionInventory(functionsResponse.body));
-    const securityAdvisor = await authorityObservationStage('ADVISOR_NORMALIZE',
-      () => normalizeB2AuthoritySecurityAdvisor(advisorsResponse.body));
+    const inventory = captureInventory ? await captureInventory({ base, fetchImpl, token }) : {};
     const beforeResponse = await authorityObservationStage('EDGE_SECRET_PRE_READ', () => fixedRequest({ fetchImpl, token,
       path: `${base}/secrets`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
       label: 'Edge secret inventory', sensitive: true }));
@@ -6924,12 +7532,12 @@ export async function captureB2AuthorityObservation(options) {
     const observationId = sha256(canonicalJson({
       schemaVersion: 1, projectRef: PRODUCTION_PROJECT_REF, repository, approvedSha, approvedTreeSha,
       startedAt, completedObservedAt, backupEvidenceSha256,
-      functionInventorySha256: functionInventory.sha256,
-      securityAdvisorSha256: securityAdvisor.baselineSha256,
+      ...(captureInventory ? {
+        functionInventorySha256: inventory.functionInventory.sha256,
+        securityAdvisorSha256: inventory.securityAdvisor.baselineSha256,
+      } : { releaseId: options.releaseId }),
     }));
     const unsigned = {
-      schemaVersion: 1,
-      kind: AUTHORITY_OBSERVATION_KIND,
       projectRef: PRODUCTION_PROJECT_REF,
       repository,
       approvedSha,
@@ -6947,8 +7555,7 @@ export async function captureB2AuthorityObservation(options) {
         completedObservedAt,
         expiresAt: backupExpiresAt,
       },
-      functionInventory,
-      securityAdvisor,
+      ...inventory,
       vaultEdgeParity: {
         schemaVersion: 2,
         projectRef: PRODUCTION_PROJECT_REF,
@@ -6962,8 +7569,7 @@ export async function captureB2AuthorityObservation(options) {
         expiresAt: new Date(completedMillis + VAULT_EDGE_PARITY_MAX_AGE_MS).toISOString(),
       },
     };
-    const observation = { ...unsigned, observationSha256: sha256(canonicalJson(unsigned)) };
-    return await authorityObservationStage('OBSERVATION_VERIFY', () => verifyB2AuthorityObservation(observation));
+    return unsigned;
   } finally {
     nonce?.fill(0);
     expectedTag?.fill(0);
@@ -6971,6 +7577,87 @@ export async function captureB2AuthorityObservation(options) {
     before?.dispose();
     after?.dispose();
   }
+}
+
+export async function captureB2AuthorityObservation(options) {
+  const observed = await captureB2BackupAndParity(options, async ({ base, fetchImpl, token }) => {
+    const functionsResponse = await authorityObservationStage('FUNCTION_READ', () => fixedRequest({ fetchImpl, token,
+      path: `${base}/functions`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, label: 'Edge function inventory' }));
+    const advisorsResponse = await authorityObservationStage('ADVISOR_READ', () => fixedRequest({ fetchImpl, token,
+      path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
+      label: 'Security Advisor inventory' }));
+    const functionInventory = await authorityObservationStage('FUNCTION_NORMALIZE',
+      () => normalizeB2AuthorityFunctionInventory(functionsResponse.body));
+    const securityAdvisor = await authorityObservationStage('ADVISOR_NORMALIZE',
+      () => normalizeB2AuthoritySecurityAdvisor(advisorsResponse.body));
+    return { functionInventory, securityAdvisor };
+  });
+  const unsigned = { schemaVersion: 1, kind: AUTHORITY_OBSERVATION_KIND, ...observed };
+  const observation = { ...unsigned, observationSha256: sha256(canonicalJson(unsigned)) };
+  return authorityObservationStage('OBSERVATION_VERIFY', () => verifyB2AuthorityObservation(observation));
+}
+
+const b2TechnicalEvidence = new WeakSet();
+
+export function verifyFreshB2ReleaseEvidence(evidence, { releaseId, approvedSha, approvedTreeSha,
+  requestedAt, minimumValidityMs }) {
+  const now = canonicalObservationTimestamp(requestedAt);
+  if (!b2TechnicalEvidence.has(evidence) || evidence.releaseId !== releaseId
+    || evidence.approvedSha !== approvedSha || evidence.approvedTreeSha !== approvedTreeSha
+    || !Number.isSafeInteger(minimumValidityMs) || minimumValidityMs < 0
+    || now < Date.parse(evidence.completedObservedAt) || Date.parse(evidence.validUntil) - now <= minimumValidityMs) {
+    fail('STALE_B2_RELEASE_EVIDENCE', 'B2 release evidence cannot cover the requested operation');
+  }
+  return evidence;
+}
+
+/** Technical freshness is independent of product state. Reconciliation must
+ * separately prove the exact migration, cron and Edge state before admission. */
+export function createB2ReleaseEvidenceRenewal({ releaseId, approvedSha, approvedTreeSha,
+  backupPolicy, token, repository, fetchImpl, randomBytesImpl, now = () => new Date().toISOString() }) {
+  if (typeof releaseId !== 'string' || !/^nelyon-b2-v2-[0-9a-f]{64}$/u.test(releaseId)) {
+    fail('INVALID_AUTHORITY_OBSERVATION', 'B2 release identity is invalid');
+  }
+  let highWater = -Infinity;
+  let currentEvidence;
+  let inFlight;
+  function clock() {
+    const timestamp = now();
+    const millis = canonicalObservationTimestamp(timestamp);
+    if (millis < highWater) fail('INVALID_AUTHORITY_OBSERVATION', 'B2 evidence clock went backwards');
+    highWater = millis;
+    return timestamp;
+  }
+  return Object.freeze({
+    async current(minimumValidityMs) {
+      if (!Number.isSafeInteger(minimumValidityMs) || minimumValidityMs < 0
+        || minimumValidityMs >= VAULT_EDGE_PARITY_MAX_AGE_MS) {
+        fail('INVALID_AUTHORITY_OBSERVATION', 'B2 evidence minimum window is invalid');
+      }
+      const requestedAt = clock();
+      if (currentEvidence && Date.parse(currentEvidence.validUntil) - Date.parse(requestedAt) > minimumValidityMs) {
+        return currentEvidence;
+      }
+      inFlight ??= (async () => {
+        currentEvidence = undefined;
+        const observed = await captureB2BackupAndParity({ releaseId, approvedSha, approvedTreeSha,
+          backupPolicy, token, repository, fetchImpl, randomBytesImpl, now: clock });
+        if (Date.parse(observed.backup.insertedAt) > Date.parse(observed.completedObservedAt)) {
+          fail('INVALID_BACKUP', 'B2 backup is dated after the observation');
+        }
+        const unsigned = { schemaVersion: 2, kind: 'nelyon-b2-release-technical-evidence', releaseId, ...observed,
+          backup: Object.freeze(observed.backup), vaultEdgeParity: Object.freeze({ ...observed.vaultEdgeParity,
+            vault: Object.freeze(observed.vaultEdgeParity.vault), edge: Object.freeze(observed.vaultEdgeParity.edge) }),
+          validUntil: new Date(Math.min(Date.parse(observed.backup.expiresAt),
+            Date.parse(observed.vaultEdgeParity.expiresAt))).toISOString() };
+        currentEvidence = Object.freeze({ ...unsigned, evidenceSha256: sha256(canonicalJson(unsigned)) });
+        b2TechnicalEvidence.add(currentEvidence);
+        return currentEvidence;
+      })().finally(() => { inFlight = undefined; });
+      return verifyFreshB2ReleaseEvidence(await inFlight, { releaseId, approvedSha, approvedTreeSha,
+        requestedAt: clock(), minimumValidityMs });
+    },
+  });
 }
 
 function stableAdvisorMetadata(value) {
@@ -7909,9 +8596,7 @@ export async function captureProductionSnapshot(options) {
           expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 database authority' });
         const normalized = normalizeB2DatabaseFunctionAttestations(database.body);
         verifyB2DatabaseFunctionAuthority(normalized.items, sourceParity.databaseFunctions, authorityContext);
-        for (const row of normalized.items) securityCatalog.push({ kind: 'function_acl', value: {
-          identity: b2DatabaseIdentity(row), execute: row.execute,
-          acl: [...row.acl].sort((a, b) => `${a.grantee}\0${a.privilege_type}` < `${b.grantee}\0${b.privilege_type}` ? -1 : 1) } });
+        securityCatalog.push(...normalized.items.map(b2FunctionAclRecord));
         evidence.adapter.queries.push({ id: 'nelyon-b2-rpc-security-v1', sha256: sha256(RPC_SECURITY_ATTESTATION_SQL) });
         evidence.requests.push(database.receipt);
       }
@@ -7928,9 +8613,7 @@ export async function captureProductionSnapshot(options) {
           return { ...row, definitionSha256: definition.value.definitionSha256 };
         });
         verifyB2DatabaseRelationAuthority(observed, sourceParity.databaseRelations, authorityContext);
-        for (const row of observed) securityCatalog.push({ kind: 'relation_acl', value: {
-          identity: row.identity, access: row.access,
-          acl: [...row.acl].sort((a, b) => `${a.grantee}\0${a.privilege_type}` < `${b.grantee}\0${b.privilege_type}` ? -1 : 1) } });
+        securityCatalog.push(...observed.map(b2RelationAclRecord));
         evidence.adapter.queries.push({ id: 'nelyon-b2-relation-acl-v1', sha256: sha256(B2_RELATION_ACL_SQL) });
         evidence.requests.push(relations.receipt);
       }
@@ -7951,6 +8634,243 @@ export async function captureProductionSnapshot(options) {
     b2FreshCaptures.set(evidence, { bytes: canonicalJson(evidence), at: requestedAt, receipt });
     return evidence;
   } catch (error) { b2SnapshotReject(error); }
+}
+
+async function captureFinanceAuthorityAndFacts({ sql, financeQueries, policy, releaseId, runId,
+  validateStage = async (_category, operation) => operation() }) {
+  assertReadOnlySql(financeQueries.authority);
+  assertReadOnlySql(financeQueries.facts);
+  const financeAuthority = await validateStage('FINANCE_AUTHORITY_NORMALIZATION', async () =>
+    singleSnapshot(await sql(financeQueries.authority, null, 'finance static authority'),
+      value => normalizeFinanceAuthority(value, financeQueries.phase), 'finance static authority'));
+  const financeFacts = await validateStage('FINANCE_FACTS_NORMALIZATION', async () =>
+    singleSnapshot(await sql(financeQueries.facts, [releaseId, runId], 'finance fact envelope'),
+      value => validateFinanceFacts(value, financeQueries.phase), 'finance fact envelope'));
+  validateFinanceAuthority(financeAuthority, policy, financeQueries.phase);
+  return { financeAuthority, financeFacts };
+}
+
+function validateB2FinancePrestateIdentity({ policy, releaseId, runId, ledgerSha256 }) {
+  if (policy?.supabase?.project_ref !== PRODUCTION_PROJECT_REF
+    || typeof releaseId !== 'string' || !/^nelyon-b2-v2-[a-f0-9]{64}$/u.test(releaseId)
+    || typeof runId !== 'string' || !/^[1-9][0-9]{0,19}$/u.test(runId)
+    || typeof ledgerSha256 !== 'string' || !HASH_PATTERN.test(ledgerSha256)) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'B2 finance predecessor identity is invalid');
+  }
+}
+
+/** Private predecessor, never a public receipt. Commitments alone cannot prove
+ * an exact historical delta, so retain the canonical normalized evidence too. */
+export function projectB2ReleaseFinancePrestate({ policy, releaseId, runId, ledgerSha256,
+  finance, financeAuthority, financeFacts }) {
+  validateB2FinancePrestateIdentity({ policy, releaseId, runId, ledgerSha256 });
+  const phase = 'f5_autonomous';
+  validateFinanceSnapshot(finance);
+  validateFinanceEvidenceCoverage(finance, financeAuthority, financeFacts, policy, phase);
+  const digestOf = value => sha256(canonicalJson(value));
+  const baselineFinanceSha256 = digestOf(projectProductionBaselineFinance(finance, policy.baseline.latest_migration));
+  if (baselineFinanceSha256 !== policy.baseline.evidence_digests?.finance) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 Finance differs from the owner-reviewed baseline');
+  }
+  const inventoryCommitment = ({ count, items }) => Object.freeze({ count, sha256: digestOf(items) });
+  const ledgerAccounts = finance.ledger_accounts.items.map(account => Object.freeze({
+    identitySha256: sha256(account.id), recordSha256: digestOf(account),
+  })).sort((left, right) => left.identitySha256.localeCompare(right.identitySha256));
+  return Object.freeze({
+    schemaVersion: 2, kind: 'nelyon-b2-finance-prestate', projectRef: PRODUCTION_PROJECT_REF,
+    releaseId, runId, ledgerSha256, phase, databaseTime: finance.database_time,
+    baselineFinanceSha256, schemaSha256: finance.schema_sha256, authoritySha256: financeAuthority.sha256,
+    factsSha256: digestOf(financeFacts), policySha256: digestOf(finance.policy),
+    premiumBindingsSha256: digestOf(finance.premium_bindings),
+    transactions: inventoryCommitment(finance.transactions),
+    ledgerEntries: inventoryCommitment(finance.ledger_entries),
+    ledgerAccounts: Object.freeze(ledgerAccounts), releaseMovementBdag: financeFacts.release_movement_bdag,
+    privateEvidence: structuredClone({ finance, financeAuthority, financeFacts }),
+  });
+}
+
+// Independent of the projected inventories: inspect raw live rows before their
+// identifying text is hashed away. Parameters are data, never query fragments.
+export const B2_FINANCE_RELEASE_ATTRIBUTION_SQL = `with tokens as (
+  select $1::text token union all select pg_catalog.jsonb_array_elements_text($2::jsonb)
+), premium as (
+  select pg_catalog.to_jsonb(a) fact from private.creator_premium_finance_owner_attestations_f3_c2 a
+  union all select pg_catalog.to_jsonb(a) from private.creator_premium_finance_authorizations a
+  union all select pg_catalog.to_jsonb(r) from private.creator_premium_purchase_receipts r
+  union all select pg_catalog.to_jsonb(p) from private.creator_premium_subscription_periods p
+  union all select pg_catalog.to_jsonb(s) from private.creator_premium_subscriptions s
+  union all select pg_catalog.to_jsonb(m) from private.creator_premium_auto_renewal_mandates m
+  union all select pg_catalog.to_jsonb(a) from private.creator_premium_auto_renewal_attempts a
+)
+select pg_catalog.jsonb_build_object('schemaVersion',1,'complete',true,'releaseId',$1::text,'runIds',$2::jsonb,
+  'transactionCount',(select pg_catalog.count(*) from public.financial_transactions t
+    where exists(select 1 from tokens where pg_catalog.strpos(pg_catalog.to_jsonb(t)::text,token)>0)),
+  'ledgerEntryCount',(select pg_catalog.count(*) from public.ledger_entries e
+    where exists(select 1 from tokens where pg_catalog.strpos(pg_catalog.to_jsonb(e)::text,token)>0)),
+  'premiumFactCount',(select pg_catalog.count(*) from premium p
+    where exists(select 1 from tokens where pg_catalog.strpos(p.fact::text,token)>0))) snapshot;`;
+
+function validateB2FinanceRunIds(runIds, predecessor) {
+  if (!Array.isArray(runIds) || runIds.length === 0
+    || runIds.some(id => typeof id !== 'string' || !/^[1-9][0-9]{0,19}$/u.test(id))
+    || new Set(runIds).size !== runIds.length || !runIds.includes(predecessor.runId)
+    || canonicalJson(runIds) !== canonicalJson([...runIds].sort((left,right) => BigInt(left)<BigInt(right)?-1:1))) {
+    fail('FINANCE_ATTRIBUTION_INCOMPLETE', 'all authenticated release run identities must be canonical and complete');
+  }
+}
+
+function validateB2FinancePredecessor(predecessor, policy, releaseId) {
+  if (predecessor?.schemaVersion !== 2 || predecessor.releaseId !== releaseId || !predecessor.privateEvidence) {
+    fail('FINANCE_PREDECESSOR_INVALID', 'complete private Finance predecessor is required');
+  }
+  const projected = projectB2ReleaseFinancePrestate({policy,releaseId,runId:predecessor.runId,
+    ledgerSha256:predecessor.ledgerSha256,...predecessor.privateEvidence});
+  if (canonicalJson(projected) !== canonicalJson(predecessor)) {
+    fail('FINANCE_PREDECESSOR_INVALID', 'private Finance predecessor differs from its commitments');
+  }
+  return predecessor.privateEvidence;
+}
+
+function validateB2FinanceAttribution(attribution, releaseId, runIds) {
+  exactKeys(attribution, ['schemaVersion','complete','releaseId','runIds','transactionCount','ledgerEntryCount','premiumFactCount'],
+    'FINANCE_ATTRIBUTION_INCOMPLETE');
+  if (attribution.schemaVersion !== 1 || attribution.complete !== true || attribution.releaseId !== releaseId
+    || canonicalJson(attribution.runIds) !== canonicalJson(runIds)
+    || ['transactionCount','ledgerEntryCount','premiumFactCount'].some(key => !Number.isSafeInteger(attribution[key]) || attribution[key]<0)) {
+    fail('FINANCE_ATTRIBUTION_INCOMPLETE', 'independent Finance attribution is incomplete');
+  }
+  if (attribution.transactionCount || attribution.ledgerEntryCount || attribution.premiumFactCount) {
+    fail('RELEASE_ATTRIBUTED_FINANCE', 'live Finance activity is attributed to a release run');
+  }
+  return attribution;
+}
+
+function verifyB2FinanceFactDelta(before, after, classified) {
+  const unclassified = () => fail('FINANCE_ACTIVITY_UNCLASSIFIED', 'Finance fact delta lacks an exact canonical classification');
+  for (const key of ['policy','attestations','authorizations']) {
+    if (canonicalJson(before[key]) !== canonicalJson(after[key])) unclassified();
+  }
+  const changed = new Set([...classified.new_transaction_ids,...classified.preexisting_confirmed_after_snapshot].map(sha256));
+  const added = {};
+  for (const key of ['transactions','receipts','periods','subscriptions','mandates','attempts']) {
+    const old = new Map(before[key].map(row => [row.id,row])), current = new Map(after[key].map(row => [row.id,row]));
+    if (old.size !== before[key].length || current.size !== after[key].length
+      || [...old.keys(),...current.keys()].some(id => typeof id !== 'string' || !HASH_PATTERN.test(id))) unclassified();
+    for (const [id,row] of old) {
+      const next = current.get(id);
+      if (!next) unclassified();
+      if (canonicalJson(row) === canonicalJson(next)) continue;
+      // The canonical transaction classifier already proved the allowed status
+      // confirmation. Every other sanitized transaction field stays immutable.
+      const stable = value => Object.fromEntries(Object.entries(value).filter(([field]) =>
+        !['fact_sha256','status','blockchain_txid'].includes(field)));
+      if (key !== 'transactions' || !changed.has(id) || canonicalJson(stable(row)) !== canonicalJson(stable(next))) unclassified();
+    }
+    added[key] = after[key].filter(row => !old.has(row.id));
+  }
+  if (added.transactions.some(row => !changed.has(row.id))
+    || [...added.receipts,...added.periods].some(row => !changed.has(row.financial_transaction_id))) unclassified();
+  const newSubscriptionIds = new Set(added.periods.map(row => row.subscription_id));
+  if (added.subscriptions.some(row => !newSubscriptionIds.has(row.id)) || added.mandates.length || added.attempts.length) unclassified();
+  // No classifier currently proves independent entitlement lifecycle changes.
+  // Decline them instead of interpreting reconciliation counters as authority.
+  return true;
+}
+
+/** Pure verification only. The protected controller supplies authenticated
+ * predecessor bytes and run IDs; a caller-supplied JSON proof grants no power. */
+export function verifyB2ReleaseFinancePostcheck({policy,releaseId,runIds,predecessor,finance,financeAuthority,financeFacts,attribution}) {
+  const before = validateB2FinancePredecessor(predecessor,policy,releaseId);
+  validateB2FinanceRunIds(runIds,predecessor);
+  validateFinanceSnapshot(finance);
+  validateFinanceEvidenceCoverage(finance,financeAuthority,financeFacts,policy,'f5_autonomous');
+  validateB2FinanceAttribution(attribution,releaseId,runIds);
+  if (canonicalJson(financeAuthority)!==canonicalJson(before.financeAuthority)
+    || canonicalJson(finance.policy)!==canonicalJson(before.finance.policy)) {
+    fail('FINANCE_AUTHORITY_MISMATCH','Finance policy, permissions or static authority changed');
+  }
+  const accounts = new Map(finance.ledger_accounts.items.map(row => [row.id,row]));
+  for (const row of before.finance.ledger_accounts.items) {
+    if (!accounts.has(row.id) || canonicalJson(accounts.get(row.id))!==canonicalJson(row)) {
+      fail('HISTORICAL_FINANCE_MUTATION','historical Finance account identity changed or disappeared');
+    }
+  }
+  const previousTransactions = new Map(before.finance.transactions.items.map(row => [row.id,row]));
+  const previousEntries = new Set(before.finance.ledger_entries.items.map(row => row.id));
+  const windowRows = {complete:true,
+    transactions:finance.transactions.items.filter(row => canonicalJson(row)!==canonicalJson(previousTransactions.get(row.id)??null)),
+    ledger_entries:finance.ledger_entries.items.filter(row => !previousEntries.has(row.id))};
+  const checked = verifyFinancePostcheckFromRaw({before:before.finance,after:finance,windowRows,
+    reconciliationResults:finance.reconciliation,expectedPolicy:policy.supabase.finance_policy,
+    releaseIdentity:{releaseId}});
+  verifyB2FinanceFactDelta(before.financeFacts,financeFacts,checked.window);
+  for (const [binding,facts] of [['purchase_receipts','receipts'],['subscription_periods','periods']]) {
+    if (canonicalJson(before.financeFacts[facts])===canonicalJson(financeFacts[facts])
+      && canonicalJson(before.finance.premium_bindings[binding])!==canonicalJson(finance.premium_bindings[binding])) {
+      fail('FINANCE_ACTIVITY_UNCLASSIFIED','Premium inventory commitment changed without a classified fact delta');
+    }
+  }
+  return Object.freeze({verification:Object.freeze({schemaVersion:2,kind:'nelyon-b2-finance-postcheck',integrity:'PASS',
+    releaseId,runIds:[...runIds],countGrowth:checked.finance.count_growth,concurrentActivity:checked.finance.concurrent_activity,
+    predecessorSha256:sha256(canonicalJson(predecessor)),financeSha256:sha256(canonicalJson(finance)),
+    authoritySha256:financeAuthority.sha256,factsSha256:sha256(canonicalJson(financeFacts)),
+    attributionSha256:sha256(canonicalJson(attribution))}),finance:structuredClone(finance)});
+}
+
+/** Fresh read-only capture; no projected evidence can replace the independent
+ * raw attribution query covering every authenticated dispatch/run identity. */
+export async function captureB2ReleaseFinancePostcheck({token,fetchImpl,policy,releaseId,runIds,ledgerSha256,predecessor}) {
+  validateB2FinancePredecessor(predecessor,policy,releaseId);
+  validateB2FinanceRunIds(runIds,predecessor);
+  validateB2FinancePrestateIdentity({policy,releaseId,runId:runIds.at(-1),ledgerSha256});
+  const migrations = await readB2ReleaseMigrationLedger({token,fetchImpl});
+  const financeQueries = selectFinanceSnapshotQueries(migrations);
+  if (migrations.sha256!==ledgerSha256 || financeQueries.phase!=='f5_autonomous') {
+    fail('FINANCE_AUTHORITY_MISMATCH','Finance postcheck ledger differs from the authenticated poststate');
+  }
+  async function sql(query,parameters,label) {
+    assertReadOnlySql(query);
+    const {body}=await fixedRequest({fetchImpl,token,path:`/v1/projects/${PRODUCTION_PROJECT_REF}/database/query/read-only`,
+      method:'POST',body:{query,...(parameters?{parameters}:{})},expectedStatus:201,timeoutMs:SQL_TIMEOUT_MS,label});
+    return body;
+  }
+  const runId=runIds.at(-1);
+  singleSnapshot(await sql(B2_FINANCE_RELEASE_ATTRIBUTION_SQL,[releaseId,JSON.stringify(runIds)],'Finance release attribution'),
+    value=>validateB2FinanceAttribution(value,releaseId,runIds),'Finance release attribution');
+  const finance=singleSnapshot(await sql(FINANCE_SNAPSHOT_SQL,[releaseId,runId],'finance snapshot'),validateFinanceSnapshot,'finance snapshot');
+  const details=await captureFinanceAuthorityAndFacts({sql,financeQueries,policy,releaseId,runId});
+  const attribution=singleSnapshot(await sql(B2_FINANCE_RELEASE_ATTRIBUTION_SQL,[releaseId,JSON.stringify(runIds)],'Finance release attribution'),
+    value=>validateB2FinanceAttribution(value,releaseId,runIds),'Finance release attribution');
+  const confirmed=await readB2ReleaseMigrationLedger({token,fetchImpl});
+  if (confirmed.sha256!==ledgerSha256) fail('FINANCE_AUTHORITY_MISMATCH','Finance ledger changed during postcheck capture');
+  return verifyB2ReleaseFinancePostcheck({policy,releaseId,runIds,predecessor,finance,...details,attribution});
+}
+
+/** Collect the exact Finance predecessor before the first productive mutation. */
+export async function captureB2ReleaseFinancePrestate({ token, fetchImpl, policy, releaseId, runId, ledgerSha256 }) {
+  const identity = { policy, releaseId, runId, ledgerSha256 };
+  validateB2FinancePrestateIdentity(identity);
+  const migrations = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline: policy.baseline });
+  const financeQueries = selectFinanceSnapshotQueries(migrations);
+  if (migrations.sha256 !== ledgerSha256 || financeQueries.phase !== 'f5_autonomous') {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'B2 Finance ledger differs from the reviewed predecessor');
+  }
+  async function sql(query, parameters, label) {
+    assertReadOnlySql(query);
+    const { body } = await fixedRequest({ fetchImpl, token,
+      path: `/v1/projects/${PRODUCTION_PROJECT_REF}/database/query/read-only`,
+      method: 'POST', body: { query, ...(parameters ? { parameters } : {}) },
+      expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label });
+    return body;
+  }
+  const finance = singleSnapshot(await sql(FINANCE_SNAPSHOT_SQL, [releaseId, runId], 'finance snapshot'),
+    validateFinanceSnapshot, 'finance snapshot');
+  const details = await captureFinanceAuthorityAndFacts({ sql, financeQueries, policy, releaseId, runId });
+  const confirmed = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline: policy.baseline });
+  if (confirmed.sha256 !== ledgerSha256) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'B2 Finance ledger changed during predecessor capture');
+  }
+  return projectB2ReleaseFinancePrestate({ ...identity, finance, ...details });
 }
 
 async function captureLegacyProductionSnapshot({
@@ -8072,15 +8992,8 @@ async function captureLegacyProductionSnapshot({
   let financeAuthority;
   let financeFacts;
   if (requireFinanceAuthority) {
-    assertReadOnlySql(financeQueries.authority);
-    assertReadOnlySql(financeQueries.facts);
-    financeAuthority = await validateAsyncStage('FINANCE_AUTHORITY_NORMALIZATION', async () =>
-      singleSnapshot(await sql(financeQueries.authority, null, 'finance static authority'),
-        value => normalizeFinanceAuthority(value, financeQueries.phase), 'finance static authority'));
-    financeFacts = await validateAsyncStage('FINANCE_FACTS_NORMALIZATION', async () =>
-      singleSnapshot(await sql(financeQueries.facts, [identity.release_id, identity.run_id], 'finance fact envelope'),
-        value => validateFinanceFacts(value, financeQueries.phase), 'finance fact envelope'));
-    validateFinanceAuthority(financeAuthority, policy, financeQueries.phase);
+    ({ financeAuthority, financeFacts } = await captureFinanceAuthorityAndFacts({ sql, financeQueries, policy,
+      releaseId: identity.release_id, runId: identity.run_id, validateStage: validateAsyncStage }));
   }
   const storiesB1State = storiesRequirement.required
     ? await validateAsyncStage('STORIES_B1_NORMALIZATION', async () => singleSnapshot(

@@ -2,15 +2,19 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import test from 'node:test';
+import { brotliCompressSync, constants } from 'node:zlib';
 import {
   B2_VAULT_EDGE_PARITY_SQL,
   assertReadOnlySql,
   captureB2AuthorityObservation,
+  captureReviewedB2FunctionReadback,
+  createB2ReleaseEvidenceRenewal,
   normalizeB2EdgeSecretDigestInventory,
   readSnapshotDiagnostic,
   selectRecentCompletedBackup,
   verifyB2AuthorityObservation,
 } from '../scripts/nelyon-production-snapshot-adapter.mjs';
+import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
 
 const PROJECT_REF = 'aewwdlvbwpczqyvkwvvj';
 const REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
@@ -185,6 +189,203 @@ test('authority observation captures strict Advisor facts and current Edge inven
   for (const forbidden of ['synthetic-token', EDGE_DIGEST, TAG, NONCE.toString('hex'), 'hmac_tag', 'response_sha256', 'latest']) {
     assert.equal(serialized.includes(forbidden), false, forbidden);
   }
+});
+
+test('V2 renews only technical evidence on the same material release after parity and backup expire', async () => {
+  let time = Date.parse(COMPLETED);
+  let backups = backupRows();
+  const releaseId = `nelyon-b2-v2-${'a'.repeat(64)}`;
+  const fixture = captureOptions();
+  const { calls, ...options } = fixture;
+  const renewal = createB2ReleaseEvidenceRenewal({ ...options, releaseId,
+    now: () => new Date(time).toISOString(),
+    fetchImpl: (url, init) => url.pathname.endsWith('/database/backups')
+      ? response(backups) : options.fetchImpl(url, init),
+  });
+  const first = await renewal.current(10_000);
+  assert.equal(first.releaseId, releaseId);
+  assert.equal(first.vaultEdgeParity.result, 'MATCH');
+  assert.equal(first.backup.status, 'COMPLETED');
+  assert.equal(first.validUntil, '2026-11-22T11:00:02.000Z');
+  time = Date.parse(first.validUntil) - 3_000;
+  assert.strictEqual(await renewal.current(2_000), first);
+  const [second, concurrent] = await Promise.all([renewal.current(4_000), renewal.current(4_000)]);
+  assert.strictEqual(concurrent, second);
+  assert.equal(second.releaseId, first.releaseId);
+  assert.equal(second.backup.evidenceSha256, first.backup.evidenceSha256);
+  assert.notEqual(second.evidenceSha256, first.evidenceSha256);
+  assert.equal(calls.length, 6);
+  assert.ok(calls.every(({ path }) => /\/(secrets|database\/query)$/u.test(path)));
+
+  time += 2 * 86_400_000;
+  await assert.rejects(renewal.current(0));
+  backups = { backups: [{ id: 'renewed', inserted_at: new Date(time - 100_000).toISOString(),
+    is_physical_backup: true, status: 'COMPLETED' }] };
+  const third = await renewal.current(0);
+  assert.notEqual(third.backup.evidenceSha256, first.backup.evidenceSha256);
+  assert.equal(third.releaseId, first.releaseId);
+  assert.equal(third.approvedSha, SHA);
+  assert.equal(third.approvedTreeSha, TREE);
+  const encoded = JSON.stringify(third);
+  assert.ok([EDGE_DIGEST, TAG, NONCE.toString('hex'), 'synthetic-token'].every(value => !encoded.includes(value)));
+
+  time -= 1;
+  await assert.rejects(renewal.current(0));
+});
+
+test('V2 recovery verifies real Edge source bytes and metadata rather than trusting a version change', async () => {
+  const name = 'process-scheduled-publications';
+  const entrypoint = `supabase/functions/${name}/index.ts`;
+  const shared = 'supabase/functions/_shared/r2.ts';
+  const files = [[entrypoint, 'import "../_shared/r2.ts";\n'], [shared, 'export const fixture = 1;\n']];
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const scope = { entrypoint, import_map: null, source_files: files.map(([path, bytes]) => ({ path, sha256: sha(bytes) }))
+    .sort((a, b) => a.path.localeCompare(b.path)) };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha(canonicalJson(scope)) };
+  const metadata = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE',
+    version: 1, verify_jwt: false, import_map: false, ezbr_sha256: 'a'.repeat(64) };
+  const prefix = `/tmp/user_fn_${PROJECT_REF}_${metadata.id}_${metadata.version}/source/`;
+  metadata.entrypoint_path = `${prefix}${entrypoint}`;
+  function transport({ source = files, ending = metadata } = {}) {
+    let calls = 0;
+    return async (url, init) => {
+      assert.equal(url.origin, 'https://api.supabase.com');
+      assert.equal(init.method, 'GET');
+      if (url.pathname === `/v1/projects/${PROJECT_REF}/functions/${name}/body`) {
+        assert.equal(init.headers.Accept, 'multipart/form-data');
+        const form = new FormData();
+        for (const [path, bytes] of source) form.append('file', new Blob([bytes]), `${prefix}${path}`);
+        return new Response(form);
+      }
+      assert.equal(url.pathname, `/v1/projects/${PROJECT_REF}/functions/${name}`);
+      return response(calls++ === 0 ? metadata : ending);
+    };
+  }
+  const read = (fetchImpl, reviewed = contract) => captureReviewedB2FunctionReadback({ token: 'synthetic-only',
+    fetchImpl, contract: reviewed, inventoryRow: metadata });
+  const verified = await read(transport());
+  assert.equal(verified.sourceSha256, contract.source_sha256);
+  assert.equal(verified.providerPackageSha256, metadata.ezbr_sha256);
+  assert.equal(verified.version, 1);
+  assert.doesNotMatch(JSON.stringify(verified), /fixture = 1|synthetic-only/u);
+  for (const source of [files.slice(0, 1), [...files, files[0]], [...files, ['supabase/functions/unreviewed.ts', '1']],
+    [files[0], [shared, 'export const fixture = 2;\n']], [files[0], ['../' + shared, files[1][1]]]]) {
+    await assert.rejects(read(transport({ source })));
+  }
+  await assert.rejects(read(transport({ ending: { ...metadata, ezbr_sha256: 'b'.repeat(64) } })));
+  await assert.rejects(read(transport(), { ...contract, source_sha256: 'c'.repeat(64) }));
+  const archive = Buffer.from('EZBR fixture archive');
+  const checkedRow = { ...metadata, ezbr_sha256: sha(archive) };
+  const metadataAndSource = transport({ ending: checkedRow });
+  const readback = (version, bytes, encoding = 'identity') => captureReviewedB2FunctionReadback({ token: 'synthetic-only',
+    fetchImpl: async (url, init) => url.pathname.endsWith('/body') ? metadataAndSource(url, init) : response(checkedRow),
+    contract, inventoryRow: checkedRow, expectedVersion: version,
+    readArchive: async () => ({ bytes: Buffer.from(bytes), encoding }) });
+  assert.equal((await readback(1, archive)).providerPackageSha256, checkedRow.ezbr_sha256);
+  assert.equal((await readback(1, archive.subarray(4), 'br')).providerPackageSha256, checkedRow.ezbr_sha256);
+  await assert.rejects(() => readback(2, archive), /INVALID_EDGE_SOURCE/u);
+  await assert.rejects(() => readback(1, Buffer.from('EZBR divergent archive')), /INVALID_EDGE_SOURCE/u);
+  await assert.rejects(() => readback(1, Buffer.from('ESZIP2.3 decompressed archive'), 'br'), /INVALID_EDGE_SOURCE/u);
+});
+
+test('V2 Hosted Edge readback binds Deno 2 relative source files to the deployment and its archive', async t => {
+  const name = 'process-scheduled-publications';
+  const entrypoint = 'supabase/functions/' + name + '/index.ts';
+  const relativeEntry = name + '/index.ts';
+  const relativeShared = '_shared/r2.ts';
+  const files = [[relativeEntry, 'import "../_shared/r2.ts";\n'], [relativeShared, 'export const fixture = 1;\n']];
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const scope = { entrypoint, import_map: null,
+    source_files: files.map(([path, bytes]) => ({ path: 'supabase/functions/' + path, sha256: sha(bytes) }))
+      .sort((left, right) => left.path.localeCompare(right.path)) };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha(canonicalJson(scope)) };
+  const archive = Buffer.from('EZBR fixture hosted archive');
+  const row = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE',
+    version: 3, verify_jwt: false, import_map: false, ezbr_sha256: sha(archive) };
+  const deploymentId = PROJECT_REF + '_' + row.id + '_' + row.version;
+  row.entrypoint_path = '/tmp/user_fn_' + deploymentId + '/source/' + entrypoint;
+  const metadata = { deployment_id: deploymentId, original_size: 187, compressed_size: archive.length,
+    module_count: 2, deno2_entrypoint_path: relativeEntry };
+  function read({ meta = [JSON.stringify(metadata)], source = files, version = row.version,
+    inventory = row, ending = inventory, rawArchive = archive } = {}) {
+    const path = '/v1/projects/' + PROJECT_REF + '/functions/' + name;
+    let reads = 0;
+    return captureReviewedB2FunctionReadback({ token: 'synthetic-only', contract, inventoryRow: inventory,
+      expectedVersion: version, fetchImpl: async (url, options) => {
+        assert.equal(url.origin, 'https://api.supabase.com');
+        assert.equal(options.method, 'GET');
+        if (url.pathname === path + '/body') {
+          assert.equal(options.headers.Accept, 'multipart/form-data');
+          const form = new FormData();
+          for (const value of meta) form.append('metadata', value);
+          for (const [file, contents] of source) form.append('file', new Blob([contents]), file);
+          return new Response(form);
+        }
+        assert.equal(url.pathname, path);
+        return response(reads++ === 0 ? inventory : ending);
+      }, readArchive: async requested => {
+        assert.deepEqual(requested, { token: 'synthetic-only', projectRef: PROJECT_REF, name });
+        return { bytes: Buffer.from(rawArchive), encoding: 'identity' };
+      },
+    });
+  }
+  await t.test('exact deployment identity, source bytes, version and EZBR are accepted', async () => {
+    assert.deepEqual(await read(), { name, version: 3, verifyJwt: false,
+      sourceSha256: contract.source_sha256, providerPackageSha256: row.ezbr_sha256 });
+  });
+  await t.test('identity ESZIP is accepted only when the reported lengths and reconstructed EZBR digest agree', async () => {
+    const eszip = Buffer.concat([Buffer.from('ESZIP2.3'),
+      Buffer.from('export const sample = "A synthetic ESZIP fixture";\n'.repeat(18)).subarray(0, 912)]);
+    const compressed = brotliCompressSync(eszip, {
+      params: { [constants.BROTLI_PARAM_LGWIN]: 22, [constants.BROTLI_PARAM_QUALITY]: 2 },
+    });
+    const ezbr = Buffer.concat([Buffer.from('EZBR'), compressed]);
+    const inventory = { ...row, ezbr_sha256: sha(ezbr) };
+    const hosted = { ...metadata, original_size: eszip.length, compressed_size: ezbr.length };
+    const proven = { inventory, rawArchive: eszip, meta: [JSON.stringify(hosted)] };
+    assert.equal((await read(proven)).providerPackageSha256, inventory.ezbr_sha256);
+
+    const edited = Buffer.from(eszip);
+    edited[80] ^= 1;
+    await assert.rejects(read({ ...proven, rawArchive: edited }), /INVALID_EDGE_SOURCE/u);
+    await assert.rejects(read({ ...proven, inventory: { ...inventory, ezbr_sha256: 'd'.repeat(64) } }), /INVALID_EDGE_SOURCE/u);
+    for (const mismatch of [{ original_size: eszip.length + 1 }, { compressed_size: compressed.length }]) {
+      await assert.rejects(read({ ...proven, meta: [JSON.stringify({ ...hosted, ...mismatch })] }), /INVALID_EDGE_SOURCE/u);
+    }
+  });
+  await t.test('relative files require one well-formed JSON metadata part', async () => {
+    for (const meta of [[], ['not JSON'], [JSON.stringify(metadata), JSON.stringify(metadata)], [
+      JSON.stringify({ ...metadata, module_count: undefined }),
+    ], [JSON.stringify({ ...metadata, original_size: 0 })], [JSON.stringify({ ...metadata, compressed_size: 2.5 })]]) {
+      await assert.rejects(read({ meta }), /INVALID_EDGE_SOURCE/u);
+    }
+  });
+  await t.test('metadata must bind the exact project, deployment UUID, version and entrypoint', async () => {
+    for (const altered of [
+      { deployment_id: deploymentId.replace(PROJECT_REF, 'x'.repeat(20)) },
+      { deployment_id: deploymentId.replace(row.id, '02020202-0202-0303-0404-050505050505') },
+      { deployment_id: deploymentId.slice(0, -1) + '4' },
+      { deno2_entrypoint_path: '../' + relativeEntry },
+      { deno2_entrypoint_path: '_shared/r2.ts' },
+    ]) {
+      await assert.rejects(read({ meta: [JSON.stringify({ ...metadata, ...altered })] }), /INVALID_EDGE_SOURCE/u);
+    }
+    await assert.rejects(read({ version: row.version + 1 }), /INVALID_EDGE_SOURCE/u);
+    await assert.rejects(read({ ending: { ...row, version: row.version + 1 } }), /INVALID_EDGE_SOURCE/u);
+  });
+  await t.test('unreviewed paths, traversals, duplicate files and different bytes all fail', async () => {
+    for (const source of [
+      files.slice(0, 1),
+      [...files, files[0]],
+      [...files, ['unreviewed.ts', 'export const unreviewed = true;']],
+      [files[0], ['../' + relativeShared, files[1][1]]],
+      [files[0], ['_shared/../_shared/r2.ts', files[1][1]]],
+      [files[0], [relativeShared, 'export const fixture = 2;\n']],
+    ]) {
+      await assert.rejects(read({ source }), /INVALID_EDGE_SOURCE/u);
+    }
+    await assert.rejects(read({ rawArchive: Buffer.from('EZBR divergent archive') }), /INVALID_EDGE_SOURCE/u);
+  });
 });
 
 test('authority observation ignores unrelated secret rotation and zeroes an injected nonce buffer', async () => {

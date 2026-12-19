@@ -16,30 +16,47 @@ on:
       - scripts/nelyon-b2-authority-preparation.mjs
       - scripts/nelyon-b2-explicit-connection.mjs
       - scripts/nelyon-b2-hermetic-workspace.mjs
+      - scripts/nelyon-b2-readonly-migration-plan.mjs
+      - scripts/nelyon-b2-source-parity.mjs
       - scripts/nelyon-private-authority-cli.mjs
       - scripts/nelyon-private-authority-issuer.mjs
       - scripts/nelyon-private-authority-provider.mjs
       - scripts/nelyon-private-authority-runtime.mjs
+      - scripts/nelyon-production-release.mjs
       - scripts/nelyon-production-snapshot-adapter.mjs
       - scripts/prove-web-control-centers-b2-disposable.mjs
       - scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs
+      - supabase/functions/process-scheduled-publications/index.ts
+      - supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql
       - tests/nelyonB2AuthorityEvidenceProof.test.mjs
       - tests/nelyonB2AuthorityPreparation.test.mjs
       - tests/nelyonB2AuthorityIssuer.test.mjs
+      - tests/nelyonB2AuthorityObservation.test.mjs
+      - tests/nelyonB2AuthorityObservationWorkflow.test.mjs
       - tests/nelyonB2ConcreteAdapters.test.mjs
       - tests/nelyonB2ExplicitConnection.test.mjs
+      - tests/nelyonB2FunctionDeploymentProof.test.mjs
       - tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json
+      - tests/fixtures/nelyonB2LockedJournalTransport.mjs
+      - tests/fixtures/nelyonB2PassiveCronDisposable.mjs
+      - tests/fixtures/nelyonB2V2DisposableRecovery.mjs
       - tests/nelyonB2HermeticWorkspace.test.mjs
+      - tests/nelyonB2JournalHistory.test.mjs
       - tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs
       - tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs
+      - tests/nelyonB2ReadOnlyMigrationPlan.test.mjs
       - tests/nelyonB2R2AccessProbeWorkflow.test.mjs
+      - tests/nelyonB2ReadOnlyDiagnosticWorkflow.test.mjs
       - tests/nelyonB2SnapshotRecovery.test.mjs
       - tests/nelyonSnapshotDiagnostics.test.mjs
       - tests/nelyonPrivateAuthorityCli.test.mjs
       - tests/nelyonPrivateAuthorityProvider.test.mjs
       - tests/nelyonPrivateAuthorityRuntime.test.mjs
       - tests/nelyonPrivateAuthorityWorkflow.test.mjs
+      - tests/nelyonProductionReleaseGate.test.mjs
       - tests/nelyonProductionSnapshotAdapter.test.mjs
+      - tests/webControlCentersB2ScheduledPublishing.test.mjs
+      - tests/webControlCentersB2Worker.test.mjs
 
 permissions:
   contents: read
@@ -85,12 +102,28 @@ jobs:
       - name: Install exact dependencies without scripts
         shell: bash
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify V2 owner review, renewal and Edge source readback
+        shell: bash
+        run: node --test tests/nelyonB2AuthorityObservation.test.mjs tests/nelyonB2AuthorityObservationWorkflow.test.mjs tests/nelyonB2FunctionDeploymentProof.test.mjs
       - name: Run bounded snapshot health regressions
         shell: bash
-        run: node --test --test-name-pattern="health|B2 pre capture" tests/nelyonProductionSnapshotAdapter.test.mjs
+        run: node --test --test-name-pattern="health|B2 pre capture|B2 cron postcheck accepts|protected B2 plan rejects drift" tests/nelyonProductionSnapshotAdapter.test.mjs
+      - name: Verify V2 closure contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --test-name-pattern="V2 |B2 cron operation" tests/nelyonProductionReleaseGate.test.mjs tests/nelyonProductionSnapshotAdapter.test.mjs
+          node --test tests/webControlCentersB2Worker.test.mjs
+      - name: Run read-only migration plan contracts
+        shell: bash
+        run: node --test tests/nelyonB2ReadOnlyMigrationPlan.test.mjs
       - name: Run protected pooler fallback regressions
         shell: bash
         run: node --test --test-concurrency=1 tests/nelyonB2ConcreteAdapters.test.mjs tests/nelyonB2ExplicitConnection.test.mjs tests/nelyonB2HermeticWorkspace.test.mjs tests/nelyonB2MigrationProofRetention.test.mjs tests/nelyonB2RecoveryProvenanceLoader.test.mjs tests/nelyonB2SnapshotRecovery.test.mjs tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs tests/nelyonSnapshotDiagnostics.test.mjs
+      - name: Pull pinned Edge runtime for the recovery proof
+        shell: bash
+        timeout-minutes: 7
+        run: /usr/bin/docker pull --platform=linux/amd64 supabase/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e
       - name: Run real Docker OCI index proof
         shell: bash
         env:
@@ -102,7 +135,8 @@ jobs:
           set -euo pipefail
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
-          node scripts/prove-web-control-centers-b2-disposable.mjs --authority-evidence 2>&1 | tee "$log"
+          node scripts/prove-web-control-centers-b2-disposable.mjs --authority-evidence --catalog-v2 --release-v2-recovery-proof 2>&1 | tee "$log"
+          grep -Fq 'B2_V2_DISPOSABLE_RECOVERY' "$log"
           grep -Fq 'B2_POSTGRES_CATALOG_CAPABILITY' "$log"
       - name: Run fail-closed identity regressions
         shell: bash
@@ -116,14 +150,14 @@ jobs:
           CI: 'true'
           NO_COLOR: '1'
           NELYON_B2_DOCKER_BIN: /usr/bin/docker
-        run: node --test --test-concurrency=1 tests/nelyonPrivateAuthorityProvider.test.mjs tests/nelyonPrivateAuthorityRuntime.test.mjs tests/nelyonPrivateAuthorityCli.test.mjs tests/nelyonPrivateAuthorityWorkflow.test.mjs tests/nelyonB2R2AccessProbeWorkflow.test.mjs
+        run: node --test --test-concurrency=1 tests/nelyonPrivateAuthorityProvider.test.mjs tests/nelyonPrivateAuthorityRuntime.test.mjs tests/nelyonPrivateAuthorityCli.test.mjs tests/nelyonPrivateAuthorityWorkflow.test.mjs tests/nelyonB2R2AccessProbeWorkflow.test.mjs tests/nelyonB2ReadOnlyDiagnosticWorkflow.test.mjs
       - name: Run protected issuance diagnostics
         shell: bash
         env:
           CI: 'true'
           NO_COLOR: '1'
           NELYON_B2_DOCKER_BIN: /usr/bin/docker
-        run: node --test tests/nelyonB2AuthorityIssuer.test.mjs
+        run: node --test tests/nelyonB2AuthorityIssuer.test.mjs tests/nelyonB2JournalHistory.test.mjs
   docker-image-config-pg-cron-proof:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -168,8 +202,17 @@ jobs:
           set -euo pipefail
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
-          node scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs --authority-evidence 2>&1 | tee "$log"
+          node scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs --authority-evidence --catalog-v2 2>&1 | tee "$log"
           grep -Fq 'B2_REAL_PG_CRON_CAPABILITY' "$log"
+      - name: Install exact test dependencies without scripts
+        shell: bash
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run natural cron and Edge correlation
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/docker pull --platform=linux/amd64 node@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+          node --test --test-name-pattern="B2 natural cron reaches" tests/webControlCentersB2ScheduledPublishing.test.mjs
       - name: Run fail-closed identity regressions
         shell: bash
         run: node --test tests/nelyonB2AuthorityPreparation.test.mjs tests/nelyonB2AuthorityEvidenceProof.test.mjs

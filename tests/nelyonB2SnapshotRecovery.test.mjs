@@ -11,7 +11,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import * as adapter from '../scripts/nelyon-production-snapshot-adapter.mjs';
 import * as release from '../scripts/nelyon-production-release.mjs';
 import { createReleaseAuthorityContext } from '../scripts/nelyon-release-authority-context.mjs';
-import { b2DatabaseFunctionMatrix, b2SyntheticRelationAclRecords } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
+import { b2DatabaseFunctionMatrix, b2SyntheticRelationAclRecords, readHistoricalB2Migration } from './fixtures/nelyonB2DatabaseFunctionMatrix.mjs';
 import { b2AdminHistoricalFixture, b2ChainedCapture } from './fixtures/nelyonB2HistoricalCapture.mjs';
 import { b2SyntheticCompleteSuccessorCatalog } from './fixtures/nelyonB2CompleteAuthorityFixture.mjs';
 import {
@@ -27,7 +27,7 @@ const canonical = value => release.canonicalJson(value).trimEnd();
 const migrationPoolerConfig=()=>{const ref='aewwdlvbwpczqyvkwvvj',host='aws-0-us-east-1.pooler.supabase.com',connection=`postgresql://postgres.${ref}:[YOUR-PASSWORD]@${host}:6543/postgres`;return [{identifier:'primary-fixture',database_type:'PRIMARY',is_using_scram_auth:true,db_user:`postgres.${ref}`,db_host:host,db_port:6543,db_name:'postgres',connection_string:connection,connectionString:connection,default_pool_size:15,max_client_conn:200,pool_mode:'transaction'}];};
 function fixture({ backupInsertedAt = '2026-11-08T10:00:00.000Z' } = {}) {
   const migrationPath = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
-  const migrationBytes = readFileSync(new URL(`../${migrationPath}`, import.meta.url));
+  const migrationBytes = readHistoricalB2Migration();
   const contract = { id: 'web-control-centers-b2-scheduled-publishing-v1', to_phase: 'web-control-centers-b2', baseline_sha: 'a'.repeat(40),
     reviewed_source_sha: 'b'.repeat(40), reviewed_source_tree_sha: 'd'.repeat(40), integration_base_sha: 'c'.repeat(40),
     advisor_authorization_contract_sha256: B2_ADVISOR_AUTHORIZATION_CONTRACT_SHA256,

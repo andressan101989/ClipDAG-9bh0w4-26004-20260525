@@ -42,15 +42,17 @@ test('B2 disposable proof executes the three real adapter queries after an inert
   assert.match(proof, /import\s*\{[\s\S]*\bB2_CATALOG_SQL\b[\s\S]*\bB2_DATABASE_FUNCTION_SCOPE\b[\s\S]*\bB2_RELATION_ACL_SQL\b[\s\S]*\bRPC_SECURITY_ATTESTATION_SQL\b[\s\S]*\}\s*from\s*['"]\.\/nelyon-production-snapshot-adapter\.mjs['"]/);
 
   const syntheticCron = proof.indexOf("sql(read('tests/fixtures/web-control-centers-b2-cron-stubs.sql'))");
-  const migration = proof.indexOf("sql(read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql'))");
+  const migration = proof.indexOf("const b2Migration = read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql')");
   const proofInvocation = proof.indexOf('runB2PostgresQueryProof();', migration);
   const catalogQuery = proof.indexOf('${B2_CATALOG_SQL}');
   const functionQuery = proof.indexOf('${RPC_SECURITY_ATTESTATION_SQL}', catalogQuery);
   const relationQuery = proof.indexOf('${B2_RELATION_ACL_SQL}', functionQuery);
   assert.ok(syntheticCron >= 0, 'the proof must load its explicit inert cron fixture');
-  assert.ok(migration > syntheticCron, 'the B2 migration must execute after the inert cron fixture');
-  assert.ok(migration >= 0, 'B2 migration must remain in the disposable lifecycle');
+  assert.ok(migration > syntheticCron, 'the B2 migration must be loaded after the inert cron fixture');
   assert.ok(proofInvocation > migration, 'the query proof must execute after the B1 to B2 migration');
+  const execution = proof.slice(migration, proofInvocation);
+  assert.match(execution, /applyMigration:\s*\(\)\s*=>\s*\{\s*sql\(b2Migration\)/u);
+  assert.match(execution, /\}\s*else\s*\{\s*sql\(b2Migration\)/u);
   assert.ok(catalogQuery >= 0, 'the proof must execute the exact catalog query');
   assert.ok(functionQuery > catalogQuery, 'the exact parameterized function query must execute without a copied SQL authority');
   assert.ok(relationQuery > functionQuery, 'the exact relation query must execute without a copied SQL authority');

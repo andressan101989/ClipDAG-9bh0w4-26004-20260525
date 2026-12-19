@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createGunzip } from 'node:zlib';
 import {
   resolveB2ReviewedOciArchiveLayer,
+  readB2DisposableProofMigration,
   verifyB2ReviewedOciArchiveLayerBytes,
   verifyB2ReviewedPostgresImageIdentity,
 } from './nelyon-b2-authority-preparation.mjs';
@@ -50,7 +51,7 @@ if (process.platform === 'linux') {
   assert.equal(tarStat.mode & 0o022, 0, 'tar executable must not be group/world-writable');
 }
 const container = `nelyon-b2-r5-c1-pgcron-${process.pid}-${randomUUID().slice(0, 8)}`;
-const migration = readFileSync(resolve(repository, 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql'), 'utf8');
+const migration = readB2DisposableProofMigration(process.argv.includes('--catalog-v2') ? 2 : 1);
 const activation = migration.match(/do \$activation\$[\s\S]*?\$activation\$;/i)?.[0];
 assert.ok(activation, 'B2 cron activation block must remain extractable');
 let scratch = null;
