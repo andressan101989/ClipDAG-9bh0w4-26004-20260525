@@ -181,6 +181,62 @@ test('a verified migration permits one append-only authenticated runtime success
   blocked(both, advance(both, value => { delete value.runtimeCorrection; }));
   const bothRevoked = revoke(both);
   blocked(bothRevoked, state(bothRevoked.revision + 1, [...bothRevoked.consents, row('3')]));
+
+  const ready = advance(both, (value, s) => value.checkpoints.push({ ...checkpoint(4), fence: s.revision }));
+  assert.equal(check(both, ready), true);
+  const dispatchedEdge = advance(ready, value => { value.checkpoints.at(-1).dispatchedAt = at(13); });
+  assert.equal(check(ready, dispatchedEdge), true);
+  const edge = dispatchedEdge.consents[0].checkpoints.at(-1);
+  const readback = { ...next, materialSha256: '4'.repeat(64), reviewedSourceSha: 'a'.repeat(40),
+    reviewedSourceTreeSha: 'b'.repeat(40), runtimeClosureSha256: 'c'.repeat(64),
+    approvalSha256: 'd'.repeat(64), approvalReference: { ...ref('112'), evidence: 'eg==' },
+    predecessorMaterialSha256: next.materialSha256, predecessorReviewedSourceSha: next.reviewedSourceSha,
+    functionStage: edge.stage, functionIntentId: edge.intentId, functionFence: edge.fence,
+    functionExpectedPostStateSha256: edge.expectedPostStateSha256, functionDispatchedAt: edge.dispatchedAt };
+  const addReadback = previous => advance(previous, value => { value.runtimeReadbackSuccessor = clone(readback); });
+  const all = addReadback(dispatchedEdge);
+  assert.equal(check(dispatchedEdge, all), true);
+  assert.equal(check(all, revoke(all)), true);
+  assert.equal(check(all, advance(all)), true);
+  blocked(both, addReadback(both));
+  blocked(ready, addReadback(ready));
+  blocked(revoke(dispatchedEdge), addReadback(revoke(dispatchedEdge)));
+  const withoutSecond = clone(dispatchedEdge); delete withoutSecond.consents[0].runtimeSuccessor;
+  blocked(withoutSecond, addReadback(withoutSecond));
+  const verifyEdge = previous => advance(previous, value => Object.assign(value.checkpoints.at(-1),
+    { status: 'VERIFIED', verifiedAt: at(14), providerReceiptSha256: '9'.repeat(64) }));
+  const verifiedEdge = verifyEdge(all);
+  assert.equal(check(all, verifiedEdge), true);
+  blocked(all, advance(all, (value, s) => value.checkpoints.push({ ...checkpoint(5), fence: s.revision })));
+  const nextEdge = advance(verifiedEdge, (value, s) => value.checkpoints.push({ ...checkpoint(5), fence: s.revision }));
+  assert.equal(check(verifiedEdge, nextEdge), true);
+  const verifiedWithoutReadback = verifyEdge(dispatchedEdge);
+  blocked(verifiedWithoutReadback, addReadback(verifiedWithoutReadback));
+  const laterEdge = advance(verifiedWithoutReadback, (value, s) => value.checkpoints.push({ ...checkpoint(5), fence: s.revision }));
+  const laterDispatched = advance(laterEdge, value => { value.checkpoints.at(-1).dispatchedAt = at(16); });
+  blocked(laterDispatched, addReadback(laterDispatched));
+  for (const [key, value] of [
+    ['predecessorMaterialSha256', first.materialSha256], ['predecessorReviewedSourceSha', first.reviewedSourceSha],
+    ['migrationFence', migration.fence + 1], ['migrationIntentId', 'f'.repeat(64)],
+    ['migrationVerifiedAt', at(19)], ['migrationExpectedPostStateSha256', 'd'.repeat(64)],
+    ['functionStage', 'function:cleanup-stale-media-uploads'], ['functionDispatchedAt', at(12)],
+    ['functionIntentId', 'f'.repeat(64)], ['functionFence', edge.fence + 1], ['functionExpectedPostStateSha256', 'd'.repeat(64)],
+    ['materialSha256', first.materialSha256], ['materialSha256', next.materialSha256],
+    ['reviewedSourceSha', first.reviewedSourceSha], ['reviewedSourceTreeSha', next.reviewedSourceTreeSha],
+    ['runtimeClosureSha256', first.runtimeClosureSha256], ['approvalReference', next.approvalReference],
+  ]) blocked(dispatchedEdge, advance(dispatchedEdge, release => {
+    release.runtimeReadbackSuccessor = { ...readback, [key]: value };
+  }));
+  blocked(dispatchedEdge, advance(dispatchedEdge, release => {
+    release.runtimeSuccessor.runtimeClosureSha256 = 'f'.repeat(64);
+    release.runtimeReadbackSuccessor = readback;
+  }));
+  for (const key of ['runtimeCorrection', 'runtimeSuccessor', 'runtimeReadbackSuccessor']) {
+    blocked(all, advance(all, value => { delete value[key]; }));
+  }
+  blocked(all, advance(all, value => { value.runtimeReadbackSuccessor.reviewedSourceSha = 'f'.repeat(40); }));
+  const allRevoked = revoke(all);
+  blocked(allRevoked, state(allRevoked.revision + 1, [...allRevoked.consents, row('4')]));
 });
 
 test('completion is permitted only by verifying the final dispatched checkpoint', () => {
