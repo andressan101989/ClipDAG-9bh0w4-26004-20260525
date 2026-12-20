@@ -25,7 +25,7 @@ import {
 import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
 import { runB2ExplicitConnection, readB2ExplicitConnectionDiagnostic } from '../scripts/nelyon-b2-explicit-connection.mjs';
 import * as authorityCli from '../scripts/nelyon-private-authority-cli.mjs';
-import { createR2PrivateAuthorityPublisher } from '../scripts/nelyon-private-authority-provider.mjs';
+import { createR2B2CheckpointArchive, createR2PrivateAuthorityPublisher } from '../scripts/nelyon-private-authority-provider.mjs';
 import { createB2ReleaseEvidenceRenewal, planReadOnlyMigrations } from '../scripts/nelyon-production-snapshot-adapter.mjs';
 import { b2SyntheticCompleteSuccessorCatalog } from './fixtures/nelyonB2CompleteAuthorityFixture.mjs';
 
@@ -642,6 +642,10 @@ test('persistent consent requires the exact protected review and remains revocab
   const durablePlan = Object.freeze({ pending_files: ['supabase/migrations/20261108061946_b2.sql'] });
   let planCaptures = 0;
   let archiveWrites = 0;
+  const absentArchive = createR2B2CheckpointArchive({
+    accountId: 'a'.repeat(32), bucket: 'synthetic-authority', accessKeyId: 'fixture', secretAccessKey: 'fixture',
+    timeoutMs: 500, fetch: async () => new Response(null, { status: 404 }),
+  });
   const planOptions = {
     material: { releaseId, sha256: grant.materialSha256 },
     approval: reauthenticated, execution: { runId: '9901', runAttempt: 1 },
@@ -649,7 +653,7 @@ test('persistent consent requires the exact protected review and remains revocab
     capturePlan: async () => { planCaptures += 1; return durablePlan; },
     archive: {
       getBySha256: async sha => {
-        if (!artifactStore.has(sha)) throw Object.assign(new Error('unavailable'), { code: 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE' });
+        if (!artifactStore.has(sha)) return absentArchive.getBySha256(sha);
         return Buffer.from(artifactStore.get(sha));
       },
       publishBySha256: async (sha, bytes) => {
@@ -681,18 +685,38 @@ test('persistent consent requires the exact protected review and remains revocab
   const stalled = (await issuerModule.createB2ReleaseConsentControl(persistentStore).readActive(reauthenticated)).checkpoints.at(-1);
   assert.equal(stalled.stage, 'gate');
   assert.equal(stalled.dispatchedAt, null);
-  const checkedGate = await authorityCli.executeB2PersistentGateCheckpoint(gateOptions);
+  await assert.rejects(authorityCli.executeB2PersistentGateCheckpoint({ ...gateOptions,
+    execution: { runId: '9911', runAttempt: 1 },
+    archive: { ...gateOptions.archive, getBySha256: async sha => {
+      if (sha === stalled.expectedPostStateSha256) throw Object.assign(new Error('transport unavailable'),
+        { code: 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE' });
+      return gateOptions.archive.getBySha256(sha);
+    } },
+    inspectGate: async () => assert.fail('ambiguous read must preserve the pending readiness reservation'),
+  }), /transport unavailable/u);
+  assert.equal((await issuerModule.createB2ReleaseConsentControl(persistentStore).readActive(reauthenticated))
+    .checkpoints.at(-1).intentId, stalled.intentId);
+  const checkedGate = await authorityCli.executeB2PersistentGateCheckpoint({ ...gateOptions,
+    execution: { runId: '9911', runAttempt: 1 } });
   assert.equal(checkedGate.checkpoint.status, 'VERIFIED');
   assert.equal(checkedGate.checkpoint.stage, 'gate');
   assert.equal(checkedGate.gate.planSha256, durable.checkpoint.expectedPostStateSha256);
   assert.ok(checkedGate.checkpoint.fence > durable.checkpoint.fence);
   let revokedHead = savedHead;
   let revokedRevision = savedRevision;
+  let interruptRetirement = true;
+  const revokedHistory = [];
   const revocableStore = {
     readHead: async () => revokedHead,
     compareAndSwap: async (etag, bytes) => {
       assert.equal(etag, revokedHead.etag);
+      const nextRow = JSON.parse(bytes).consents[0];
+      if (interruptRetirement && nextRow.status === 'REVOKED' && nextRow.checkpoints.at(-1).stage === 'gate') {
+        interruptRetirement = false;
+        throw new Error('journal unavailable before retirement');
+      }
       revokedHead = { etag: `"${String(++revokedRevision).padStart(32, '0')}"`, bytes: Buffer.from(bytes), sha256: hash(bytes) };
+      revokedHistory.push(nextRow);
       return revokedHead;
     },
   };
@@ -706,18 +730,44 @@ test('persistent consent requires the exact protected review and remains revocab
       return { catalogSha256: 'a'.repeat(64) };
     } }));
   assert.equal(authorityCaptures, 2);
+  const interruptedRevocation = JSON.parse(revokedHead.bytes).consents[0];
+  assert.equal(interruptedRevocation.status, 'REVOKED');
+  assert.equal(interruptedRevocation.checkpoints.at(-1).stage, 'authority');
+  assert.equal(interruptedRevocation.checkpoints.at(-1).dispatchedAt, null);
+  await revocableControl.record(revoke);
+  const afterRetirement = revokedRevision;
+  await revocableControl.record(revoke);
+  assert.equal(revokedRevision, afterRetirement, 'the exact authenticated revocation replay adds no revision after retirement');
+  assert.deepEqual(revokedHistory.filter(row => row.status === 'REVOKED').map(row => row.checkpoints.at(-1).stage),
+    ['authority', 'gate'], 'the immutable revocation revision preserves the pending entry before retiring it');
   const revokedConsent = JSON.parse(revokedHead.bytes).consents[0];
   assert.equal(revokedConsent.status, 'REVOKED');
-  assert.equal(revokedConsent.checkpoints.at(-1).dispatchedAt, null);
+  assert.deepEqual(revokedConsent.checkpoints.map(item => [item.stage, item.status]), [
+    ['plan', 'VERIFIED'], ['gate', 'VERIFIED'],
+  ], 'revocation retires only the unstamped readiness reservation');
+  const rejectedArchive = { ...gateOptions.archive, publishBySha256: async () => {
+    throw new Error('archive publication rejected');
+  } };
+  await assert.rejects(authorityCli.executeB2PersistentAuthorityCheckpoint({ ...gateOptions,
+    execution: { runId: '9912', runAttempt: 1 }, archive: rejectedArchive,
+    prepareAuthority: async () => ({ catalogSha256: 'a'.repeat(64), financePrestate: { runId: '9912' } }),
+  }), /archive publication rejected/u);
+  const pendingAuthority = (await issuerModule.createB2ReleaseConsentControl(persistentStore).readActive(reauthenticated))
+    .checkpoints.at(-1);
+  assert.equal(pendingAuthority.status, 'PENDING');
+  assert.equal(pendingAuthority.dispatchedAt, null);
   const beforeAuthority = savedRevision;
   const authority = await authorityCli.executeB2PersistentAuthorityCheckpoint({ ...gateOptions,
+    execution: { runId: '9913', runAttempt: 1 },
     prepareAuthority: async ({ gate: prerequisite }) => {
       assert.equal(prerequisite.planSha256, durable.checkpoint.expectedPostStateSha256);
-      return { catalogSha256: 'a'.repeat(64) };
+      return { catalogSha256: 'a'.repeat(64), financePrestate: { runId: '9913' } };
     } });
   assert.equal(authority.checkpoint.status, 'VERIFIED');
+  assert.notEqual(authority.checkpoint.expectedPostStateSha256, pendingAuthority.expectedPostStateSha256);
+  assert.equal(authority.authority.financePrestate.runId, '9913');
   assert.equal(authority.authority.gateSha256, checkedGate.checkpoint.expectedPostStateSha256);
-  assert.equal(savedRevision - beforeAuthority, 3, 'authority reserves, dispatches and reconciles via CAS');
+  assert.equal(savedRevision - beforeAuthority, 4, 'retire missing unstamped authority, then reserve, dispatch and reconcile via CAS');
   await t.test('persistent migration checkpoints authenticate prerequisites and reconcile provider effects', async cases => {
     const migrationPath = 'supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql';
     const migrationVersion = '20261108061946';

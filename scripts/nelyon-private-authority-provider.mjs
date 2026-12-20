@@ -7,6 +7,9 @@ import { AwsClient } from 'aws4fetch';
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const MAX_BYTES = 2 * 1024 * 1024;
+// V2 readiness checkpoints retain several independently bounded (8 MiB) provider
+// snapshots and normalized finance commitments. Bound the aggregate separately.
+const MAX_CHECKPOINT_ARCHIVE_BYTES = 32 * 1024 * 1024;
 const MAX_VERSIONS = 64;
 const MAX_MEMORY_BYTES = 16 * 1024 * 1024;
 const MAX_STREAM_CHUNKS = 16_384;
@@ -16,9 +19,13 @@ const UNAVAILABLE = Symbol('unavailable');
 const TRANSIENT = Symbol('transient');
 const detailedR2Readers = new WeakMap();
 const detailedR2Failures = new WeakMap();
+const archiveReadDiagnostics = new WeakMap();
 const publisherDiagnostics = new WeakMap();
 const verifiedPublications = new WeakMap();
-const byteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const byteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteLength').get;
+const backingBuffer = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'buffer').get;
+const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable').get;
 const setBytes = Uint8Array.prototype.set;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -42,6 +49,11 @@ function publisherFailure(diagnostic = null) {
 
 export function readR2PrivateAuthorityPublisherDiagnostic(error) {
   return publisherDiagnostics.get(error);
+}
+
+/** A V2 archive absence is definitive only when an exact HEAD returned 404. */
+export function readR2PrivateAuthorityReadDiagnostic(error) {
+  return archiveReadDiagnostics.get(error);
 }
 
 function detailedR2Failure(reason, phase, httpStatus = null) {
@@ -88,6 +100,22 @@ function copyBytes(value) {
   return Buffer.from(value);
 }
 
+/** Copy the canonical V2 checkpoint bytes through typed-array internal slots.
+ * Enumerating millions of numeric own keys would itself consume unbounded
+ * working memory. Keep the legacy strict copy path for other authority data. */
+function copyCheckpointBytes(value) {
+  if (!value || typeof value !== 'object' || types.isProxy(value)
+    || ![Buffer.prototype, Uint8Array.prototype].includes(Object.getPrototypeOf(value))
+    || ['length', 'buffer', 'byteOffset', 'byteLength'].some(key => Object.hasOwn(value, key))) throw INVALID;
+  const size = byteLength.call(value);
+  const backing = backingBuffer.call(value);
+  if (size < 1 || size > MAX_CHECKPOINT_ARCHIVE_BYTES
+    || types.isSharedArrayBuffer(backing) || resizable.call(backing)) throw INVALID;
+  const bytes = Buffer.alloc(size);
+  setBytes.call(bytes, value);
+  return bytes;
+}
+
 /** Bounded synthetic/local provider. It retains independent byte copies, never
  * an alias or latest version; each returned value is another independent copy. */
 export function createInMemoryPrivateAuthorityProvider(entries) {
@@ -132,7 +160,7 @@ function configuration(options) {
   return values;
 }
 
-function contentLength(response) {
+function contentLength(response, maxBytes = MAX_BYTES) {
   if (response.status === 404) throw UNAVAILABLE;
   if ([408, 429].includes(response.status) || (response.status >= 500 && response.status <= 599)) {
     throw TRANSIENT;
@@ -141,9 +169,9 @@ function contentLength(response) {
   const encoding = response.headers.get('content-encoding');
   if (encoding !== null && encoding !== 'identity') throw INVALID;
   const length = response.headers.get('content-length');
-  if (typeof length !== 'string' || !/^[1-9][0-9]{0,6}$/.test(length)) throw INVALID;
+  if (typeof length !== 'string' || !/^[1-9][0-9]{0,7}$/.test(length)) throw INVALID;
   const size = Number(length);
-  if (size > MAX_BYTES) throw INVALID;
+  if (size > maxBytes) throw INVALID;
   return size;
 }
 
@@ -585,6 +613,11 @@ export function createR2PrivateAuthorityAccessProbe(options) {
  * candidate endpoint, list, retry, write or delete API exists. JSON parsing is
  * a separate boundary, after these exact bytes pass SHA-256 verification. */
 export function createR2PrivateAuthorityProvider(options) {
+  return createR2Provider(options, false);
+}
+
+function createR2Provider(options, checkpointArchive) {
+  const maxBytes = checkpointArchive ? MAX_CHECKPOINT_ARCHIVE_BYTES : MAX_BYTES;
   try {
     const { accountId, bucket, accessKeyId, secretAccessKey, fetch: read, timeoutMs } = configuration(options);
     const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto', retries: 0 });
@@ -630,10 +663,11 @@ export function createR2PrivateAuthorityProvider(options) {
           observedStatus = head.status;
           body = head.body;
           checkDeadline();
-          const size = contentLength(head);
+          const size = contentLength(head, maxBytes);
           phase = 'READBACK_METADATA';
-          const etag = detailed ? contentEtag(head) : null;
-          const metadata = detailed ? contentMetadata(head, digest) : null;
+          const verifyMetadata = detailed || checkpointArchive;
+          const etag = verifyMetadata ? contentEtag(head) : null;
+          const metadata = verifyMetadata ? contentMetadata(head, digest) : null;
           cancelBody(body);
           body = null;
           phase = 'READBACK_GET';
@@ -642,8 +676,8 @@ export function createR2PrivateAuthorityProvider(options) {
           observedStatus = get.status;
           body = get.body;
           checkDeadline();
-          if (contentLength(get) !== size || !body) throw INVALID;
-          if (detailed) {
+          if (contentLength(get, maxBytes) !== size || !body) throw INVALID;
+          if (verifyMetadata) {
             phase = 'READBACK_METADATA';
             if (contentEtag(get) !== etag) throw INVALID;
             const getMetadata = contentMetadata(get, digest);
@@ -666,7 +700,7 @@ export function createR2PrivateAuthorityProvider(options) {
             if (++chunks > MAX_STREAM_CHUNKS || !types.isUint8Array(value) || types.isProxy(value)) throw INVALID;
             const length = byteLength.call(value);
             received += length;
-            if (length === 0 || received > size || received > MAX_BYTES) throw INVALID;
+            if (length === 0 || received > size || received > maxBytes) throw INVALID;
             // The intrinsic typed-array copy uses internal slots, without
             // consulting a chunk's length, valueOf, iterator or other getters.
             setBytes.call(bytes, value, received - length);
@@ -689,7 +723,16 @@ export function createR2PrivateAuthorityProvider(options) {
           if (detailedR2Failures.has(reason)) throw reason;
           throw detailedR2Failure(reason, phase, observedStatus);
         }
-        throw failure(reason);
+        const error = failure(reason);
+        if (checkpointArchive) {
+          const diagnostic = { phase };
+          // A timeout during a response must never be treated as verified absence.
+          if (['READBACK_HEAD', 'READBACK_GET'].includes(phase) && Number.isInteger(observedStatus)
+            && observedStatus >= 100 && observedStatus <= 599
+            && (observedStatus !== 404 || reason === UNAVAILABLE)) diagnostic.httpStatus = observedStatus;
+          archiveReadDiagnostics.set(error, Object.freeze(diagnostic));
+        }
+        throw error;
       } finally {
         clearTimeout(timer);
         abort.abort();
@@ -718,13 +761,17 @@ export function hasVerifiedR2Publication(publish, receipt, digest, length) {
  * the only way to resolve that uncertain outcome. There is no list, overwrite,
  * delete, alternate key or endpoint API at this boundary. */
 export function createR2PrivateAuthorityPublisher(options) {
+  return createR2Publisher(options, false);
+}
+
+function createR2Publisher(options, checkpointArchive) {
   try {
     const { accountId, bucket, accessKeyId, secretAccessKey, fetch: write, timeoutMs } = configuration(options);
     const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto', retries: 0 });
     const prefix = `https://${accountId}.r2.cloudflarestorage.com/${bucket}/internal/release-authority/v1/sha256/`;
-    const verifier = createR2PrivateAuthorityProvider({
+    const verifier = createR2Provider({
       accountId, bucket, accessKeyId, secretAccessKey, fetch: write, timeoutMs,
-    });
+    }, checkpointArchive);
     const verifyDetailed = detailedR2Readers.get(verifier);
     if (typeof verifyDetailed !== 'function') throw INVALID;
 
@@ -734,7 +781,7 @@ export function createR2PrivateAuthorityPublisher(options) {
       const abort = new AbortController();
       try {
         checkDigest(digest);
-        const bytes = copyBytes(value);
+        const bytes = checkpointArchive ? copyCheckpointBytes(value) : copyBytes(value);
         if (sha256(bytes) !== digest) throw INVALID;
 
         const signed = await signer.sign(`${prefix}${digest}.json`, {
@@ -855,4 +902,13 @@ export function createR2PrivateAuthorityPublisher(options) {
   } catch {
     throw publisherFailure();
   }
+}
+
+/** Bounded V2 checkpoint transport. It retains the canonical content-addressed
+ * key, conditional PUT, exact metadata, digest and byte readback guarantees. */
+export function createR2B2CheckpointArchive(options) {
+  return Object.freeze({
+    ...createR2Provider(options, true),
+    ...createR2Publisher(options, true),
+  });
 }

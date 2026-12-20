@@ -104,12 +104,14 @@ import {
 } from './nelyon-private-authority-issuer.mjs';
 import {
   createR2PrivateAuthorityAccessProbe,
-  createR2PrivateAuthorityProvider,
+  createR2B2CheckpointArchive,
   createR2PrivateAuthorityPublisher,
   createR2B2JournalGenesisInitializer,
   createR2B2ReleaseJournalStore,
   createR2B2JournalRetentionVerifier,
   hasVerifiedR2Publication,
+  readR2PrivateAuthorityReadDiagnostic,
+  readR2PrivateAuthorityPublisherDiagnostic,
 } from './nelyon-private-authority-provider.mjs';
 
 function removeHermeticMigrationWorkspace(workspace, parent) {
@@ -1528,7 +1530,15 @@ async function executeB2PersistentCheckpoint({ stage, material, capture, store, 
     try {
       archived = await readEvidence(stage, prior.expectedPostStateSha256);
     } catch (error) {
-      if (prior.dispatchedAt !== null || error?.code !== 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE') throw error;
+      const diagnostic = readR2PrivateAuthorityReadDiagnostic(error);
+      if (prior.status !== 'PENDING' || prior.dispatchedAt !== null
+        || prior.runId === execution.runId
+        || error?.code !== 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE'
+        || diagnostic?.phase !== 'READBACK_HEAD' || diagnostic.httpStatus !== 404) throw error;
+      // The immutable archive is definitively absent and the prior readiness
+      // reservation never dispatched. Retire its fence before recapturing
+      // renewable evidence, whose digest may legitimately change.
+      if (!await control.releaseReservation(approval, prior)) throw new Error('blocked');
     }
   }
   const value = archived ?? await capture(input);
@@ -1540,7 +1550,17 @@ async function executeB2PersistentCheckpoint({ stage, material, capture, store, 
     const reservation = (await control.readActive(approval)).checkpoints.at(-1);
     if (!reservation || reservation.intentId !== permit.intentId || reservation.fence !== permit.fence
       || reservation.dispatchedAt !== null) throw new Error('blocked');
-    if (archived === null) await archive.publishBySha256(expectedPostStateSha256, bytes);
+    if (archived === null) {
+      try {
+        await archive.publishBySha256(expectedPostStateSha256, bytes);
+      } catch (error) {
+        const diagnostic = readR2PrivateAuthorityPublisherDiagnostic(error);
+        if (!diagnostic) throw error;
+        const details = ['stage=' + stage, 'bytes=' + bytes.length, 'phase=' + diagnostic.phase];
+        if (Number.isInteger(diagnostic.httpStatus)) details.push('httpStatus=' + diagnostic.httpStatus);
+        throw new Error('B2 checkpoint archive rejected (' + details.join(', ') + ')');
+      }
+    }
   });
   if (receipt.stage !== stage || receipt.status !== 'VERIFIED'
     || receipt.expectedPostStateSha256 !== expectedPostStateSha256) throw new Error('blocked');
@@ -2119,7 +2139,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     publicKeyDerBase64: env('NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY', /^[A-Za-z0-9+/=]{1,256}$/u) });
   const renewal = createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: sha, approvedTreeSha: material.scope.reviewedSourceTreeSha,
     token, fetchImpl, repository, backupPolicy: policy.supabase.backup });
-  const archive = { ...createR2PrivateAuthorityProvider(r2Config), ...createR2PrivateAuthorityPublisher(r2Config) };
+  const archive = createR2B2CheckpointArchive(r2Config);
   const options = { material, store, archive, approval, execution, renewal };
   if (stage === 'plan') return executeB2PersistentPlanCheckpoint({ ...options, capturePlan });
   async function inspectGatePolicy() {
