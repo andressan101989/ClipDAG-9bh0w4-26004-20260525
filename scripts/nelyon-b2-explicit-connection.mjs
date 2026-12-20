@@ -1054,7 +1054,9 @@ function functionDeploymentFail() {
   throw error;
 }
 
-const B2_FUNCTION_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+// Provider inventory includes unrelated historical slugs such as
+// process_dag_reward. Deployment targets remain the exact reviewed B2 scope.
+const B2_PROVIDER_FUNCTION_SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
 const B2_FUNCTION_DIGEST = /^[a-f0-9]{64}$/u;
 const B2_SCHEDULER_FUNCTION = 'process-scheduled-publications';
 const B2_FUNCTION_DEPLOY_TIMEOUT_MS = 120_000;
@@ -1091,7 +1093,7 @@ function b2FunctionInventory(rows) {
   const inventory = new Map();
   for (const inventoryRow of rows) {
     const { slug, status, version, verify_jwt, ezbr_sha256 } = inventoryRow ?? {};
-    if (typeof slug !== 'string' || !B2_FUNCTION_NAME.test(slug) || inventory.has(slug) || status !== 'ACTIVE'
+    if (typeof slug !== 'string' || !B2_PROVIDER_FUNCTION_SLUG.test(slug) || inventory.has(slug) || status !== 'ACTIVE'
       || !Number.isSafeInteger(version) || version < 1 || typeof verify_jwt !== 'boolean'
       || typeof ezbr_sha256 !== 'string' || !B2_FUNCTION_DIGEST.test(ezbr_sha256)) functionDeploymentFail();
     inventory.set(slug, {

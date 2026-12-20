@@ -132,6 +132,57 @@ test('corrected material requires revocation and retirement of prior unstamped a
   assert.equal(check(retired, state(11, [...retired.consents, row('2')])), true);
 });
 
+test('a verified migration permits one append-only authenticated runtime successor reference before Edge', () => {
+  const verifiedMigration = state(13, [{ ...row(), checkpoints: stages.slice(0, 4).map((_, index) => checkpoint(index, 'VERIFIED')) }]);
+  const migration = verifiedMigration.consents[0].checkpoints.at(-1);
+  const first = { materialSha256: '2'.repeat(64), reviewedSourceSha: '2'.repeat(40),
+    reviewedSourceTreeSha: '3'.repeat(40), runtimeClosureSha256: '4'.repeat(64),
+    approvalSha256: '5'.repeat(64), approvalReference: { ...ref('110'), evidence: 'eA==' },
+    migrationIntentId: migration.intentId, migrationFence: migration.fence,
+    migrationExpectedPostStateSha256: migration.expectedPostStateSha256 };
+  const withCorrection = clone(verifiedMigration);
+  withCorrection.consents[0].runtimeCorrection = first;
+  const next = { ...first, materialSha256: '3'.repeat(64), reviewedSourceSha: '6'.repeat(40),
+    reviewedSourceTreeSha: '7'.repeat(40), runtimeClosureSha256: '8'.repeat(64),
+    approvalSha256: '9'.repeat(64), approvalReference: { ...ref('111'), evidence: 'eQ==' },
+    predecessorMaterialSha256: first.materialSha256, predecessorReviewedSourceSha: first.reviewedSourceSha,
+    migrationVerifiedAt: migration.verifiedAt };
+  const add = previous => advance(previous, value => { value.runtimeSuccessor = clone(next); });
+  const both = add(withCorrection);
+  assert.equal(check(withCorrection, both), true);
+  assert.equal(check(both, revoke(both)), true);
+  assert.equal(check(both, advance(both)), true);
+  blocked(verifiedMigration, add(verifiedMigration));
+  blocked(verifiedMigration, both);
+  const pendingMigration = clone(withCorrection);
+  Object.assign(pendingMigration.consents[0].checkpoints.at(-1), { status: 'PENDING', verifiedAt: null });
+  blocked(pendingMigration, add(pendingMigration));
+  const edgeReserved = advance(withCorrection, (value, s) => value.checkpoints.push({ ...checkpoint(4), fence: s.revision }));
+  assert.equal(check(withCorrection, edgeReserved), true);
+  blocked(edgeReserved, add(edgeReserved));
+  const revoked = revoke(withCorrection);
+  blocked(revoked, add(revoked));
+  for (const [key, value] of [
+    ['predecessorMaterialSha256', 'f'.repeat(64)], ['predecessorReviewedSourceSha', 'f'.repeat(40)],
+    ['migrationFence', migration.fence + 1], ['migrationIntentId', 'f'.repeat(64)],
+    ['migrationVerifiedAt', at(19)], ['migrationExpectedPostStateSha256', 'd'.repeat(64)],
+    ['materialSha256', first.materialSha256], ['reviewedSourceSha', first.reviewedSourceSha],
+    ['reviewedSourceTreeSha', first.reviewedSourceTreeSha], ['runtimeClosureSha256', first.runtimeClosureSha256],
+    ['approvalReference', first.approvalReference],
+  ]) blocked(withCorrection, advance(withCorrection, release => {
+    release.runtimeSuccessor = { ...next, [key]: value };
+  }));
+  blocked(withCorrection, advance(withCorrection, release => {
+    release.runtimeCorrection.runtimeClosureSha256 = 'f'.repeat(64);
+    release.runtimeSuccessor = next;
+  }));
+  blocked(both, advance(both, value => { delete value.runtimeSuccessor; }));
+  blocked(both, advance(both, value => { value.runtimeSuccessor.reviewedSourceSha = 'f'.repeat(40); }));
+  blocked(both, advance(both, value => { delete value.runtimeCorrection; }));
+  const bothRevoked = revoke(both);
+  blocked(bothRevoked, state(bothRevoked.revision + 1, [...bothRevoked.consents, row('3')]));
+});
+
 test('completion is permitted only by verifying the final dispatched checkpoint', () => {
   const checkpoints = stages.map((_, index) => checkpoint(index, 'VERIFIED'));
   const before = state(45, [{ ...row(), checkpoints: clone(checkpoints) }]);

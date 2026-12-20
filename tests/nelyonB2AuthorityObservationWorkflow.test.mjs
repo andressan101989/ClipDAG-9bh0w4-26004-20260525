@@ -115,6 +115,9 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(record, /prepareProtectedB2RuntimeCorrection/u);
   assert.match(record, /control\.readApprovalReference\(oldInput\)/u);
   assert.match(record, /control\.recordRuntimeCorrection\(originalApproval, attested, evidence\)/u);
+  assert.match(record, /control\.readRuntimeCorrectionReference\(originalApproval\)/u);
+  assert.match(record, /control\.recordRuntimeSuccessor\(originalApproval, firstApproval, attested, evidence\)/u);
+  assert.match(record, /prior\.materialSha256 !== firstMaterial\.sha256/u);
   assert.match(record, /authenticateArchivedB2PersistentOwnerDecision/u);
   assert.doesNotMatch(record, /initializeProtectedB2JournalGenesis|executeProtectedB2Persistent|SUPABASE_ACCESS_TOKEN/u);
   assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
@@ -178,8 +181,12 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /github\.actor_id == vars\.NELYON_RELEASE_DISPATCHER_ID/u);
   assert.match(closure, /environment:\s*production/u);
   assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
-  assert.match(closure, /git diff --name-only "\$INPUT_APPROVED_SHA" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);
-  assert.match(closure, /RELEASE_V2_RECORD_RUNTIME_CORRECTION && "\$parent" == "\$INPUT_APPROVED_SHA"/u);
+  assert.match(closure, /is_runtime_candidate\(\) \{/u);
+  assert.match(closure, /predecessor="\$\(git show -s --format=%P "\$candidate"\)"/u);
+  assert.match(closure, /"\$predecessor" == "\$INPUT_APPROVED_SHA" \|\| "\$\(git show -s --format=%P "\$predecessor"\)" == "\$INPUT_APPROVED_SHA"/u);
+  assert.match(closure, /"\$INPUT_CONFIRMATION" == RELEASE_V2_RECORD_RUNTIME_CORRECTION \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);
+  assert.match(closure, /"\$parent" == "\$INPUT_APPROVED_SHA" \]\] \|\| is_runtime_candidate "\$parent"/u);
+  assert.match(closure, /"\$INPUT_MODE" == release_v2_baseline \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);
   assert.match(closure, /release_v2_migrations\|release_v2_functions\|release_v2_postcheck\)/u);
   assert.match(closure, /git diff --name-only "\$parent" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);
   assert.match(closure, /release_v2_migrations\|release_v2_functions\) export NELYON_SUPABASE_CLI_SHIM/u);

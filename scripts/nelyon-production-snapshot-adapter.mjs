@@ -7098,6 +7098,125 @@ export function verifyB2FunctionBaselinePrestate(rows, { supabase, baseline }) {
   }
 }
 
+// The reviewed B2 migration creates these five authenticated scheduling RPCs.
+// Their exact named argument lists and language are derived from the separately
+// verified PostgreSQL definition, never from an Advisor's own claim.
+const B2_SCHEDULED_ADVISOR_RPC_SCOPE = Object.freeze([
+  'public.cancel_my_publication_schedule_v1(uuid,bigint,uuid)',
+  'public.list_my_publication_schedules_v1(integer,timestampwithtimezone,uuid)',
+  'public.reschedule_my_publication_v1(uuid,bigint,uuid,timestampwithouttimezone,text,integer)',
+  'public.retry_my_publication_schedule_v1(uuid,bigint,uuid)',
+  'public.schedule_my_publication_draft_v1(uuid,bigint,uuid,timestampwithouttimezone,text,integer)',
+]);
+const b2VerifiedAdvisorCatalogs = new WeakMap();
+
+function b2VerifiedAdvisorFunctions(rawRows, normalizedRows) {
+  const results = [];
+  for (const row of normalizedRows) {
+    const identity = b2DatabaseIdentity(row);
+    if (!B2_SCHEDULED_ADVISOR_RPC_SCOPE.includes(identity)) continue;
+    const raw = rawRows.find(candidate => b2DatabaseIdentity(candidate) === identity);
+    // pg_get_functiondef is SHA-bound to the exact reviewed catalog. These
+    // five signatures use only scalar DEFAULT literals, never argument lists
+    // inside a default expression. Compare the independently normalized args.
+    const signature = /^CREATE OR REPLACE FUNCTION public\.([a-z_][a-z0-9_]*)\(([^\r\n]*)\)\r?\n RETURNS [^\r\n]+\r?\n LANGUAGE (plpgsql)\r?\n/u
+      .exec(raw?.definition ?? '');
+    const namedArguments = signature?.[2].split(', ').map(argument => argument.replace(/ DEFAULT .+$/u, '')).join(', ');
+    if (!signature || signature[1] !== row.name || namedArguments !== row.identity_arguments) b2SnapshotReject();
+    results.push(Object.freeze({ identity, name: row.name, arguments: namedArguments,
+      language: signature[3], definitionSha256: row.definition_sha256 }));
+  }
+  if (results.length !== B2_SCHEDULED_ADVISOR_RPC_SCOPE.length) b2SnapshotReject();
+  return Object.freeze(results);
+}
+
+/** The private catalog proof is minted only after exact database, RPC and
+ * relation ACL reconciliation. Preserve all verified B2 findings in the
+ * successor baseline, while comparing the inherited projection unchanged. */
+export function projectB2ReleaseAdvisorBaseline({ authority, database, advisorBody,
+  attestedRpcIdentities, effectiveExceptions, removedFindings }) {
+  const code = 'REMOTE_POSTCHECK_FAILED';
+  const reject = message => fail(code, message);
+  const witnessedFunctions = b2VerifiedAdvisorCatalogs.get(database?.catalog);
+  const successor = authority?.successorCatalog;
+  const records = Array.isArray(successor?.records)
+    ? successor.records.filter(row => row.kind !== 'function_inventory') : [];
+  if (!witnessedFunctions || successor?.schemaVersion !== 2
+    || records.length !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2
+    || database.catalog.count !== records.length || database.catalog.sha256 !== sha256(canonicalJson(records))) {
+    reject('B2 Advisor requires the current exact reviewed database catalog proof');
+  }
+  const recordMap = new Map(records.map(row => [row.kind + '\0' + row.identity, row]));
+  const record = (kind, identity) => {
+    const row = recordMap.get(kind + '\0' + identity);
+    if (!row || typeof row.expectedCanonicalJson !== 'string'
+      || sha256(row.expectedCanonicalJson) !== row.expectedSha256) reject('B2 Advisor catalog record is invalid');
+    const value = JSON.parse(row.expectedCanonicalJson);
+    if (value.identity !== identity || canonicalJson(value).trimEnd() !== row.expectedCanonicalJson) {
+      reject('B2 Advisor catalog identity differs');
+    }
+    return value;
+  };
+  const lint = (name, level, metadata) => ({ name, level, metadata, facing: 'EXTERNAL', categories: ['SECURITY'] });
+  const privateRelations = B2_DATABASE_RELATION_SCOPE_V2.filter(identity => identity.startsWith('private.'));
+  const relationLints = privateRelations.map(identity => {
+    const relation = record('relation', identity);
+    const acl = record('relation_acl', identity);
+    if (relation.owner !== 'postgres' || relation.rls !== true || relation.forceRls !== true
+      || canonicalJson(acl.access) !== canonicalJson({ public: false, anon: false, authenticated: false, service_role: false })
+      || !Array.isArray(acl.acl) || acl.acl.length === 0
+      || acl.acl.some(item => item.grantee !== 'postgres' || item.is_grantable !== false)
+      || records.some(row => row.kind === 'policy' && record('policy', row.identity).relation === identity)) {
+      reject('B2 Advisor cannot attest a protected private relation with divergent RLS or ACL');
+    }
+    return lint('rls_enabled_no_policy', 'INFO', { schema: 'private', name: identity.slice('private.'.length), type: 'table' });
+  });
+  const rpcLints = witnessedFunctions.map(row => {
+    const definition = record('function', row.identity);
+    const acl = record('function_acl', row.identity);
+    const expectedAcl = ['authenticated', 'postgres'].map(grantee => ({ grantee, privilege_type: 'EXECUTE', is_grantable: false }));
+    if (definition.owner !== 'postgres' || definition.securityDefiner !== true || definition.execute !== true
+      || canonicalJson(definition.searchPath) !== canonicalJson(['search_path=""'])
+      || definition.definitionSha256 !== row.definitionSha256
+      || canonicalJson(acl.execute) !== canonicalJson({ public: false, anon: false, authenticated: true, service_role: false })
+      || canonicalJson(acl.acl) !== canonicalJson(expectedAcl)) {
+      reject('B2 Advisor cannot attest an RPC with divergent owner, definer or ACL');
+    }
+    return lint('authenticated_security_definer_function_executable', 'WARN', {
+      schema: 'public', name: row.name, arguments: row.arguments, language: row.language, security_definer: true,
+    });
+  });
+  if (relationLints.length !== 6 || rpcLints.length !== 5) reject('B2 Advisor reviewed transition is incomplete');
+  const introduced = normalizeSecurityAdvisors({ lints: [...relationLints, ...rpcLints] }).items;
+  const additions = new Map(introduced.map(item => [item.fingerprint, item]));
+  const pre = authority?.securityAdvisor;
+  if (!Array.isArray(pre?.baselineItems)) reject('B2 Advisor predecessor is missing');
+  validateNormalizedAdvisors({ complete: true, count: pre.baselineItems.length, items: pre.baselineItems,
+    sha256: pre.baselineSha256 });
+  if (pre.baselineItems.some(item => additions.has(item.fingerprint))) {
+    reject('B2 Advisor transition unexpectedly existed in the reviewed predecessor');
+  }
+  const items = normalizeSecurityAdvisors(advisorBody).items;
+  validateSecurityAdvisorDelta(pre.baselineItems, items, introduced.map(item => ({ advisor_fingerprint: item.fingerprint })));
+  if (items.filter(item => additions.has(item.fingerprint)).some(item =>
+    canonicalJson(item) !== canonicalJson(additions.get(item.fingerprint)))) {
+    reject('B2 Advisor normalized transition differs from the independently derived finding');
+  }
+  const project = advisorItems => projectProductionBaselineCronSecurity({ cron: database.cron, advisorItems,
+    attestedRpcIdentities, effectiveExceptions, removedFindings });
+  const historical = project(items.filter(item => !additions.has(item.fingerprint)));
+  if (canonicalJson(historical.security_findings) !== canonicalJson(authority.migrationPrestate.historicalAdvisorItems)) {
+    fail('REMOTE_BASELINE_MISMATCH', 'B2 postcheck inherited Security Advisor projection changed');
+  }
+  const successorProjection = project(items);
+  const expectedFindings = [...historical.security_findings, ...introduced]
+    .sort((left, right) => left.fingerprint.localeCompare(right.fingerprint));
+  if (canonicalJson(successorProjection.security_findings) !== canonicalJson(expectedFindings)) {
+    reject('B2 Advisor successor baseline must retain every verified new finding');
+  }
+  return successorProjection;
+}
+
 export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, database, authority, policy }) {
   if (database?.state !== 'VERIFIED' || database.ledger.sha256 !== database.ledgerSha256) b2SnapshotReject();
   const base = `/v1/projects/${PRODUCTION_PROJECT_REF}`;
@@ -7107,8 +7226,6 @@ export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, 
     fixedRequest({ fetchImpl, token, path: `${base}/health?services=${REQUIRED_HEALTH_SERVICES.join(',')}`, expectedStatus: 200,
       timeoutMs: GET_TIMEOUT_MS, label: 'B2 postcheck service health' }),
   ]);
-  const items = normalizeSecurityAdvisors(advisor.body).items;
-  validateB2PostReleaseAdvisorDelta(authority.securityAdvisor.baselineItems, items);
   const exceptions = advisorExceptionsForPhase(policy, null, 'post', { migrations: database.ledger });
   const identities = rpcIdentitiesFromExceptions(exceptions);
   const attestedRpcIdentities = new Set();
@@ -7123,11 +7240,8 @@ export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, 
   }
   const removedFindings = database.ledger.items.some(item => baselineMigrationName(item) === STORIES_B1_MIGRATION)
     ? policy.stories_b1_transition?.security_advisor?.removed_findings : null;
-  const cron_security = projectProductionBaselineCronSecurity({ cron: database.cron, advisorItems: items,
+  const cron_security = projectB2ReleaseAdvisorBaseline({ authority, database, advisorBody: advisor.body,
     attestedRpcIdentities, effectiveExceptions: exceptions, removedFindings });
-  if (canonicalJson(cron_security.security_findings) !== canonicalJson(authority.migrationPrestate.historicalAdvisorItems)) {
-    fail('REMOTE_BASELINE_MISMATCH', 'B2 postcheck inherited Security Advisor projection changed');
-  }
   return {
     migrations: { complete: true, items: database.ledger.items.map(baselineMigrationName),
       latest: baselineMigrationName(database.ledger.latest) },
@@ -7295,7 +7409,9 @@ async function captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCa
     const completeCatalog = [...catalog, ...normalized.items.map(b2FunctionAclRecord), ...relations.map(b2RelationAclRecord)];
     if (version === 2) verifyReviewedB2MigrationCatalogV2(completeCatalog, expected);
     else verifyReviewedB2Catalog(completeCatalog, expected);
-    return Object.freeze({ count: expected.length, sha256: sha256(canonicalJson(expected)) });
+    const proof = Object.freeze({ count: expected.length, sha256: sha256(canonicalJson(expected)) });
+    if (version === 2) b2VerifiedAdvisorCatalogs.set(proof, b2VerifiedAdvisorFunctions(functions, normalized.items));
+    return proof;
   } catch (error) { b2SnapshotReject(error); }
 }
 
