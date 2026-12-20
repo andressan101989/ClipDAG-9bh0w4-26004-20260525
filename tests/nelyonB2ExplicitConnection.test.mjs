@@ -1011,7 +1011,9 @@ test('B2 exact ai-handoff v42 adoption reconciles the original v41 plan and reta
   const { adoption, plan, contract, prior, collateral, after, providerRow, proof } = adoptedAiHandoffFixture();
   assert.equal(plan.expectedVersion, 41);
   for (const row of [providerRow, { ...providerRow, updated_at: adoption.updatedAt, import_map: adoption.importMap,
-    entrypoint_path: adoption.entrypointPath, source_sha256: adoption.providerSourceSha256 }]) {
+    entrypoint_path: adoption.entrypointPath, source_sha256: adoption.providerSourceSha256 },
+  { ...providerRow, updated_at: adoption.updatedAt, import_map: adoption.importMap,
+    entrypoint_path: 'file://' + adoption.entrypointPath, source_sha256: adoption.providerSourceSha256 }]) {
     let reads = 0;
     let readbacks = 0;
     const result = await explicitConnection.reconcileB2FunctionStage({ plan, adoption,
@@ -1068,6 +1070,14 @@ test('B2 v42 adoption rejects any different live provider identity, metadata, or
     [{ ...providerRow, verify_jwt: true }, collateral],
     [{ ...providerRow, import_map: true }, collateral],
     [{ ...providerRow, entrypoint_path: 'other/index.ts' }, collateral],
+    [{ ...providerRow, entrypoint_path: 'file://localhost' + adoption.entrypointPath }, collateral],
+    [{ ...providerRow, entrypoint_path: 'FILE://' + adoption.entrypointPath }, collateral],
+    [{ ...providerRow, entrypoint_path: 'file:/' + adoption.entrypointPath }, collateral],
+    [{ ...providerRow, entrypoint_path: 'file://' + adoption.entrypointPath + '?version=42' }, collateral],
+    [{ ...providerRow, entrypoint_path: 'file://' + adoption.entrypointPath + '#index.ts' }, collateral],
+    [{ ...providerRow, entrypoint_path: 'file://' + adoption.entrypointPath.replace('/source/', '/source/../source/') }, collateral],
+    [{ ...providerRow, entrypoint_path: 'file://' + adoption.entrypointPath.replace('/source/', '/source/%2e%2e/source/') }, collateral],
+    [{ ...providerRow, entrypoint_path: adoption.entrypointPath.replace('/source/', '/source/./') }, collateral],
     [{ ...providerRow, source_sha256: '0'.repeat(64) }, collateral],
     [providerRow, { ...collateral, version: collateral.version + 1 }],
     [providerRow], [providerRow, collateral, collateral],
@@ -1085,7 +1095,9 @@ test('B2 v42 adoption rejects any different live provider identity, metadata, or
   }
   for (const patch of [{ id: '01010101-0202-0303-0404-050505050505' },
     { updated_at: providerRow.updated_at + 1 }, { import_map: true },
-    { entrypoint_path: 'other/index.ts' }, { source_sha256: '0'.repeat(64) }]) {
+    { entrypoint_path: 'other/index.ts' }, { entrypoint_path: 'file://localhost' + adoption.entrypointPath },
+    { entrypoint_path: 'file://' + adoption.entrypointPath.replace('/source/', '/source/../source/') },
+    { source_sha256: '0'.repeat(64) }]) {
     let reads = 0;
     await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, adoption,
       readRows: async () => [reads++ === 0 ? providerRow : { ...providerRow, ...patch }, collateral],

@@ -14,6 +14,7 @@ import {
   b2FunctionManifestSha256,
   createB2FunctionDeploymentNotStarted,
   markB2FunctionDeploymentIntent,
+  matchesB2AiHandoffV42Entrypoint,
   reconcileB2FunctionDeploymentTransition,
   resumeB2FunctionDeploymentAttempt,
   verifyB2AiHandoffV42Adoption,
@@ -1139,7 +1140,7 @@ function verifyAdoptedFunctionRow(row, adoption) {
     // The separate detail readback must always verify these metadata fields.
     // The inventory endpoint may omit them; any supplied value must agree.
     || (Object.hasOwn(row, 'import_map') && row.import_map !== adoption.importMap)
-    || (Object.hasOwn(row, 'entrypoint_path') && row.entrypoint_path !== adoption.entrypointPath)
+    || (Object.hasOwn(row, 'entrypoint_path') && !matchesB2AiHandoffV42Entrypoint(row.entrypoint_path, adoption))
     || (Object.hasOwn(row, 'source_sha256') && row.source_sha256 !== adoption.providerSourceSha256)) {
     functionDeploymentFail();
   }

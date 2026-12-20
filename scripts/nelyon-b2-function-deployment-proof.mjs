@@ -56,6 +56,12 @@ export function verifyB2AiHandoffV42Adoption(adoption) {
   return B2_AI_HANDOFF_V42_ADOPTION;
 }
 
+// Supabase's inventory exposes a file URI; function detail exposes the same absolute path.
+export function matchesB2AiHandoffV42Entrypoint(value, adoption) {
+  const { entrypointPath } = verifyB2AiHandoffV42Adoption(adoption);
+  return value === entrypointPath || value === 'file://' + entrypointPath;
+}
+
 function reject() {
   const error = new Error('B2_FUNCTION_DEPLOYMENT_PROOF_INVALID');
   error.code = 'B2_FUNCTION_DEPLOYMENT_PROOF_INVALID';

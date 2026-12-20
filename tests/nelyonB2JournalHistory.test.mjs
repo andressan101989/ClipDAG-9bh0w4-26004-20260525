@@ -266,6 +266,41 @@ test('a verified migration permits one append-only authenticated runtime success
     release.runtimeReadbackSuccessor = { ...readback, functionDispatchedAt: B2_AI_HANDOFF_V42_ADOPTION.updatedAt,
       functionAdoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256 };
   }));
+
+  const repair = { ...adoption.consents[0].runtimeReadbackSuccessor, materialSha256: '5'.repeat(64),
+    reviewedSourceSha: 'd'.repeat(40), reviewedSourceTreeSha: 'e'.repeat(40), runtimeClosureSha256: 'f'.repeat(64),
+    approvalSha256: 'b'.repeat(64), approvalReference: { ...ref('113'), evidence: 'dw==' },
+    predecessorMaterialSha256: readback.materialSha256, predecessorReviewedSourceSha: readback.reviewedSourceSha };
+  const addRepair = previous => advance(previous, release => { release.runtimeReadbackRepair = clone(repair); });
+  const repaired = addRepair(adoption);
+  assert.equal(check(adoption, repaired), true);
+  assert.equal(check(repaired, verifyEdge(repaired)), true);
+  assert.equal(check(repaired, revoke(repaired)), true);
+  assert.equal(check(repaired, advance(repaired)), true);
+  blocked(all, addRepair(all));
+  blocked(dispatchedEdge, addRepair(dispatchedEdge));
+  blocked(verifyEdge(adoption), addRepair(verifyEdge(adoption)));
+  blocked(revoke(adoption), addRepair(revoke(adoption)));
+  for (const [key, value] of [
+    ['materialSha256', first.materialSha256], ['materialSha256', next.materialSha256],
+    ['materialSha256', readback.materialSha256], ['reviewedSourceSha', readback.reviewedSourceSha],
+    ['predecessorMaterialSha256', next.materialSha256], ['runtimeClosureSha256', first.runtimeClosureSha256],
+    ['predecessorReviewedSourceSha', next.reviewedSourceSha], ['approvalReference', readback.approvalReference],
+    ['functionAdoptionSha256', '0'.repeat(64)], ['functionFence', edge.fence + 1],
+    ['functionIntentId', 'f'.repeat(64)], ['functionExpectedPostStateSha256', 'd'.repeat(64)],
+    ['functionDispatchedAt', at(12)], ['functionStage', 'function:cleanup-stale-media-uploads'],
+  ]) blocked(adoption, advance(adoption, release => {
+    release.runtimeReadbackRepair = { ...repair, [key]: value };
+  }));
+  blocked(adoption, advance(adoption, release => {
+    release.runtimeReadbackRepair = { ...repair }; delete release.runtimeReadbackRepair.functionAdoptionSha256;
+  }));
+  for (const key of ['runtimeCorrection', 'runtimeSuccessor', 'runtimeReadbackSuccessor', 'runtimeReadbackRepair']) {
+    blocked(repaired, advance(repaired, value => { delete value[key]; }));
+  }
+  blocked(repaired, advance(repaired, value => { value.runtimeReadbackRepair.reviewedSourceSha = 'f'.repeat(40); }));
+  const repairedRevoked = revoke(repaired);
+  blocked(repairedRevoked, state(repairedRevoked.revision + 1, [...repairedRevoked.consents, row('5')]));
 });
 
 test('completion is permitted only by verifying the final dispatched checkpoint', () => {

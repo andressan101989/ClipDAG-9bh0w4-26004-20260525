@@ -2077,19 +2077,21 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     || approvedSha === correctionSha) throw new Error('blocked');
   const revisions = [];
   let ancestor = correctionSha;
-  while (ancestor !== approvedSha && revisions.length < 4) {
+  while (ancestor !== approvedSha && revisions.length < 5) {
     revisions.unshift(ancestor);
     ancestor = git('show', '-s', '--format=%P', ancestor);
     if (!shaPattern.test(ancestor)) throw new Error('blocked');
   }
   if (ancestor !== approvedSha) throw new Error('blocked');
-  // This is the only authorized extension of the three-link recovery boundary.
-  // PR 195 was integrated but never registered. Preserve both registered reviews.
-  const adoption = revisions.length === 4 ? B2_AI_HANDOFF_V42_ADOPTION : undefined;
+  // PR 195 was integrated but never registered; PR 196 was registered for v42.
+  // A further direct child may repair the two exact provider path representations only.
+  const adoption = revisions.length >= 4 ? B2_AI_HANDOFF_V42_ADOPTION : undefined;
   if (adoption && (approvedSha !== 'e84a10c6502e4b02a599bc70735a2174ac3f2662'
     || revisions[0] !== '8fa1efa5f6313a417cae65a9208e199e87d270fe'
     || revisions[1] !== '229126e98e8e9a0f7e1f27807cf8cf41ff1edc07'
     || revisions[2] !== '4ae3bb30b4819ae80b0a4a6c3121e2f0b7ecdb00')) throw new Error('blocked');
+  const repair = revisions.length === 5;
+  if (repair && revisions[3] !== 'e7b55474cbb9960fb1d9e84939c654b73d903720') throw new Error('blocked');
   const allowed = new Set([
     '.github/workflows/nelyon-production-release.yml',
     'scripts/nelyon-private-authority-cli.mjs',
@@ -2146,7 +2148,22 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     'tests/nelyonB2ExplicitConnection.test.mjs',
     'tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs',
   ]);
-  const allowedLinks = [allowed, successorAllowed, readbackAllowed, adoptionAllowed];
+  const repairAllowed = new Set([
+    '.github/workflows/nelyon-production-release.yml',
+    'scripts/nelyon-b2-explicit-connection.mjs',
+    'scripts/nelyon-b2-function-deployment-proof.mjs',
+    'scripts/nelyon-private-authority-cli.mjs',
+    'scripts/nelyon-private-authority-issuer.mjs',
+    'scripts/nelyon-production-snapshot-adapter.mjs',
+    'tests/nelyonB2AuthorityIssuer.test.mjs',
+    'tests/nelyonB2AuthorityObservationWorkflow.test.mjs',
+    'tests/nelyonB2ExplicitConnection.test.mjs',
+    'tests/nelyonB2JournalHistory.test.mjs',
+    'tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs',
+    'tests/nelyonProductionSnapshotAdapter.test.mjs',
+    'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
+  ]);
+  const allowedLinks = [allowed, successorAllowed, readbackAllowed, adoptionAllowed, repairAllowed];
   const lineage = [approvedSha, ...revisions];
   for (const [index, revision] of revisions.entries()) verifyChangedPaths(lineage[index], revision, allowedLinks[index]);
   const prepare = source => prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: source,
@@ -2168,6 +2185,7 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     ...(reviewedMaterials.length >= 2 ? { firstCorrectedMaterial: reviewedMaterials[0] } : {}),
     ...(reviewedMaterials.length >= 3 ? { secondCorrectedMaterial: reviewedMaterials[1] } : {}),
     ...(adoption ? { adoption, functionAdoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256 } : {}),
+    ...(repair ? { thirdCorrectedMaterial: reviewedMaterials[3] } : {}),
     correctedMaterial });
 }
 
@@ -2278,6 +2296,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
   const correctionReference = await control.readRuntimeCorrectionReference(approval);
   const successorReference = await control.readRuntimeSuccessorReference(approval);
   const readbackSuccessorReference = await control.readRuntimeReadbackSuccessorReference(approval);
+  const readbackRepairReference = await control.readRuntimeReadbackRepairReference(approval);
   function authenticateTechnicalReview(reviewedMaterial, recordedReference) {
     const scope = reviewedMaterial.scope;
     if (!recordedReference || recordedReference.reviewedSourceSha !== scope.reviewedSourceSha
@@ -2302,12 +2321,18 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
         successorReference);
       await control.verifyRuntimeSuccessor(approval, firstApproval, successorApproval);
       if (correction.secondCorrectedMaterial) {
-        const readbackApproval = authenticateTechnicalReview(correction.correctedMaterial, readbackSuccessorReference);
+        const readbackApproval = authenticateTechnicalReview(correction.thirdCorrectedMaterial ?? correction.correctedMaterial, readbackSuccessorReference);
         await control.verifyRuntimeReadbackSuccessor(approval, firstApproval, successorApproval, readbackApproval,
           correction.functionAdoptionSha256);
-      } else if (readbackSuccessorReference !== null) throw new Error('blocked');
-    } else if (successorReference !== null || readbackSuccessorReference !== null) throw new Error('blocked');
-  } else if (correctionReference !== null || successorReference !== null || readbackSuccessorReference !== null) throw new Error('blocked');
+        if (correction.thirdCorrectedMaterial) {
+          const repairApproval = authenticateTechnicalReview(correction.correctedMaterial, readbackRepairReference);
+          await control.verifyRuntimeReadbackRepair(approval, firstApproval, successorApproval, readbackApproval, repairApproval,
+            correction.functionAdoptionSha256);
+        } else if (readbackRepairReference !== null) throw new Error('blocked');
+      } else if (readbackSuccessorReference !== null || readbackRepairReference !== null) throw new Error('blocked');
+    } else if (successorReference !== null || readbackSuccessorReference !== null || readbackRepairReference !== null) throw new Error('blocked');
+  } else if (correctionReference !== null || successorReference !== null || readbackSuccessorReference !== null
+    || readbackRepairReference !== null) throw new Error('blocked');
   const renewal = createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: sha, approvedTreeSha: material.scope.reviewedSourceTreeSha,
     token, fetchImpl, repository, backupPolicy: policy.supabase.backup });
   const archive = createR2B2CheckpointArchive(r2Config);
