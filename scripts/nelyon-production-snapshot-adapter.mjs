@@ -6739,44 +6739,162 @@ function isDecodedEdgeArchive(bytes) {
   return /^ESZIP(?:_V2|2\.[0-9])$/u.test(bytes.subarray(0, 8).toString());
 }
 
-/** Keep the exact management API bytes, including any Brotli content encoding. */
-export async function readB2EdgeArchive({ token, projectRef, name, maximumBytes = MAX_RESPONSE_BYTES }) {
-  const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed');
-  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
-    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '') || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '')
-    || !Number.isSafeInteger(maximumBytes) || maximumBytes < 5 || maximumBytes > MAX_DECODED_EDGE_ARCHIVE_BYTES) reject();
-  const url = new URL(`/v1/projects/${projectRef}/functions/${name}/body`, API_ORIGIN);
+function edgeArchiveMediaType(value) {
+  const mediaType = typeof value === 'string' ? value.split(';', 1)[0].trim().toLowerCase() : '';
+  if (mediaType === 'application/octet-stream') return 'OCTET_STREAM';
+  if (mediaType === 'application/vnd.deno.eszip') return 'ESZIP';
+  if (mediaType === 'multipart/form-data') return 'MULTIPART';
+  if (mediaType === 'application/json') return 'JSON';
+  if (mediaType === 'text/plain' || mediaType === 'text/html') return 'TEXT';
+  return mediaType ? 'OTHER' : 'UNSPECIFIED';
+}
+
+function edgeArchiveMagic(bytes) {
+  if (isDecodedEdgeArchive(bytes)) return 'ESZIP';
+  if (bytes.subarray(0, 4).toString() === 'EZBR') return 'EZBR';
+  if (bytes.subarray(0, 2).toString() === '--') return 'MULTIPART';
+  if (/^[{[]/u.test(bytes.subarray(0, 8).toString().trimStart())) return 'JSON';
+  return 'OTHER';
+}
+
+function edgeArchiveLengthHeader(value) {
+  if (typeof value !== 'string' || !/^[0-9]{1,10}$/u.test(value)) return null;
+  return Math.min(Number(value), MAX_DECODED_EDGE_ARCHIVE_BYTES + 1);
+}
+
+async function readEdgeArchiveAttempt({ request, maximumBytes, now, variant }) {
+  const startedAt = now();
+  const signal = AbortSignal.timeout(variant.timeoutMs);
   let response;
-  const chunks = [];
+  let buffer;
+  let retained = false;
+  let status = null;
+  let encoding = 'UNSPECIFIED';
+  let mediaType = 'UNSPECIFIED';
+  let magic = 'UNSPECIFIED';
+  let contentLength = null;
+  let bytes = 0;
+  let length = 0;
+  let chunks = 0;
+  let limit = maximumBytes;
+  const failure = reason => ({ diagnostic: Object.freeze({
+    reason, variant: variant.name, status, encoding, mediaType, magic, contentLength,
+    bytes, chunks, limit, timeoutMs: variant.timeoutMs, elapsedMs: Math.max(0, Math.ceil(now() - startedAt)),
+  }) });
   try {
-    response = await new Promise((resolve, rejectRequest) => {
-      httpsGet(url, { signal: AbortSignal.timeout(GET_TIMEOUT_MS), headers: { accept: '*/*',
-        'accept-encoding': 'br, identity', authorization: `Bearer ${token}` } }, resolve).once('error', rejectRequest);
-    });
-    const encoding = response.headers['content-encoding'] ?? 'identity';
-    if (response.statusCode !== 200 || !['br', 'identity'].includes(encoding)) reject();
-    let length = 0;
-    let limit = encoding === 'identity' ? maximumBytes : Math.min(maximumBytes, MAX_RESPONSE_BYTES);
-    let checkDecoded = limit > MAX_RESPONSE_BYTES;
+    response = await request({ accept: variant.accept, acceptEncoding: variant.acceptEncoding, signal,
+      timeoutMs: variant.timeoutMs });
+    status = Number.isInteger(response.statusCode) && response.statusCode >= 100 && response.statusCode <= 599
+      ? response.statusCode : null;
+    const rawEncoding = response.headers['content-encoding'] ?? 'identity';
+    encoding = ['br', 'identity', 'gzip', 'deflate'].includes(rawEncoding) ? rawEncoding : 'OTHER';
+    mediaType = edgeArchiveMediaType(response.headers['content-type']);
+    contentLength = edgeArchiveLengthHeader(response.headers['content-length']);
+    if (status !== 200) return failure('HTTP');
+    if (encoding !== 'br' && encoding !== 'identity') return failure('ENCODING');
+    limit = encoding === 'identity' ? maximumBytes : Math.min(maximumBytes, MAX_RESPONSE_BYTES);
+    if (encoding === 'br') magic = 'BR';
+    // A fixed, zeroed buffer bounds the memory independently of wire fragmentation.
+    // Only a decoded ESZIP identity response may use the metadata-derived larger cap.
+    buffer = Buffer.alloc(limit);
     for await (const chunk of response) {
-      chunks.push(chunk);
-      length += chunk.length;
-      if (checkDecoded && length >= 8) {
-        if (!isDecodedEdgeArchive(Buffer.concat(chunks, 8))) limit = MAX_RESPONSE_BYTES;
-        checkDecoded = false;
+      if (!Buffer.isBuffer(chunk)) return failure('STREAM');
+      try {
+        if (chunk.length === 0) continue;
+        chunks += 1;
+        bytes = Math.min(maximumBytes + 1, bytes + chunk.length);
+        if (chunk.length > limit - length) return failure('SIZE');
+        chunk.copy(buffer, length);
+        length += chunk.length;
+        if (encoding === 'identity' && magic === 'UNSPECIFIED' && length >= 8) {
+          magic = edgeArchiveMagic(buffer.subarray(0, 8));
+          if (magic !== 'ESZIP') limit = Math.min(limit, MAX_RESPONSE_BYTES);
+          if (length > limit) return failure('SIZE');
+          if (magic !== 'ESZIP' && magic !== 'EZBR') return failure('FORMAT');
+        }
+      } finally {
+        chunk.fill(0);
       }
-      if (length > limit || chunks.length > 2048) reject();
     }
-    if (length < 5) reject();
-    return { bytes: Buffer.concat(chunks, length), encoding };
-  } catch {
-    reject();
+    if (response.complete !== true) return failure('INCOMPLETE');
+    if (length < 5) return failure('SHORT');
+    if (encoding === 'identity' && magic === 'UNSPECIFIED') {
+      magic = edgeArchiveMagic(buffer.subarray(0, length));
+      if (magic !== 'EZBR') return failure('FORMAT');
+    }
+    retained = true;
+    return { bytes: buffer.subarray(0, length), encoding };
+  } catch (error) {
+    if (signal.aborted || (!types.isProxy(error) && Object.getOwnPropertyDescriptor(error ?? {}, 'code')?.value === 'ABORT_ERR')) {
+      return failure('TIMEOUT');
+    }
+    return failure(response ? (response.complete === false || response.aborted ? 'INCOMPLETE' : 'STREAM') : 'REQUEST');
   } finally {
-    for (const chunk of chunks) chunk.fill(0);
+    if (!retained) buffer?.fill(0);
     response?.destroy();
   }
 }
 
+function alternateEdgeArchiveRequest(diagnostic, maximumBytes) {
+  const variant = { name: 'ALTERNATE_BR', accept: 'application/octet-stream', acceptEncoding: 'br', timeoutMs: GET_TIMEOUT_MS };
+  if (diagnostic.reason === 'HTTP' && [406, 415].includes(diagnostic.status)) return variant;
+  if (diagnostic.reason === 'ENCODING') return { ...variant, name: 'ALTERNATE_IDENTITY', acceptEncoding: 'identity' };
+  if (diagnostic.reason === 'FORMAT'
+    && (['MULTIPART', 'JSON'].includes(diagnostic.magic) || ['MULTIPART', 'JSON', 'TEXT'].includes(diagnostic.mediaType))) {
+    return variant;
+  }
+  if (diagnostic.reason === 'TIMEOUT' && diagnostic.encoding === 'identity' && diagnostic.magic === 'ESZIP'
+    && diagnostic.bytes > 0 && diagnostic.bytes < maximumBytes && diagnostic.elapsedMs > 0) {
+    const estimated = Math.ceil(diagnostic.elapsedMs * maximumBytes / diagnostic.bytes + 5000);
+    if (estimated <= 45_000) return { ...variant, timeoutMs: Math.max(GET_TIMEOUT_MS, estimated) };
+  }
+  return null;
+}
+
+// The request seam is restricted to these known variants and supplies no URL or
+// credential. The production caller below always uses the same Management API GET.
+export async function readBoundedB2EdgeArchiveTransport({ maximumBytes, request, now = () => performance.now(),
+  warn = message => console.warn(message) }) {
+  if (typeof request !== 'function' || types.isProxy(request) || typeof now !== 'function' || types.isProxy(now)
+    || typeof warn !== 'function' || types.isProxy(warn)
+    || !Number.isSafeInteger(maximumBytes) || maximumBytes < 5 || maximumBytes > MAX_DECODED_EDGE_ARCHIVE_BYTES) {
+    fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed (INPUT)', 'EDGE_ARCHIVE_READBACK', 'INPUT');
+  }
+  const first = await readEdgeArchiveAttempt({ request, maximumBytes, now,
+    variant: { name: 'PRIMARY', accept: '*/*', acceptEncoding: 'br, identity', timeoutMs: GET_TIMEOUT_MS } });
+  if (first.bytes) return first;
+  const attempts = [first.diagnostic];
+  const alternate = alternateEdgeArchiveRequest(first.diagnostic, maximumBytes);
+  if (alternate) {
+    const second = await readEdgeArchiveAttempt({ request, maximumBytes, now, variant: alternate });
+    if (second.bytes) {
+      // Preserve the observed transport failure without surfacing provider data.
+      try {
+        warn('Edge function archive transport recovered ' + JSON.stringify({ first: first.diagnostic,
+          alternate: alternate.name, alternateTimeoutMs: alternate.timeoutMs }));
+      } catch { /* Diagnostics do not replace the caller's exact package proof. */ }
+      return second;
+    }
+    attempts.push(second.diagnostic);
+  }
+  fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed ' + JSON.stringify({ attempts }),
+    'EDGE_ARCHIVE_READBACK', first.diagnostic.reason);
+}
+
+/** Keep the exact management API bytes, including any Brotli content encoding. */
+export async function readB2EdgeArchive({ token, projectRef, name, maximumBytes = MAX_RESPONSE_BYTES }) {
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
+    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '') || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '')) {
+    fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed (INPUT)', 'EDGE_ARCHIVE_READBACK', 'INPUT');
+  }
+  const url = new URL(`/v1/projects/${projectRef}/functions/${name}/body`, API_ORIGIN);
+  return readBoundedB2EdgeArchiveTransport({ maximumBytes, request: ({ accept, acceptEncoding, signal }) =>
+    new Promise((resolve, rejectRequest) => {
+      httpsGet(url, { signal, headers: { accept, 'accept-encoding': acceptEncoding,
+        authorization: `Bearer ${token}` } }, resolve).once('error', rejectRequest);
+    }),
+  });
+}
 const compressEdgeArchive = promisify(brotliCompress);
 
 async function edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) {

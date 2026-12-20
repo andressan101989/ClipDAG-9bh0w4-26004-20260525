@@ -1075,6 +1075,87 @@ test('persistent consent requires the exact protected review and remains revocab
       { ...repairMaterial, reviewedSourceSha: 'e'.repeat(40) }, { ...repairReview, reviewId: '9119' })));
     await assert.rejects(repairController.record(repair.capability, repair.bytes));
     assert.equal(repairStore.writes(), 1);
+
+    const archiveRepairMaterial = { ...repairMaterial, reviewedSourceSha: 'e'.repeat(40),
+      reviewedSourceTreeSha: 'f'.repeat(40), publicContractSha256: '8'.repeat(64), runtimeClosureSha256: '8'.repeat(64) };
+    const archiveRepairReview = { reviewId: '9120', recordedAt: '2026-12-20T09:00:00Z' };
+    const archiveRepair = await reviewCorrected(archiveRepairMaterial, archiveRepairReview);
+    const archiveRepairStore = makeStore(repaired);
+    const archiveRepairController = issuerModule.createB2ReleaseConsentControl(archiveRepairStore.store);
+    const registerArchiveRepair = (control, prior = repair, reviewed = archiveRepair,
+      adoptionSha256 = B2_AI_HANDOFF_V42_ADOPTION_SHA256) => control.recordRuntimeArchiveTransportRepair(
+        original.capability, corrected.capability, next.capability, adoption.capability,
+        prior.capability, reviewed.capability, reviewed.bytes, adoptionSha256);
+    const verifyArchiveRepair = (control, adoptionSha256 = B2_AI_HANDOFF_V42_ADOPTION_SHA256) =>
+      control.verifyRuntimeArchiveTransportRepair(original.capability, corrected.capability, next.capability,
+        adoption.capability, repair.capability, archiveRepair.capability, adoptionSha256);
+    assert.equal(await archiveRepairController.readRuntimeArchiveTransportRepairReference(original.capability), null);
+    await assert.rejects(verifyArchiveRepair(archiveRepairController));
+    await assert.rejects(registerArchiveRepair(adoptionController));
+    await assert.rejects(registerArchiveRepair(archiveRepairController, adoption));
+    await assert.rejects(registerArchiveRepair(archiveRepairController, repair, archiveRepair, null));
+    for (const invalid of [
+      repair, adoption, next, corrected,
+      await reviewCorrected({ ...archiveRepairMaterial, manifestSha256: 'c'.repeat(64) }, archiveRepairReview),
+      await reviewCorrected({ ...archiveRepairMaterial, reviewedSourceSha: repairMaterial.reviewedSourceSha }, archiveRepairReview),
+      await reviewCorrected(archiveRepairMaterial, { ...archiveRepairReview, recordedAt: '2026-12-20T08:00:00Z' }),
+      await reviewCorrected(archiveRepairMaterial, { ...archiveRepairReview, actorId: 914 }),
+      await reviewCorrected(archiveRepairMaterial, { ...archiveRepairReview, keyPair: generateKeyPairSync('ed25519') }),
+    ]) await assert.rejects(registerArchiveRepair(archiveRepairController, repair, invalid));
+    assert.equal(archiveRepairStore.writes(), 0);
+    const archiveRepairProof = await registerArchiveRepair(archiveRepairController);
+    assert.equal(archiveRepairProof.predecessorMaterialSha256, repairProof.materialSha256);
+    assert.equal(archiveRepairProof.predecessorReviewedSourceSha, repairProof.reviewedSourceSha);
+    for (const field of ['functionIntentId', 'functionFence', 'functionExpectedPostStateSha256', 'functionDispatchedAt',
+      'functionAdoptionSha256', 'migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256', 'migrationVerifiedAt']) {
+      assert.equal(archiveRepairProof[field], repairProof[field]);
+    }
+    const archiveRepaired = archiveRepairStore.state();
+    const { runtimeArchiveTransportRepair, ...beforeArchiveRepair } = archiveRepaired.consents[0];
+    assert.deepEqual(beforeArchiveRepair, repaired.consents[0]);
+    assert.deepEqual(runtimeArchiveTransportRepair, archiveRepairProof);
+    assert.equal(archiveRepaired.consents.length, 1);
+    assert.deepEqual(await registerArchiveRepair(archiveRepairController), archiveRepairProof);
+    assert.deepEqual(await verifyArchiveRepair(archiveRepairController), archiveRepairProof);
+    assert.deepEqual(await archiveRepairController.readRuntimeArchiveTransportRepairReference(original.capability), archiveRepairProof);
+    assert.deepEqual(await verifyRepair(archiveRepairController), repairProof);
+    await assert.rejects(verifyArchiveRepair(archiveRepairController, '0'.repeat(64)));
+    await assert.rejects(archiveRepairController.verifyRuntimeArchiveTransportRepair(original.capability, corrected.capability,
+      next.capability, adoption.capability, repair.capability, archiveRepair.capability));
+    await assert.rejects(registerArchiveRepair(archiveRepairController, repair, await reviewCorrected(
+      { ...archiveRepairMaterial, reviewedSourceSha: 'a'.repeat(40) }, { ...archiveRepairReview, reviewId: '9121' })));
+    await assert.rejects(archiveRepairController.record(archiveRepair.capability, archiveRepair.bytes));
+    assert.equal(archiveRepairStore.writes(), 1);
+    const archiveRecovery = issuerModule.createB2ReleaseConsentControl(archiveRepairStore.store, {
+      now: () => '2026-12-20T09:01:00.000Z',
+      verifyEffect: async intent => {
+        assert.equal(intent.intentId, dispatch.intentId);
+        assert.equal(intent.fence, dispatch.fence);
+        return { postStateSha256: dispatch.expectedPostStateSha256, providerReceiptSha256: hash('archive-repair-receipt') };
+      },
+    });
+    const archiveEffect = await archiveRecovery.executeFunctionStage(original.capability, {
+      stage: dispatch.stage, runId: '9606', runAttempt: 1, minimumValidityMs: 125_000,
+      expectedPostStateSha256: dispatch.expectedPostStateSha256,
+    }, { current: async () => assert.fail('archive repair of stamped stage may not reserve again') },
+    async () => assert.fail('archive repair of stamped stage may not redeploy'));
+    assert.equal(archiveEffect.status, 'VERIFIED');
+    assert.deepEqual(await verifyArchiveRepair(archiveRecovery), archiveRepairProof);
+    const archiveLate = archiveRepairStore.state();
+    delete archiveLate.consents[0].runtimeArchiveTransportRepair;
+    const archiveLateStore = makeStore(archiveLate);
+    await assert.rejects(registerArchiveRepair(issuerModule.createB2ReleaseConsentControl(archiveLateStore.store)));
+    assert.equal(archiveLateStore.writes(), 0);
+    const revokedArchiveRepair = signAndRestore(revoke, materialInput, runId, 'revoke');
+    const closedArchive = await archiveRecovery.record(revokedArchiveRepair.capability, revokedArchiveRepair.bytes);
+    assert.equal(closedArchive.status, 'REVOKED');
+    assert.deepEqual(closedArchive.runtimeArchiveTransportRepair, archiveRepairProof);
+    assert.deepEqual(closedArchive.runtimeReadbackRepair, repairProof);
+    assert.deepEqual(await verifyArchiveRepair(archiveRecovery), archiveRepairProof);
+    await assert.rejects(registerArchiveRepair(archiveRecovery));
+    await assert.rejects(archiveRecovery.record(archiveRepair.capability, archiveRepair.bytes));
+    assert.equal(archiveRepairStore.writes(), 3);
+
     const repairRecovery = issuerModule.createB2ReleaseConsentControl(repairStore.store, {
       now: () => '2026-12-20T08:01:00.000Z',
       verifyEffect: async intent => {
