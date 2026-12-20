@@ -1146,10 +1146,51 @@ function verifyAdoptedFunctionRow(row, adoption) {
   }
 }
 
+/** Bind native archive evidence to the exact provider deployment without
+ * claiming that a provider-declared digest was independently reconstructed. */
+export function verifyB2FunctionArchiveReadback(proof, { providerPackageSha256, version, functionId, adoption }) {
+  const properties = ['decodedSha256', 'decodedSize', 'deploymentId', 'providerDeclaredEzbrSha256',
+    'providerDeclaredEzbrSize', 'representation', 'schemaVersion'];
+  if (!proof || typeof proof !== 'object' || types.isProxy(proof) || Object.getPrototypeOf(proof) !== Object.prototype
+    || Reflect.ownKeys(proof).length !== properties.length || Object.keys(proof).sort().join(',') !== properties.join(',')
+    || Object.values(Object.getOwnPropertyDescriptors(proof)).some(descriptor => !Object.hasOwn(descriptor, 'value'))) {
+    functionDeploymentFail();
+  }
+  const { decodedSha256, decodedSize, deploymentId, providerDeclaredEzbrSha256, providerDeclaredEzbrSize,
+    representation, schemaVersion } = proof;
+  const deployment = typeof deploymentId === 'string'
+    ? /^aewwdlvbwpczqyvkwvvj_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})_([1-9][0-9]*)$/u.exec(deploymentId) : null;
+  const exactWire = representation === 'EXACT_EZBR_AND_DECODED';
+  const hasDeclaredSize = providerDeclaredEzbrSize !== null;
+  if (schemaVersion !== 1 || (!exactWire && representation !== 'PROVIDER_DECODED_ESZIP')
+    || typeof decodedSha256 !== 'string' || !B2_FUNCTION_DIGEST.test(decodedSha256)
+    || !Number.isSafeInteger(decodedSize) || decodedSize < 8 || decodedSize > 32 * 1024 * 1024
+    || typeof providerDeclaredEzbrSha256 !== 'string' || !B2_FUNCTION_DIGEST.test(providerDeclaredEzbrSha256)
+    || providerDeclaredEzbrSha256 !== providerPackageSha256
+    || (hasDeclaredSize ? (!Number.isSafeInteger(providerDeclaredEzbrSize) || providerDeclaredEzbrSize < 5
+      || providerDeclaredEzbrSize > 8 * 1024 * 1024) : (!exactWire || decodedSize > 8 * 1024 * 1024))
+    || !Number.isSafeInteger(version) || version < 1 || !deployment || deployment[2] !== String(version)
+    || (functionId !== undefined && deployment[1] !== functionId)
+    || (adoption && (deployment[1] !== adoption.functionId || decodedSize !== adoption.originalSize
+      || providerDeclaredEzbrSize !== adoption.compressedSize))) functionDeploymentFail();
+  return Object.freeze({ ...proof });
+}
+
+/** Keep the historical representation on subsequent matching reads. */
+export function verifyB2FunctionArchiveReadbackMatch(previous, current) {
+  const { representation: previousRepresentation, ...previousIdentity } = previous;
+  const { representation: currentRepresentation, ...currentIdentity } = current;
+  if (canonicalJson(previousIdentity) !== canonicalJson(currentIdentity)
+    || !['EXACT_EZBR_AND_DECODED', 'PROVIDER_DECODED_ESZIP'].includes(previousRepresentation)
+    || !['EXACT_EZBR_AND_DECODED', 'PROVIDER_DECODED_ESZIP'].includes(currentRepresentation)) functionDeploymentFail();
+  return previous;
+}
+
 /** Verify one complete inventory transition around the existing canonical
- * source/EZBR readback. An unchanged provider read cannot authorize replay. */
-export async function reconcileB2FunctionStage({ plan, readRows, readback, adoption }) {
-  if (!b2FunctionPlans.has(plan) || [readRows, readback].some(call => typeof call !== 'function' || types.isProxy(call))) {
+ * source/package readback. An unchanged provider read cannot authorize replay. */
+export async function reconcileB2FunctionStage({ plan, readRows, readback, adoption, providerNativeArchiveProof = false }) {
+  if (typeof providerNativeArchiveProof !== 'boolean' || !b2FunctionPlans.has(plan)
+    || [readRows, readback].some(call => typeof call !== 'function' || types.isProxy(call))) {
     functionDeploymentFail();
   }
   const { name, before, beforeInventory, expectedVersion, verifyJwt, sourceSha256, configSha256 } = plan;
@@ -1184,8 +1225,13 @@ export async function reconcileB2FunctionStage({ plan, readRows, readback, adopt
     evidenceSha256: approvedAdoption.evidenceSha256 } : {};
   const observed = await readback({ inventoryRow: target.inventoryRow, expectedVersion: observedVersion,
     ...(approvedAdoption ? { adoption: approvedAdoption } : {}) });
+  if (providerNativeArchiveProof && typeof target.inventoryRow.id !== 'string') functionDeploymentFail();
+  const archiveReadback = providerNativeArchiveProof ? verifyB2FunctionArchiveReadback(observed?.archiveReadback, {
+    providerPackageSha256: after.ezbr_sha256, version: observedVersion, functionId: target.inventoryRow.id, adoption: approvedAdoption,
+  }) : undefined;
   if (!same(observed ?? null, { name, version: observedVersion, verifyJwt, sourceSha256,
-    providerPackageSha256: after.ezbr_sha256, ...adoptionProof })) functionDeploymentFail();
+    providerPackageSha256: after.ezbr_sha256, ...adoptionProof,
+    ...(archiveReadback ? { archiveReadback } : {}) })) functionDeploymentFail();
   const confirmed = await readTarget();
   if (!confirmed || !same(confirmed.identity, after) || confirmed.inventoryRow.id !== target.inventoryRow.id) {
     functionDeploymentFail();
@@ -1193,7 +1239,8 @@ export async function reconcileB2FunctionStage({ plan, readRows, readback, adopt
   if (approvedAdoption) verifyAdoptedFunctionRow(confirmed.inventoryRow, approvedAdoption);
   return Object.freeze({ state: 'VERIFIED',
     receipt: Object.freeze({ name, before, after, sourceSha256, configSha256,
-      ...(approvedAdoption ? { plannedVersion: expectedVersion, observedVersion, ...adoptionProof } : {}) }) });
+      ...(approvedAdoption ? { plannedVersion: expectedVersion, observedVersion, ...adoptionProof } : {}),
+      ...(archiveReadback ? { archiveReadback } : {}) }) });
 }
 
 const PROOF_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;

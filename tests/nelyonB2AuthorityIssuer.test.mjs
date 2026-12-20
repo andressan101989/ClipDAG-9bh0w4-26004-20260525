@@ -1177,6 +1177,88 @@ test('persistent consent requires the exact protected review and remains revocab
       { ...encodingMaterial, reviewedSourceSha: 'a'.repeat(40) }, { ...encodingReview, reviewId: '9123' })));
     await assert.rejects(encodingController.record(encoding.capability, encoding.bytes));
     assert.equal(encodingStore.writes(), 1);
+
+    const providerProofMaterial = { ...encodingMaterial, reviewedSourceSha: '6'.repeat(40),
+      reviewedSourceTreeSha: '5'.repeat(40), publicContractSha256: '1'.repeat(64), runtimeClosureSha256: '1'.repeat(64) };
+    const providerReview = { reviewId: '9124', recordedAt: '2026-12-20T11:00:00Z' };
+    const providerProof = await reviewCorrected(providerProofMaterial, providerReview);
+    const providerStore = makeStore(encodingRepaired);
+    const providerController = issuerModule.createB2ReleaseConsentControl(providerStore.store);
+    const registerProviderProof = (control, prior = encoding, reviewed = providerProof,
+      adoptionSha256 = B2_AI_HANDOFF_V42_ADOPTION_SHA256) => control.recordRuntimeProviderArchiveProof(
+        original.capability, corrected.capability, next.capability, adoption.capability, repair.capability,
+        archiveRepair.capability, prior.capability, reviewed.capability, reviewed.bytes, adoptionSha256);
+    const verifyProviderProof = (control, adoptionSha256 = B2_AI_HANDOFF_V42_ADOPTION_SHA256) =>
+      control.verifyRuntimeProviderArchiveProof(original.capability, corrected.capability, next.capability,
+        adoption.capability, repair.capability, archiveRepair.capability, encoding.capability,
+        providerProof.capability, adoptionSha256);
+    assert.equal(await providerController.readRuntimeProviderArchiveProofReference(original.capability), null);
+    await assert.rejects(verifyProviderProof(providerController));
+    await assert.rejects(registerProviderProof(archiveRepairController));
+    await assert.rejects(registerProviderProof(providerController, archiveRepair));
+    await assert.rejects(registerProviderProof(providerController, encoding, providerProof, null));
+    for (const invalid of [
+      encoding, archiveRepair, repair, adoption, next, corrected,
+      await reviewCorrected({ ...providerProofMaterial, manifestSha256: 'c'.repeat(64) }, providerReview),
+      await reviewCorrected({ ...providerProofMaterial, reviewedSourceSha: repairMaterial.reviewedSourceSha }, providerReview),
+      await reviewCorrected(providerProofMaterial, { ...providerReview, recordedAt: '2026-12-20T10:00:00Z' }),
+      await reviewCorrected(providerProofMaterial, { ...providerReview, actorId: 914 }),
+      await reviewCorrected(providerProofMaterial, { ...providerReview, keyPair: generateKeyPairSync('ed25519') }),
+    ]) await assert.rejects(registerProviderProof(providerController, encoding, invalid));
+    assert.equal(providerStore.writes(), 0);
+    const providerReference = await registerProviderProof(providerController);
+    assert.equal(providerReference.predecessorMaterialSha256, encodingProof.materialSha256);
+    assert.equal(providerReference.predecessorReviewedSourceSha, encodingProof.reviewedSourceSha);
+    for (const field of ['functionIntentId', 'functionFence', 'functionExpectedPostStateSha256', 'functionDispatchedAt',
+      'functionAdoptionSha256', 'migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256', 'migrationVerifiedAt']) {
+      assert.equal(providerReference[field], encodingProof[field]);
+    }
+    const providerRecorded = providerStore.state();
+    const { runtimeProviderArchiveProof, ...beforeProviderProof } = providerRecorded.consents[0];
+    assert.deepEqual(beforeProviderProof, encodingRepaired.consents[0]);
+    assert.deepEqual(runtimeProviderArchiveProof, providerReference);
+    assert.equal(providerRecorded.consents.length, 1);
+    assert.deepEqual(await registerProviderProof(providerController), providerReference);
+    assert.deepEqual(await verifyProviderProof(providerController), providerReference);
+    assert.deepEqual(await providerController.readRuntimeProviderArchiveProofReference(original.capability), providerReference);
+    assert.deepEqual(await verifyEncoding(providerController), encodingProof);
+    await assert.rejects(verifyProviderProof(providerController, '0'.repeat(64)));
+    await assert.rejects(providerController.verifyRuntimeProviderArchiveProof(original.capability, corrected.capability,
+      next.capability, adoption.capability, repair.capability, archiveRepair.capability, encoding.capability, providerProof.capability));
+    await assert.rejects(registerProviderProof(providerController, encoding, await reviewCorrected(
+      { ...providerProofMaterial, reviewedSourceSha: 'a'.repeat(40) }, { ...providerReview, reviewId: '9125' })));
+    await assert.rejects(providerController.record(providerProof.capability, providerProof.bytes));
+    assert.equal(providerStore.writes(), 1);
+    const providerRecovery = issuerModule.createB2ReleaseConsentControl(providerStore.store, {
+      now: () => '2026-12-20T11:01:00.000Z',
+      verifyEffect: async intent => {
+        assert.equal(intent.intentId, dispatch.intentId);
+        assert.equal(intent.fence, dispatch.fence);
+        return { postStateSha256: dispatch.expectedPostStateSha256, providerReceiptSha256: hash('provider-proof-receipt') };
+      },
+    });
+    const providerEffect = await providerRecovery.executeFunctionStage(original.capability, {
+      stage: dispatch.stage, runId: '9608', runAttempt: 1, minimumValidityMs: 125_000,
+      expectedPostStateSha256: dispatch.expectedPostStateSha256,
+    }, { current: async () => assert.fail('provider proof of stamped stage may not reserve again') },
+    async () => assert.fail('provider proof of stamped stage may not redeploy'));
+    assert.equal(providerEffect.status, 'VERIFIED');
+    assert.deepEqual(await verifyProviderProof(providerRecovery), providerReference);
+    const providerLate = providerStore.state();
+    delete providerLate.consents[0].runtimeProviderArchiveProof;
+    const providerLateStore = makeStore(providerLate);
+    await assert.rejects(registerProviderProof(issuerModule.createB2ReleaseConsentControl(providerLateStore.store)));
+    assert.equal(providerLateStore.writes(), 0);
+    const revokedProviderProof = signAndRestore(revoke, materialInput, runId, 'revoke');
+    const closedProvider = await providerRecovery.record(revokedProviderProof.capability, revokedProviderProof.bytes);
+    assert.equal(closedProvider.status, 'REVOKED');
+    assert.deepEqual(closedProvider.runtimeProviderArchiveProof, providerReference);
+    assert.deepEqual(closedProvider.runtimeArchiveEncodingRepair, encodingProof);
+    assert.deepEqual(await verifyProviderProof(providerRecovery), providerReference);
+    await assert.rejects(registerProviderProof(providerRecovery));
+    await assert.rejects(providerRecovery.record(providerProof.capability, providerProof.bytes));
+    assert.equal(providerStore.writes(), 3);
+
     const encodingRecovery = issuerModule.createB2ReleaseConsentControl(encodingStore.store, {
       now: () => '2026-12-20T10:01:00.000Z',
       verifyEffect: async intent => {

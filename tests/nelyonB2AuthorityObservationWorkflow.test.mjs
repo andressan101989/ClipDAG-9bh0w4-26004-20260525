@@ -125,6 +125,9 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(record, /control\.recordRuntimeArchiveTransportRepair\(originalApproval, firstApproval, secondApproval, thirdApproval, fourthApproval, attested, evidence,\s*corrected\.functionAdoptionSha256\)/u);
   assert.match(record, /control\.readRuntimeArchiveTransportRepairReference\(originalApproval\)/u);
   assert.match(record, /control\.recordRuntimeArchiveEncodingRepair\(originalApproval, firstApproval, secondApproval,\s*thirdApproval, fourthApproval, fifthApproval, attested, evidence, corrected\.functionAdoptionSha256\)/u);
+  assert.match(record, /control\.readRuntimeArchiveEncodingRepairReference\(originalApproval\)/u);
+  assert.match(record, /control\.recordRuntimeProviderArchiveProof\(originalApproval, firstApproval, secondApproval,\s*thirdApproval, fourthApproval, fifthApproval, sixthApproval, attested, evidence, corrected\.functionAdoptionSha256\)/u);
+  assert.match(record, /sixth\.materialSha256 !== sixthMaterial\.sha256/u);
   assert.match(record, /fifth\.materialSha256 !== fifthMaterial\.sha256/u);
   assert.match(record, /fourth\.materialSha256 !== fourthMaterial\.sha256/u);
   assert.match(record, /third\.materialSha256 !== thirdMaterial\.sha256/u);
@@ -194,6 +197,7 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /environment:\s*production/u);
   assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
   assert.match(closure, /is_runtime_candidate\(\) \{/u);
+  assert.match(closure, /"\$predecessor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7\s*\\\s*&& "\$ancestor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7/u);
   assert.match(closure, /"\$predecessor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7\s*\\\s*&& "\$ancestor" == a4e72ebc64acb73f9eb8d8e895cf8bef4ab3183c/u);
   assert.match(closure, /predecessor="\$\(git show -s --format=%P "\$candidate"\)"/u);
   assert.match(closure, /"\$predecessor" == "\$INPUT_APPROVED_SHA" \]\] && return 0/u);

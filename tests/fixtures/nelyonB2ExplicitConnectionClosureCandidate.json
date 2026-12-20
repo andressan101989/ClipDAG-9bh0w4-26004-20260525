@@ -9,7 +9,7 @@
     "files": [
       {
         "path": ".github/workflows/nelyon-production-release.yml",
-        "sha256": "406e07cd3c2a48f654d2cb114da05450bdb6be859293357fa9da479dfefb5b9d"
+        "sha256": "c9f977d53548eb48472eb2825bc348a45e89ee41bc5e28260fd208b5f3c596ed"
       },
       {
         "path": "package-lock.json",
@@ -29,7 +29,7 @@
       },
       {
         "path": "scripts/nelyon-b2-explicit-connection.mjs",
-        "sha256": "8ae692b4ee6da80b9dcbf8f6b78ef46ad1aae46e997ddf86927de051e8e0ed2e"
+        "sha256": "900ab45fd9ff64d66fa952860fb432d1ba92bee154a753ac4c2872c2f14ba75c"
       },
       {
         "path": "scripts/nelyon-b2-function-deployment-proof.mjs",
@@ -49,11 +49,11 @@
       },
       {
         "path": "scripts/nelyon-private-authority-cli.mjs",
-        "sha256": "c940b4a30570db1cb8fc24dda868da20790c6b00941822e249e0f991dd139bbb"
+        "sha256": "03ad8f16af49244f953db6485cbb8d97a86441d26232600c140af05b3e80be5f"
       },
       {
         "path": "scripts/nelyon-private-authority-issuer.mjs",
-        "sha256": "3f06b49f6e3dd73db99e0009c5e36b6bf6a13bde038d986a9716404b5e92a654"
+        "sha256": "dc4c048d5c1d22246166df8566dc901176d78b481e65752c649e60c98a892964"
       },
       {
         "path": "scripts/nelyon-private-authority-provider.mjs",
@@ -77,7 +77,7 @@
       },
       {
         "path": "scripts/nelyon-production-snapshot-adapter.mjs",
-        "sha256": "402c5e55f22bd849c88e840b744e60249069d44728c1a86b3194cfe13efa31b6"
+        "sha256": "6cc627fd686468ce05e46be7156450394becdc2eaadc8bc30e2e7fd5ee406347"
       },
       {
         "path": "scripts/nelyon-release-authority-context.mjs",
@@ -112,16 +112,16 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "7c4c1216da6728946cce768bcf34085863633d846493633602cc0a5a51f75675"
+    "closure_sha256": "08029a3743a695f9a8cff0b9b080a79f2cf4f0b25d28676ecca8375383a8f74a"
   },
   "proposed_members": [
     {
       "path": ".github/workflows/nelyon-production-release.yml",
-      "sha256": "406e07cd3c2a48f654d2cb114da05450bdb6be859293357fa9da479dfefb5b9d"
+      "sha256": "c9f977d53548eb48472eb2825bc348a45e89ee41bc5e28260fd208b5f3c596ed"
     },
     {
       "path": "scripts/nelyon-b2-explicit-connection.mjs",
-      "sha256": "8ae692b4ee6da80b9dcbf8f6b78ef46ad1aae46e997ddf86927de051e8e0ed2e"
+      "sha256": "900ab45fd9ff64d66fa952860fb432d1ba92bee154a753ac4c2872c2f14ba75c"
     },
     {
       "path": "scripts/nelyon-b2-recovery-provenance.mjs",
@@ -129,7 +129,7 @@
     },
     {
       "path": "scripts/nelyon-private-authority-cli.mjs",
-      "sha256": "c940b4a30570db1cb8fc24dda868da20790c6b00941822e249e0f991dd139bbb"
+      "sha256": "03ad8f16af49244f953db6485cbb8d97a86441d26232600c140af05b3e80be5f"
     },
     {
       "path": "scripts/nelyon-production-release.mjs",
