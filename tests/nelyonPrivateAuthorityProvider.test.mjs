@@ -987,3 +987,150 @@ test('R2 publisher exposes only non-forgeable sanitized failure subphases', asyn
     assert.doesNotMatch(JSON.stringify(diagnostic), /SYNTHETIC|synthetic-authority|cloudflarestorage|sha256/iu);
   }
 });
+
+test('V2 checkpoint archive publishes a large exact checkpoint through the existing digest key', async () => {
+  const bytes = Buffer.alloc(10 * 1024 * 1024 + 1, 65);
+  const sha = digest(bytes);
+  const calls = [];
+  const headers = { ...publisherHeaders(), 'content-length': String(bytes.length),
+    'x-amz-meta-nelyon-content-sha256': sha, 'x-amz-meta-nelyon-write-id': sha };
+  const fetch = async request => {
+    calls.push(request.method);
+    assert.equal(new URL(request.url).pathname,
+      '/synthetic-authority/internal/release-authority/v1/sha256/' + sha + '.json');
+    if (request.method === 'PUT') {
+      assert.equal(request.headers.get('if-none-match'), '*');
+      for (const [key, value] of Object.entries(headers)) {
+        if (key !== 'etag') assert.equal(request.headers.get(key), value);
+      }
+      assert.deepEqual(Buffer.from(await request.arrayBuffer()), bytes);
+      return new Response(null, { status: 200 });
+    }
+    if (request.method === 'HEAD') return new Response(null, { headers });
+    if (request.method === 'GET') return new Response(bytes, { headers });
+    assert.fail('unexpected archive method');
+  };
+  const options = { ...config(fetch), timeoutMs: 5000 };
+  await rejected(() => r2Publisher(options).publishBySha256(sha, bytes), 'PRIVATE_AUTHORITY_PUBLISHER_INVALID');
+  assert.deepEqual(calls, []);
+  const archive = providerModule.createR2B2CheckpointArchive(options);
+  const receipt = await archive.publishBySha256(sha, bytes);
+  assert.deepEqual(receipt, {
+    schemaVersion: 1, result: 'CREATED', sha256: sha, byteLength: bytes.length,
+    key: 'internal/release-authority/v1/sha256/' + sha + '.json', etag: ETAG, readback: 'HEAD_GET_EXACT',
+  });
+  assert.equal(providerModule.hasVerifiedR2Publication(archive.publishBySha256, receipt, sha, bytes.length), true);
+  assert.deepEqual(calls, ['PUT', 'HEAD', 'GET']);
+  await rejected(() => r2(options).getBySha256(sha));
+  assert.deepEqual(calls, ['PUT', 'HEAD', 'GET', 'HEAD']);
+  assert.deepEqual(await archive.getBySha256(sha), bytes);
+  assert.deepEqual(calls, ['PUT', 'HEAD', 'GET', 'HEAD', 'HEAD', 'GET']);
+});
+
+test('V2 checkpoint archive is bounded and rejects unsafe byte inputs before transport', async () => {
+  const calls = [];
+  const archive = providerModule.createR2B2CheckpointArchive(config(async request => {
+    calls.push(request.method);
+    return new Response(null, { headers: { 'content-length': String(32 * 1024 * 1024 + 1) } });
+  }));
+  const oversized = Buffer.alloc(32 * 1024 * 1024 + 1);
+  let touched = 0;
+  const shadowed = Buffer.from(BYTES);
+  Object.defineProperty(shadowed, 'length', { get() { touched++; throw new Error(MARKER); } });
+  const proxy = new Proxy(Buffer.from(BYTES), { get() { touched++; throw new Error(MARKER); } });
+  for (const bytes of [oversized, shadowed, proxy, Buffer.alloc(0), new Uint8Array(new SharedArrayBuffer(16))]) {
+    await rejected(() => archive.publishBySha256(SHA, bytes), 'PRIVATE_AUTHORITY_PUBLISHER_INVALID');
+  }
+  assert.equal(touched, 0);
+  assert.deepEqual(calls, []);
+  await rejected(() => archive.getBySha256(SHA));
+  assert.deepEqual(calls, ['HEAD']);
+});
+
+test('V2 checkpoint archive reconciles a large ambiguous PUT without overwrite or metadata relaxation', async () => {
+  const bytes = Buffer.alloc(LIMIT + 1, 65);
+  const sha = digest(bytes);
+  const headers = { ...publisherHeaders(), 'content-length': String(bytes.length),
+    'x-amz-meta-nelyon-content-sha256': sha, 'x-amz-meta-nelyon-write-id': sha };
+  for (const divergence of [null, 'metadata', 'bytes', 'length', 'etag']) {
+    const calls = [];
+    const archive = providerModule.createR2B2CheckpointArchive({ ...config(async request => {
+      calls.push(request.method);
+      if (request.method === 'PUT') {
+        assert.equal(request.headers.get('if-none-match'), '*');
+        throw new Error(MARKER);
+      }
+      if (request.method === 'HEAD') {
+        return new Response(null, { headers: divergence === 'metadata'
+          ? { ...headers, 'x-amz-meta-nelyon-write-id': '0'.repeat(64) } : headers });
+      }
+      const getHeaders = divergence === 'length' ? { ...headers, 'content-length': String(bytes.length + 1) }
+        : divergence === 'etag' ? { ...headers, etag: '"' + 'f'.repeat(32) + '"' } : headers;
+      return new Response(divergence === 'bytes' ? Buffer.alloc(bytes.length, 66) : bytes, { headers: getHeaders });
+    }), timeoutMs: 5000 });
+    if (divergence === null) {
+      const receipt = await archive.publishBySha256(sha, bytes);
+      assert.equal(receipt.result, 'UNCERTAIN_WRITE_VERIFIED');
+      assert.equal(providerModule.hasVerifiedR2Publication(archive.publishBySha256, receipt, sha, bytes.length), true);
+    } else {
+      await rejected(() => archive.publishBySha256(sha, bytes), 'PRIVATE_AUTHORITY_PUBLISHER_INVALID');
+    }
+    assert.deepEqual(calls, divergence === 'metadata' ? ['PUT', 'HEAD'] : ['PUT', 'HEAD', 'GET']);
+  }
+});
+
+test('V2 archive distinguishes exact HEAD absence from GET absence and transport failure', async () => {
+  for (const [absence, expected, code] of [
+    ['HEAD', { phase: 'READBACK_HEAD', httpStatus: 404 }, 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE'],
+    ['GET', { phase: 'READBACK_GET', httpStatus: 404 }, 'PRIVATE_AUTHORITY_VERSION_UNAVAILABLE'],
+    ['transport', { phase: 'READBACK_HEAD' }, 'PRIVATE_AUTHORITY_PROVIDER_INVALID'],
+  ]) {
+    const calls = [];
+    const archive = providerModule.createR2B2CheckpointArchive(config(async request => {
+      calls.push(request.method);
+      if (absence === 'transport') throw new Error(MARKER);
+      if (request.method === absence) return new Response(null, { status: 404 });
+      if (request.method === 'HEAD') return publisherHead();
+      assert.fail('unexpected request');
+    }));
+    await assert.rejects(() => archive.getBySha256(SHA), error => {
+      assert.deepEqual(providerModule.readR2PrivateAuthorityReadDiagnostic(error), expected);
+      return clean(error, code);
+    });
+    assert.deepEqual(calls, absence === 'GET' ? ['HEAD', 'GET'] : ['HEAD']);
+  }
+  assert.equal(providerModule.readR2PrivateAuthorityReadDiagnostic(
+    { phase: 'READBACK_HEAD', httpStatus: 404 }), undefined);
+});
+
+test('V2 checkpoint archive accepts its exact byte ceiling and rejects a streamed overrun', async () => {
+  const bytes = Buffer.alloc(32 * 1024 * 1024, 65);
+  const sha = digest(bytes);
+  const headers = { ...publisherHeaders(), 'content-length': String(bytes.length),
+    'x-amz-meta-nelyon-content-sha256': sha, 'x-amz-meta-nelyon-write-id': sha };
+  let overrun = false;
+  let cancelled = false;
+  const archive = providerModule.createR2B2CheckpointArchive({ ...config(async request => {
+    if (request.method === 'HEAD') return new Response(null, { headers });
+    assert.equal(request.method, 'GET');
+    if (!overrun) return new Response(bytes, { headers });
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(bytes);
+      controller.enqueue(Uint8Array.of(65));
+    }, cancel() { cancelled = true; } }), { headers });
+  }), timeoutMs: 5000 });
+  assert.equal((await archive.getBySha256(sha)).equals(bytes), true);
+  overrun = true;
+  await rejected(() => archive.getBySha256(sha));
+  assert.equal(cancelled, true);
+});
+
+test('V2 checkpoint archive never treats a HEAD timeout as confirmed absence', async () => {
+  const archive = providerModule.createR2B2CheckpointArchive({ ...config(() => new Promise(() => {})),
+    timeoutMs: 100 });
+  await assert.rejects(() => archive.getBySha256(SHA), error => {
+    assert.equal(error.code, 'PRIVATE_AUTHORITY_PROVIDER_INVALID');
+    assert.deepEqual(providerModule.readR2PrivateAuthorityReadDiagnostic(error), { phase: 'READBACK_HEAD' });
+    return true;
+  });
+});

@@ -1143,6 +1143,16 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     if (!written.bytes.equals(bytes)) reject();
     return Object.freeze(row);
   }
+  function hasUnstampedReadiness(row) {
+    const pending = row.checkpoints.at(-1);
+    return pending?.status === 'PENDING' && pending.dispatchedAt === null
+      && B2_READINESS_STAGES.includes(pending.stage);
+  }
+  async function retireRevokedReadiness(current, state, row) {
+    if (row.status !== 'REVOKED') reject();
+    if (!hasUnstampedReadiness(row)) return Object.freeze(row);
+    return writeRow(current, state, { ...row, checkpoints: row.checkpoints.slice(0, -1) });
+  }
   async function readApproval(capability, allowedStatuses) {
     const { decision, scope } = capabilityState(persistentDecisionCapabilities, capability);
     if (decision.decision !== 'approve') reject();
@@ -1399,7 +1409,12 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         if (canonicalJson(previous.approvalReference) !== canonicalJson(reference)) reject();
         return Object.freeze(previous);
       }
-      if (!approval && ['REVOKED', 'COMPLETED'].includes(previous?.status)) return Object.freeze(previous);
+      if (!approval && previous?.status === 'COMPLETED') return Object.freeze(previous);
+      if (!approval && previous?.status === 'REVOKED') {
+        if (previous.revocationSha256 !== decisionSha256
+          || canonicalJson(previous.revocationReference) !== canonicalJson(reference)) return Object.freeze(previous);
+        return retireRevokedReadiness(current, state, previous);
+      }
       if (approval && (previous || state.consents.some(row => row.status === 'OPEN'
         || row.checkpoints.at(-1)?.status === 'PENDING'))) reject();
       const row = { releaseId: decision.releaseId, materialSha256: decision.materialSha256,
@@ -1408,7 +1423,18 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         approvalReference: approval ? reference : previous?.approvalReference ?? null,
         revocationSha256: approval ? null : decisionSha256,
         revocationReference: approval ? null : reference, checkpoints: previous?.checkpoints ?? [] };
-      return writeRow(current, state, row);
+      const recorded = await writeRow(current, state, row);
+      if (approval || !hasUnstampedReadiness(recorded)) return recorded;
+
+      // Revocation and reservation retirement are distinct immutable revisions.
+      // Reread the revoked decision before releasing any unstamped readiness.
+      const revokedHead = await readHead();
+      const revokedState = consentHeadState(revokedHead);
+      const revoked = revokedState.consents.find(item => item.releaseId === decision.releaseId);
+      if (revoked?.status !== 'REVOKED' || revoked.reviewerId !== decision.reviewer.id
+        || revoked.revocationSha256 !== decisionSha256
+        || canonicalJson(revoked.revocationReference) !== canonicalJson(reference)) reject();
+      return retireRevokedReadiness(revokedHead, revokedState, revoked);
     },
   });
   return control;

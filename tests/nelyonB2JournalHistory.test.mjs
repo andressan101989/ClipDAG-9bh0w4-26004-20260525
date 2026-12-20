@@ -111,6 +111,27 @@ test('revocation preserves checkpoints and becomes sticky', () => {
   const combined = revoke(pending()); combined.consents[0].checkpoints[0].dispatchedAt = at(1); blocked(pending(), combined);
 });
 
+test('corrected material requires revocation and retirement of prior unstamped authority', () => {
+  const before = state(8, [{ ...row(), checkpoints: [
+    checkpoint(0, 'VERIFIED'), checkpoint(1, 'VERIFIED'), checkpoint(2),
+  ] }]);
+  blocked(before, state(9, [...before.consents, row('2')]));
+
+  const revoked = revoke(before);
+  const saved = clone(revoked);
+  assert.equal(check(before, revoked), true);
+  blocked(revoked, state(10, [...revoked.consents, row('2')]));
+
+  const combined = clone(revoked);
+  combined.consents[0].checkpoints.pop();
+  blocked(before, combined);
+  const retired = advance(revoked, release => { release.checkpoints.pop(); });
+  assert.equal(check(revoked, retired), true);
+  assert.deepEqual(revoked, saved, 'the revoked history retains the original reservation');
+  assert.deepEqual(retired.consents[0].checkpoints, before.consents[0].checkpoints.slice(0, -1));
+  assert.equal(check(retired, state(11, [...retired.consents, row('2')])), true);
+});
+
 test('completion is permitted only by verifying the final dispatched checkpoint', () => {
   const checkpoints = stages.map((_, index) => checkpoint(index, 'VERIFIED'));
   const before = state(45, [{ ...row(), checkpoints: clone(checkpoints) }]);
