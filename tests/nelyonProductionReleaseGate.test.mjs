@@ -7025,6 +7025,76 @@ test('V2 successor is an exact separately protected policy-only commit and final
   }
 });
 
+test('V2 corrected runtime binds the exact baseline successor without changing product authority', async () => {
+  const fixture = await v2BaselineFixture();
+  const runtimeAnchorSha = 'c'.repeat(40);
+  assert.notEqual(runtimeAnchorSha, fixture.material.scope.reviewedSourceSha);
+  const postcheck = structuredClone(fixture.postcheck);
+  postcheck.plan.baseline.origin_main_sha = runtimeAnchorSha;
+  const postcheckReceiptSha256 = fixture.gate.sha256Hex(fixture.gate.canonicalJson(postcheck));
+  const snapshot = structuredClone(fixture.snapshot);
+  snapshot.prior_release.postcheck_evidence_sha256 = postcheckReceiptSha256;
+  const corrected = { ...fixture, postcheck, postcheckReceiptSha256, snapshot, runtimeAnchorSha };
+  const proposal = fixture.gate.proposeV2VerifiedBaseline(corrected);
+  assert.equal(proposal.policy.baseline.sha, fixture.material.scope.reviewedSourceSha);
+  const commit = { sha: 'd'.repeat(40), treeSha: 'e'.repeat(40), parentSha: runtimeAnchorSha,
+    changedPaths: ['.github/nelyon-production-release-policy.json'], protectedBranch: 'main',
+    source: 'owner-control-plane', verified: true };
+  const successor = { ...corrected, currentBaseline: proposal.policy.baseline,
+    successorPolicyBytes: proposal.bytes, commit };
+  const receipt = fixture.gate.verifyV2BaselineSuccessor(successor);
+  assert.equal(receipt.releaseId, fixture.material.releaseId);
+  assert.equal(receipt.approvedSha, fixture.material.scope.reviewedSourceSha);
+  assert.equal(receipt.approvedTreeSha, fixture.material.scope.reviewedSourceTreeSha);
+  assert.equal(receipt.baselineSha, fixture.material.scope.reviewedSourceSha);
+  assert.equal(receipt.runtimeAnchorSha, runtimeAnchorSha);
+  assert.deepEqual(fixture.gate.verifyV2BaselineSuccessor(successor), receipt);
+  const plan = structuredClone(postcheck.plan);
+  plan.identity.approved_sha = commit.sha;
+  plan.baseline.origin_main_sha = commit.sha;
+  const finalOptions = { material: fixture.material, postcheckReceiptSha256, baselineReceipt: receipt, plan,
+    policySha256: proposal.digest, currentSha: commit.sha, currentTreeSha: commit.treeSha, runtimeAnchorSha };
+  const final = fixture.gate.verifyV2FinalPlan(finalOptions);
+  assert.equal(final.result, 'FINAL_PLAN_VERIFIED');
+  assert.equal(final.releaseId, fixture.material.releaseId);
+  assert.equal(final.baselineSha, fixture.material.scope.reviewedSourceSha);
+  assert.equal(final.runtimeAnchorSha, runtimeAnchorSha);
+
+  for (const patch of [
+    { runtimeAnchorSha: undefined },
+    { runtimeAnchorSha: 'f'.repeat(40) },
+    { runtimeAnchorSha: 'invalid' },
+    { runtimeAnchorSha: fixture.material.scope.reviewedSourceSha },
+    { commit: { ...commit, parentSha: fixture.material.scope.reviewedSourceSha } },
+    { commit: { ...commit, sha: runtimeAnchorSha } },
+    { commit: { ...commit, sha: fixture.material.scope.reviewedSourceSha } },
+    { commit: { ...commit, changedPaths: [...commit.changedPaths, 'scripts/nelyon-production-release.mjs'] } },
+  ]) assert.throws(() => fixture.gate.verifyV2BaselineSuccessor({ ...successor, ...patch }),
+    error => error.code === 'INVALID_V2_BASELINE');
+
+  const absentOrigin = structuredClone(postcheck);
+  delete absentOrigin.plan.baseline.origin_main_sha;
+  const absentOriginSha = fixture.gate.sha256Hex(fixture.gate.canonicalJson(absentOrigin));
+  const absentOriginSnapshot = structuredClone(snapshot);
+  absentOriginSnapshot.prior_release.postcheck_evidence_sha256 = absentOriginSha;
+  assert.throws(() => fixture.gate.proposeV2VerifiedBaseline({ ...corrected, postcheck: absentOrigin,
+    postcheckReceiptSha256: absentOriginSha, snapshot: absentOriginSnapshot }),
+  error => error.code === 'INVALID_V2_BASELINE');
+
+  const legacyReceipt = { ...receipt };
+  delete legacyReceipt.runtimeAnchorSha;
+  for (const patch of [
+    { runtimeAnchorSha: undefined },
+    { runtimeAnchorSha: 'f'.repeat(40) },
+    { baselineReceipt: legacyReceipt },
+    { baselineReceipt: { ...receipt, runtimeAnchorSha: 'f'.repeat(40) } },
+    { currentSha: runtimeAnchorSha, baselineReceipt: { ...receipt, commitSha: runtimeAnchorSha },
+      plan: { ...plan, identity: { ...plan.identity, approved_sha: runtimeAnchorSha },
+        baseline: { ...plan.baseline, origin_main_sha: runtimeAnchorSha } } },
+  ]) assert.throws(() => fixture.gate.verifyV2FinalPlan({ ...finalOptions, ...patch }),
+    error => error.code === 'INVALID_V2_FINAL_PLAN');
+});
+
 test('candidate to verified requires exact migrations functions config finance cron and health evidence', async () => {
   const loaded = await loadGateAndPolicy();
   const { gate } = loaded;

@@ -491,6 +491,7 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
     async verifyPersistentExecutionRun(input) {
       const keys = ['materialInput', 'runId', 'dispatcherId', 'stage'];
       if (Object.hasOwn(plain(input), 'closureCommitSha')) keys.push('closureCommitSha');
+      if (Object.hasOwn(input, 'runtimeCorrectionSha')) keys.push('runtimeCorrectionSha');
       if (Object.hasOwn(input, 'completedBaselinePreview')) keys.push('completedBaselinePreview');
       if (Object.hasOwn(input, 'observedBaselineSuccessorSha')) keys.push('observedBaselineSuccessorSha');
       exact(input, keys);
@@ -510,13 +511,19 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
       ]).get(stage);
       if (!jobName) reject();
       const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
-      const headSha = input.closureCommitSha ?? scope.reviewedSourceSha;
+      const runtimeAnchorSha = input.runtimeCorrectionSha ?? scope.reviewedSourceSha;
+      if (keys.includes('runtimeCorrectionSha') && (!['migrations', 'functions', 'postcheck', 'baseline', 'final-plan'].includes(stage)
+        || typeof runtimeAnchorSha !== 'string' || !SHA40.test(runtimeAnchorSha)
+        || runtimeAnchorSha === scope.reviewedSourceSha)) reject();
+      const headSha = input.closureCommitSha ?? runtimeAnchorSha;
       const observedSuccessor = keys.includes('observedBaselineSuccessorSha');
       if (observedSuccessor && (!completed || typeof input.observedBaselineSuccessorSha !== 'string'
         || !SHA40.test(input.observedBaselineSuccessorSha) || input.observedBaselineSuccessorSha === headSha)) reject();
       if (Object.hasOwn(input, 'closureCommitSha') && (!['baseline', 'final-plan'].includes(stage)
-        || typeof headSha !== 'string' || !SHA40.test(headSha) || headSha === scope.reviewedSourceSha)) reject();
-      if (stage === 'final-plan' && headSha === scope.reviewedSourceSha) reject();
+        || typeof headSha !== 'string' || !SHA40.test(headSha) || headSha === runtimeAnchorSha
+        || headSha === scope.reviewedSourceSha)) reject();
+      if (observedSuccessor && input.observedBaselineSuccessorSha === scope.reviewedSourceSha) reject();
+      if (stage === 'final-plan' && headSha === runtimeAnchorSha) reject();
       const runId = positiveIntegerString(input.runId);
       const dispatcherId = positiveIntegerString(input.dispatcherId);
       const repository = await jsonRequest(fetchImpl, token, base);
@@ -908,7 +915,8 @@ export function authenticateArchivedB2PersistentOwnerDecision(input) {
     Object.freeze(archivedDecision);
     const capability = Object.freeze({ schemaVersion: 2, result: 'AUTHENTICATED_PERSISTENT_OWNER_DECISION' });
     archivedPersistentDecisionCapabilities.add(capability);
-    persistentDecisionCapabilities.set(capability, Object.freeze({ decision: archivedDecision, scope: computed.scope }));
+    persistentDecisionCapabilities.set(capability, Object.freeze({ decision: archivedDecision, scope: computed.scope,
+      evidenceSha256: digest(bytes), evidencePublicKeySha256: digest(Buffer.from(publicKeyDerBase64, 'base64')) }));
     return capability;
   } catch { reject(); }
 }
@@ -941,6 +949,27 @@ function validateDecisionReference(value) {
     const bytes = Buffer.from(value.evidence, 'base64');
     if (bytes.length > 16 * 1024 || bytes.toString('base64') !== value.evidence) reject();
   }
+}
+
+function validateRuntimeCorrection(row) {
+  const correction = row.runtimeCorrection;
+  exact(correction, ['materialSha256', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'runtimeClosureSha256',
+    'approvalSha256', 'approvalReference', 'migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256']);
+  if ([correction.materialSha256, correction.runtimeClosureSha256, correction.approvalSha256,
+    correction.migrationIntentId, correction.migrationExpectedPostStateSha256]
+    .some(value => typeof value !== 'string' || !HEX64.test(value))
+    || [correction.reviewedSourceSha, correction.reviewedSourceTreeSha]
+      .some(value => typeof value !== 'string' || !SHA40.test(value))
+    || correction.materialSha256 === row.materialSha256 || row.approvalSha256 === null
+    || correction.approvalSha256 === row.approvalSha256) reject();
+  validateDecisionReference(correction.approvalReference);
+  if (!Object.hasOwn(correction.approvalReference, 'evidence')
+    || correction.approvalReference.environmentId !== row.approvalReference.environmentId
+    || correction.approvalReference.runId === row.approvalReference.runId) reject();
+  const migration = row.checkpoints.find(entry => entry.stage === 'migrations');
+  if (!migration || migration.dispatchedAt === null || migration.intentId !== correction.migrationIntentId
+    || migration.fence !== correction.migrationFence
+    || migration.expectedPostStateSha256 !== correction.migrationExpectedPostStateSha256) reject();
 }
 
 function validateReleaseCheckpoints(row, revision, fences) {
@@ -994,11 +1023,14 @@ function validateConsentState(state) {
     || state.consents.length > state.revision) reject();
   const ids = new Set();
   const fences = new Set();
+  const corrections = new Set();
   let open = null;
   let pending = null;
   for (const row of state.consents) {
-    exact(row, ['releaseId', 'materialSha256', 'status', 'reviewerId',
-      'approvalSha256', 'approvalReference', 'revocationSha256', 'revocationReference', 'checkpoints']);
+    const keys = ['releaseId', 'materialSha256', 'status', 'reviewerId',
+      'approvalSha256', 'approvalReference', 'revocationSha256', 'revocationReference', 'checkpoints'];
+    if (Object.hasOwn(plain(row), 'runtimeCorrection')) keys.push('runtimeCorrection');
+    exact(row, keys);
     if (typeof row.releaseId !== 'string' || typeof row.materialSha256 !== 'string'
       || !MATERIAL_RELEASE_ID.test(row.releaseId) || row.releaseId !== `nelyon-b2-v2-${row.materialSha256}`
       || ids.has(row.releaseId) || typeof row.reviewerId !== 'string'
@@ -1016,6 +1048,11 @@ function validateConsentState(state) {
       || !HEX64.test(row.revocationSha256)) reject();
     if (row.status === 'REVOKED') validateDecisionReference(row.revocationReference);
     validateReleaseCheckpoints(row, state.revision, fences);
+    if (keys.includes('runtimeCorrection')) {
+      validateRuntimeCorrection(row);
+      if (corrections.has(row.runtimeCorrection.materialSha256)) reject();
+      corrections.add(row.runtimeCorrection.materialSha256);
+    }
     if (row.checkpoints.at(-1)?.status === 'PENDING') {
       if (pending !== null) reject();
       pending = row.releaseId;
@@ -1023,6 +1060,7 @@ function validateConsentState(state) {
     ids.add(row.releaseId);
   }
   if (open !== null && pending !== null && open !== pending) reject();
+  if (state.consents.some(row => corrections.has(row.materialSha256))) reject();
   return state;
 }
 
@@ -1077,8 +1115,14 @@ export function validateB2JournalTransition(previous, next) {
     if (changed.length !== 1) reject();
     const current = changed[0], prior = before.get(current.releaseId);
     if (!prior) {
-      if (current.checkpoints.length !== 0 || !['OPEN', 'REVOKED'].includes(current.status)
+      if (Object.hasOwn(current, 'runtimeCorrection') || current.checkpoints.length !== 0 || !['OPEN', 'REVOKED'].includes(current.status)
         || (current.status === 'REVOKED' && current.approvalSha256 !== null)) reject();
+      return true;
+    }
+    if (!Object.hasOwn(prior, 'runtimeCorrection') && Object.hasOwn(current, 'runtimeCorrection')) {
+      const pending = prior.checkpoints.at(-1);
+      if (prior.status !== 'OPEN' || pending?.stage !== 'migrations' || pending.status !== 'PENDING'
+        || pending.dispatchedAt === null || !same(prior, except(current, ['runtimeCorrection']))) reject();
       return true;
     }
     if (!same(except(prior, ['status', 'revocationSha256', 'revocationReference', 'checkpoints']),
@@ -1163,6 +1207,37 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       || row.approvalReference.environmentId !== decision.environmentId
       || row.approvalSha256 !== digest(Buffer.from(canonicalJson(decision), 'utf8'))) reject();
     return { current, state, row, scope };
+  }
+  function runtimeCorrectionFor(row, oldCapability, correctedCapability, evidence) {
+    const original = capabilityState(persistentDecisionCapabilities, oldCapability);
+    const corrected = capabilityState(persistentDecisionCapabilities, correctedCapability);
+    const oldDecision = original.decision, decision = corrected.decision;
+    const scope = corrected.scope, oldScope = original.scope;
+    const runtimeFields = new Set(['reviewedSourceSha', 'reviewedSourceTreeSha', 'publicContractSha256', 'runtimeClosureSha256']);
+    const stableScope = value => Object.fromEntries(Object.entries(value).filter(([key]) => !runtimeFields.has(key)));
+    if (!archivedPersistentDecisionCapabilities.has(oldCapability)
+      || !archivedPersistentDecisionCapabilities.has(correctedCapability)
+      || original.evidencePublicKeySha256 !== corrected.evidencePublicKeySha256
+      || typeof row.approvalReference?.evidence !== 'string'
+      || original.evidenceSha256 !== digest(Buffer.from(row.approvalReference.evidence, 'base64'))
+      || oldDecision.decision !== 'approve' || decision.decision !== 'approve'
+      || oldDecision.reviewer.id !== decision.reviewer.id || oldDecision.dispatcherId !== decision.dispatcherId
+      || oldDecision.environmentId !== decision.environmentId || oldDecision.runId === decision.runId
+      || oldDecision.materialSha256 === decision.materialSha256
+      || scope.reviewedSourceSha === oldScope.reviewedSourceSha
+      || scope.reviewedSourceTreeSha === oldScope.reviewedSourceTreeSha
+      || scope.runtimeClosureSha256 === oldScope.runtimeClosureSha256
+      || canonicalJson(stableScope(oldScope)) !== canonicalJson(stableScope(scope))
+      || !Buffer.isBuffer(evidence) || types.isProxy(evidence) || digest(evidence) !== corrected.evidenceSha256) reject();
+    const migration = row.checkpoints.find(entry => entry.stage === 'migrations');
+    if (!migration || migration.dispatchedAt === null || decision.recordedAt <= migration.dispatchedAt
+      || decision.recordedAt <= oldDecision.recordedAt) reject();
+    return Object.freeze({ materialSha256: decision.materialSha256, reviewedSourceSha: scope.reviewedSourceSha,
+      reviewedSourceTreeSha: scope.reviewedSourceTreeSha, runtimeClosureSha256: scope.runtimeClosureSha256,
+      approvalSha256: digest(Buffer.from(canonicalJson(decision), 'utf8')),
+      approvalReference: ownerDecisionReference(decision, evidence),
+      migrationIntentId: migration.intentId, migrationFence: migration.fence,
+      migrationExpectedPostStateSha256: migration.expectedPostStateSha256 });
   }
   async function readReference(materialInput, predicate) {
     const { releaseId } = computeB2ReleaseMaterialScope(materialInput);
@@ -1297,6 +1372,31 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       const { row } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
       return Object.freeze(row);
     },
+    async readRuntimeCorrectionReference(capability) {
+      const { row } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
+      return row.runtimeCorrection ? Object.freeze(row.runtimeCorrection) : null;
+    },
+    async verifyRuntimeCorrection(oldApproval, correctedApproval) {
+      const { row } = await readApproval(oldApproval, ['OPEN', 'REVOKED', 'COMPLETED']);
+      const correction = row.runtimeCorrection;
+      if (!correction || canonicalJson(runtimeCorrectionFor(row, oldApproval, correctedApproval,
+        Buffer.from(correction.approvalReference.evidence, 'base64'))) !== canonicalJson(correction)) reject();
+      return Object.freeze(correction);
+    },
+    async recordRuntimeCorrection(oldApproval, correctedApproval, evidence) {
+      const { current, state, row } = await readApproval(oldApproval, ['OPEN']);
+      const correction = runtimeCorrectionFor(row, oldApproval, correctedApproval, evidence);
+      if (row.runtimeCorrection) {
+        if (canonicalJson(row.runtimeCorrection) !== canonicalJson(correction)) reject();
+        return Object.freeze(row.runtimeCorrection);
+      }
+      const pending = row.checkpoints.at(-1);
+      if (pending?.stage !== 'migrations' || pending.status !== 'PENDING' || pending.dispatchedAt === null
+        || state.consents.some(item => item.materialSha256 === correction.materialSha256
+          || item.runtimeCorrection?.materialSha256 === correction.materialSha256)) reject();
+      await writeRow(current, state, { ...row, runtimeCorrection: correction });
+      return correction;
+    },
     async admit(capability, input) {
       exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256', 'evidence']);
       const { stage, runId, runAttempt, minimumValidityMs, expectedPostStateSha256, evidence } = input;
@@ -1416,13 +1516,15 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         return retireRevokedReadiness(current, state, previous);
       }
       if (approval && (previous || state.consents.some(row => row.status === 'OPEN'
-        || row.checkpoints.at(-1)?.status === 'PENDING'))) reject();
+        || row.checkpoints.at(-1)?.status === 'PENDING'
+        || row.runtimeCorrection?.materialSha256 === decision.materialSha256))) reject();
       const row = { releaseId: decision.releaseId, materialSha256: decision.materialSha256,
         status: approval ? 'OPEN' : 'REVOKED', reviewerId: decision.reviewer.id,
         approvalSha256: approval ? decisionSha256 : previous?.approvalSha256 ?? null,
         approvalReference: approval ? reference : previous?.approvalReference ?? null,
         revocationSha256: approval ? null : decisionSha256,
-        revocationReference: approval ? null : reference, checkpoints: previous?.checkpoints ?? [] };
+        revocationReference: approval ? null : reference, checkpoints: previous?.checkpoints ?? [],
+        ...(previous?.runtimeCorrection ? { runtimeCorrection: previous.runtimeCorrection } : {}) };
       const recorded = await writeRow(current, state, row);
       if (approval || !hasUnstampedReadiness(recorded)) return recorded;
 

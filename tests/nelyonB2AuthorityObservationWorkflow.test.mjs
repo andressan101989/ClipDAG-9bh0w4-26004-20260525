@@ -111,7 +111,12 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(initialize, /initializeProtectedB2JournalGenesis\(\{ environment: process\.env \}\)/u);
   assert.doesNotMatch(initialize, /SUPABASE_|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|control\.record|executeProtectedB2Persistent|createProtectedB2JournalStore/u);
   assert.match(record, /if:.*inputs\.mode == 'release_v2_record' \}\}/u);
-  assert.doesNotMatch(record, /initializeProtectedB2JournalGenesis|executeProtectedB2Persistent/u);
+  assert.match(record, /RELEASE_V2_RECORD_RUNTIME_CORRECTION/u);
+  assert.match(record, /prepareProtectedB2RuntimeCorrection/u);
+  assert.match(record, /control\.readApprovalReference\(oldInput\)/u);
+  assert.match(record, /control\.recordRuntimeCorrection\(originalApproval, attested, evidence\)/u);
+  assert.match(record, /authenticateArchivedB2PersistentOwnerDecision/u);
+  assert.doesNotMatch(record, /initializeProtectedB2JournalGenesis|executeProtectedB2Persistent|SUPABASE_ACCESS_TOKEN/u);
   assert.doesNotMatch(registrar.slice(0, planBoundary), /SUPABASE_ACCESS_TOKEN/u);
   assert.match(record, /NELYON_RELEASE_OWNER_EVIDENCE_SIGNER:.*secrets\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER/u);
   assert.match(record, /signB2PersistentOwnerDecision\(review, env\.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER\)/u);
@@ -174,6 +179,9 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /environment:\s*production/u);
   assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
   assert.match(closure, /git diff --name-only "\$INPUT_APPROVED_SHA" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);
+  assert.match(closure, /RELEASE_V2_RECORD_RUNTIME_CORRECTION && "\$parent" == "\$INPUT_APPROVED_SHA"/u);
+  assert.match(closure, /release_v2_migrations\|release_v2_functions\|release_v2_postcheck\)/u);
+  assert.match(closure, /git diff --name-only "\$parent" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);
   assert.match(closure, /release_v2_migrations\|release_v2_functions\) export NELYON_SUPABASE_CLI_SHIM/u);
   assert.match(closure, /if: .*release_v2_baseline.*steps\.release-v2-stage\.outputs\.baseline_proposal/u);
   assert.doesNotMatch(closure, /(?:contents|pull-requests):\s*write|\b(?:git push|gh pr merge)\b/u);
