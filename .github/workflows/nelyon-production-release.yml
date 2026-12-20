@@ -136,7 +136,10 @@ jobs:
               [[ "$INPUT_APPROVED_SHA" == e84a10c6502e4b02a599bc70735a2174ac3f2662 \
                 && "$predecessor" == 4ae3bb30b4819ae80b0a4a6c3121e2f0b7ecdb00 \
                 && "$ancestor" == 229126e98e8e9a0f7e1f27807cf8cf41ff1edc07 \
-                && "$(git show -s --format=%P "$ancestor")" == 8fa1efa5f6313a417cae65a9208e199e87d270fe ]]
+                && "$(git show -s --format=%P "$ancestor")" == 8fa1efa5f6313a417cae65a9208e199e87d270fe ]] && return 0
+              [[ "$INPUT_APPROVED_SHA" == e84a10c6502e4b02a599bc70735a2174ac3f2662 \
+                && "$predecessor" == e7b55474cbb9960fb1d9e84939c654b73d903720 \
+                && "$ancestor" == 4ae3bb30b4819ae80b0a4a6c3121e2f0b7ecdb00 ]]
             }
             parent="$(git show -s --format=%P "$GITHUB_SHA")"
             [[ "$parent" =~ ^[0-9a-f]{40}$ ]]
@@ -298,8 +301,28 @@ jobs:
                   decision: 'approve', bytes: Buffer.from(secondEvidence, 'base64'),
                   dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID,
                   publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
-                runtime = await control.recordRuntimeReadbackSuccessor(originalApproval, firstApproval, secondApproval, attested, evidence,
-                  corrected.functionAdoptionSha256);
+                if (corrected.thirdCorrectedMaterial) {
+                  const third = await control.readRuntimeReadbackSuccessorReference(originalApproval);
+                  const thirdMaterial = corrected.thirdCorrectedMaterial;
+                  if (!third || third.reviewedSourceSha !== thirdMaterial.scope.reviewedSourceSha
+                    || third.reviewedSourceTreeSha !== thirdMaterial.scope.reviewedSourceTreeSha
+                    || third.runtimeClosureSha256 !== thirdMaterial.scope.runtimeClosureSha256
+                    || third.materialSha256 !== thirdMaterial.sha256
+                    || third.functionAdoptionSha256 !== corrected.functionAdoptionSha256
+                    || third.approvalReference.environmentId !== reference.environmentId
+                    || typeof third.approvalReference.evidence !== 'string') throw new Error('B2 third runtime differs');
+                  const { evidence: thirdEvidence, ...thirdReview } = third.approvalReference;
+                  const thirdApproval = authenticateArchivedB2PersistentOwnerDecision({
+                    materialInput: scopeInput(thirdMaterial.scope), ...thirdReview,
+                    decision: 'approve', bytes: Buffer.from(thirdEvidence, 'base64'),
+                    dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID,
+                    publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
+                  runtime = await control.recordRuntimeReadbackRepair(originalApproval, firstApproval, secondApproval, thirdApproval, attested, evidence,
+                    corrected.functionAdoptionSha256);
+                } else {
+                  runtime = await control.recordRuntimeReadbackSuccessor(originalApproval, firstApproval, secondApproval, attested, evidence,
+                    corrected.functionAdoptionSha256);
+                }
               } else {
                 runtime = await control.recordRuntimeSuccessor(originalApproval, firstApproval, attested, evidence);
               }

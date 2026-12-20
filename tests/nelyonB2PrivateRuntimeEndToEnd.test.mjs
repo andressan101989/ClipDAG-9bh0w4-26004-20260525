@@ -1802,7 +1802,10 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     let fixtureApproval = approval;
     let firstRuntimeApproval;
     let secondRuntimeApproval;
+    let thirdRuntimeApproval;
     let registerAdoption;
+    let registerRepair;
+    let verifyRepair;
     let reviewRuntime;
     if (exactAdoption) {
       const pair = generateKeyPairSync('ed25519');
@@ -1839,13 +1842,24 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
         return archiveReview(live, input, runId);
       };
       registerAdoption = async () => {
-        const third = await reviewRuntime('9916', 'c', 'd', 'e');
+        thirdRuntimeApproval = await reviewRuntime('9916', 'c', 'd', 'e');
         const reference = await control.recordRuntimeReadbackSuccessor(fixtureApproval,
-          firstRuntimeApproval.capability, secondRuntimeApproval.capability, third.capability,
-          third.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
+          thirdRuntimeApproval.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
         assert.deepEqual(await control.verifyRuntimeReadbackSuccessor(fixtureApproval,
-          firstRuntimeApproval.capability, secondRuntimeApproval.capability, third.capability,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
           B2_AI_HANDOFF_V42_ADOPTION_SHA256), reference);
+        return reference;
+      };
+      registerRepair = async () => {
+        const fourth = await reviewRuntime('9917', 'f', 'f', 'f');
+        const reference = await control.recordRuntimeReadbackRepair(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
+          fourth.capability, fourth.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+        verifyRepair = () => control.verifyRuntimeReadbackRepair(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
+          fourth.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+        assert.deepEqual(await verifyRepair(), reference);
         return reference;
       };
       await control.record(fixtureApproval, original.bytes);
@@ -1931,14 +1945,14 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       };
     }
     return { options, launches, archives, readbacks, migrationLaunches: () => migrationLaunches,
-      revoke: () => control.record(revoke), registerAdoption,
+      revoke: () => control.record(revoke), registerAdoption, registerRepair, verifyRepair: () => verifyRepair(),
       observeVersion42: () => {
         assert.equal(rows.find(row => row.slug === 'ai-handoff')?.version, 41);
         const adoption = B2_AI_HANDOFF_V42_ADOPTION;
         rows = [...rows.filter(row => row.slug !== adoption.name), { slug: adoption.name,
           status: 'ACTIVE', version: adoption.observedVersion, verify_jwt: adoption.verifyJwt,
           ezbr_sha256: adoption.providerPackageSha256, id: adoption.functionId, updated_at: adoption.updatedAt,
-          import_map: adoption.importMap, entrypoint_path: adoption.entrypointPath, source_sha256: adoption.providerSourceSha256 }];
+          import_map: adoption.importMap, entrypoint_path: 'file://' + adoption.entrypointPath, source_sha256: adoption.providerSourceSha256 }];
       },
       consent: () => JSON.parse(head.bytes).consents[0] };
   }
@@ -2221,7 +2235,23 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     } }));
     assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
     assert.deepEqual(ready.launches, ['ai-handoff']);
+    const beforeRepair = ready.consent();
+    await assert.rejects(recover({ readback: async ({ inventoryRow }) => {
+      assert.equal(inventoryRow.entrypoint_path, 'file://' + adoption.entrypointPath);
+      throw new Error('simulated readback failure on provider file URI');
+    } }), /simulated readback failure on provider file URI/u);
+    assert.deepEqual(ready.consent(), beforeRepair);
+    t.mock.timers.tick(1000);
+    const repair = await ready.registerRepair();
+    assert.deepEqual(ready.consent().runtimeReadbackSuccessor, reference);
+    assert.equal(repair.predecessorMaterialSha256, reference.materialSha256);
+    assert.equal(repair.predecessorReviewedSourceSha, reference.reviewedSourceSha);
+    for (const field of ['functionIntentId', 'functionFence', 'functionDispatchedAt',
+      'functionExpectedPostStateSha256', 'functionAdoptionSha256']) assert.equal(repair[field], reference[field]);
+    assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
+    assert.deepEqual(ready.launches, ['ai-handoff']);
     const recovered = await recover();
+    assert.deepEqual(await ready.verifyRepair(), repair);
     assert.equal(recovered.checkpoint.status, 'VERIFIED');
     assert.equal(recovered.checkpoint.intentId, pending.intentId);
     assert.equal(recovered.checkpoint.fence, pending.fence);
@@ -2257,5 +2287,6 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     assert.ok(ready.readbacks.some(row => row.slug === 'ai-handoff' && row.version === 42
       && row.adoption === adoption.evidenceSha256));
     assert.deepEqual(ready.archives.get(key), archived);
+    assert.deepEqual(await ready.verifyRepair(), repair);
   });
 });

@@ -15,6 +15,7 @@ import {
   verifyB2FunctionDeploymentProof,
   B2_AI_HANDOFF_V42_ADOPTION_SHA256,
   verifyB2AiHandoffV42Adoption,
+  matchesB2AiHandoffV42Entrypoint,
 } from './nelyon-b2-function-deployment-proof.mjs';
 import { promisify, types } from 'node:util';
 import { brotliCompress, constants as zlibConstants } from 'node:zlib';
@@ -6841,7 +6842,7 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     const updatedAt = Number.isSafeInteger(timestamp) && timestamp >= 0 && timestamp <= 8_640_000_000_000_000
       ? new Date(timestamp).toISOString() : timestamp;
     if (row.id !== adopted.functionId || updatedAt !== adopted.updatedAt
-      || ((detail || Object.hasOwn(row, 'entrypoint_path')) && row.entrypoint_path !== adopted.entrypointPath)
+      || ((detail || Object.hasOwn(row, 'entrypoint_path')) && !matchesB2AiHandoffV42Entrypoint(row.entrypoint_path, adopted))
       || ((detail || Object.hasOwn(row, 'source_sha256')) && row.source_sha256 !== adopted.providerSourceSha256)
       || ((detail || Object.hasOwn(row, 'import_map')) && row.import_map !== adopted.importMap)
       || (row.import_map_path ?? null) !== null) reject();

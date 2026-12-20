@@ -7169,6 +7169,31 @@ test('Exact ai-handoff v42 adoption verifies the reviewed source and all provide
       inspectArchive: () => { reads += 1; } }), error => error === marker);
     assert.equal(reads, 2);
   });
+  await t.test('the observed list file URI and detail raw path resolve only to the exact pinned entrypoint', async () => {
+    const uri = 'file://' + adoption.entrypointPath;
+    let reads = 0;
+    const inspectArchive = () => { reads += 1; };
+    await assert.rejects(read({ inventory: { ...row, entrypoint_path: uri }, detail: row, inspectArchive }),
+      error => error === marker);
+    await assert.rejects(read({ inventory: row, detail: { ...row, entrypoint_path: uri }, inspectArchive }),
+      error => error === marker);
+    for (const altered of [
+      'file:' + adoption.entrypointPath, 'file:///' + adoption.entrypointPath,
+      'file://localhost' + adoption.entrypointPath, 'FILE://' + adoption.entrypointPath,
+      uri + '/', uri + '?x=1', uri + '#fragment', uri + ' ',
+      uri.replace('/source/', '/source/../source/'), uri.replace('/source/', '/%73ource/'),
+      uri.replace('/source/', '//source/'), uri.replace('_42/', '_41/'),
+      adoption.entrypointPath.replace('/source/', '/source/../source/'),
+    ]) {
+      await assert.rejects(read({ inventory: { ...row, entrypoint_path: altered }, detail: row, inspectArchive }),
+        { code: 'INVALID_EDGE_SOURCE' });
+      await assert.rejects(read({ inventory: row, detail: { ...row, entrypoint_path: altered }, inspectArchive }),
+        { code: 'INVALID_EDGE_SOURCE' });
+    }
+    await assert.rejects(read({ meta: { ...metadata, deno2_entrypoint_path: uri }, inspectArchive }),
+      { code: 'INVALID_EDGE_SOURCE' });
+    assert.equal(reads, 2);
+  });
   await t.test('ordinary version checking and changed authorization or reviewed source cannot enter the adoption path', async () => {
     const changedFiles = scope.source_files.map((file, index) => index === 0 ? { ...file, sha256: 'f'.repeat(64) } : file);
     const changedScope = { ...scope, source_files: changedFiles };
@@ -7225,7 +7250,8 @@ test('Exact ai-handoff v42 adoption verifies the reviewed source and all provide
     divergent.write('EZBR');
     assert.notEqual(sha256(divergent), adoption.providerPackageSha256);
     let reads = 0;
-    await assert.rejects(read({ archive: divergent, inspectArchive: () => { reads += 1; } }),
+    await assert.rejects(read({ archive: divergent, inventory: { ...row, entrypoint_path: 'file://' + adoption.entrypointPath },
+      detail: row, inspectArchive: () => { reads += 1; } }),
       { code: 'INVALID_EDGE_SOURCE' });
     assert.equal(reads, 1);
   });
