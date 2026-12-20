@@ -29,7 +29,8 @@ import { createHermeticMigrationWorkspace, readApprovedMigrationFiles, resolveIn
 import { createB2Executor, createB2HttpAdapter, runB2HermeticConnection, runB2ProtectedDryRun,
   planB2FunctionStage, prepareB2FunctionLaunch, reconcileB2FunctionStage, runB2ProtectedFunctions,
   runB2ProtectedMigration } from './nelyon-b2-explicit-connection.mjs';
-import { canonicalB2FunctionDeploymentProof } from './nelyon-b2-function-deployment-proof.mjs';
+import { canonicalB2FunctionDeploymentProof, B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256,
+  verifyB2AiHandoffV42Adoption } from './nelyon-b2-function-deployment-proof.mjs';
 import { B2_AUTHORITY_CATALOG_RECORD_COUNT_V2, B2_AUTHORITY_DATABASE_RECORD_COUNT_V2 } from './nelyon-b2-authority-preparation.mjs';
 import {
   readTrustedB2HistoricalDescriptorBytes,
@@ -1652,7 +1653,9 @@ export async function executeB2PersistentMigrationsCheckpoint({ material, store,
   return Object.freeze({ releaseId, checkpoint });
 }
 
-async function readB2PersistentFunctionChain({ material, release, archive, verifyPrerequisites, readRows, readback }) {
+async function readB2PersistentFunctionChain({ material, release, archive, verifyPrerequisites, readRows, readback, adoption }) {
+  if (release.runtimeReadbackSuccessor?.functionAdoptionSha256 !== (adoption ? B2_AI_HANDOFF_V42_ADOPTION_SHA256 : undefined)) throw new Error('blocked');
+  if (adoption) verifyB2AiHandoffV42Adoption(adoption);
   const authority = release.checkpoints.find(item => item.stage === 'authority' && item.status === 'VERIFIED');
   const migrations = release.checkpoints.find(item => item.stage === 'migrations' && item.status === 'VERIFIED');
   if (!authority || !migrations) throw new Error('blocked');
@@ -1678,31 +1681,40 @@ async function readB2PersistentFunctionChain({ material, release, archive, verif
     }));
     const checkpoint = release.checkpoints.find(item => item.stage === stage);
     if (checkpoint && checkpoint.expectedPostStateSha256 !== expected) throw new Error('blocked');
+    const stageAdoption = adoption?.name === plan.name ? adoption : undefined;
+    if (stageAdoption && (plan.expectedVersion !== stageAdoption.plannedVersion
+      || !checkpoint?.dispatchedAt)) throw new Error('blocked');
+    const adoptionReceipt = stageAdoption ? { plannedVersion: stageAdoption.plannedVersion,
+      observedVersion: stageAdoption.observedVersion, adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256,
+      evidenceSha256: stageAdoption.evidenceSha256 } : {};
     if (checkpoint?.status !== 'VERIFIED') {
-      selected = { stage, plan, expected, checkpoint, contract };
+      selected = { stage, plan, expected, checkpoint, contract, adoption: stageAdoption };
       break;
     }
     const archived = await readB2ReadinessCheckpoint(archive, material, receiptKind(stage), checkpoint.providerReceiptSha256);
     const { after } = archived.receipt ?? {};
     if (!after || !same(archived, { intentId: checkpoint.intentId, fence: checkpoint.fence,
       expectedPostStateSha256: expected, receipt: { name: plan.name, before: plan.before, after,
-        sourceSha256: plan.sourceSha256, configSha256: plan.configSha256 } })
-      || !same(after, { slug: plan.name, status: 'ACTIVE', version: plan.expectedVersion, verify_jwt: plan.verifyJwt,
+        sourceSha256: plan.sourceSha256, configSha256: plan.configSha256, ...adoptionReceipt } })
+      || !same(after, { slug: plan.name, status: 'ACTIVE', version: stageAdoption?.observedVersion ?? plan.expectedVersion, verify_jwt: plan.verifyJwt,
         ezbr_sha256: after.ezbr_sha256 })
+      || (stageAdoption && after.ezbr_sha256 !== stageAdoption.providerPackageSha256)
       || !/^[0-9a-f]{64}$/u.test(after.ezbr_sha256 ?? '') || after.ezbr_sha256 === plan.before?.ezbr_sha256) throw new Error('blocked');
-    prior.push({ contract, after });
+    prior.push({ contract, after, adoption: stageAdoption });
     inventory = [...inventory.filter(row => row.slug !== plan.name), after];
     previousReceipt = checkpoint.providerReceiptSha256;
   }
   async function verifyPriorFunctions() {
     const live = await readRows();
     if (!Array.isArray(live)) throw new Error('blocked');
-    for (const { contract, after } of prior) {
+    for (const { contract, after, adoption: priorAdoption } of prior) {
       const matching = live.filter(row => row?.slug === after.slug);
       if (matching.length !== 1) throw new Error('blocked');
-      const observed = await readback({ contract, inventoryRow: matching[0], expectedVersion: after.version });
+      const observed = await readback({ contract, inventoryRow: matching[0], expectedVersion: after.version,
+        ...(priorAdoption ? { adoption: priorAdoption } : {}) });
       if (!same(observed, { name: after.slug, version: after.version, verifyJwt: after.verify_jwt,
-        sourceSha256: contract.source_sha256, providerPackageSha256: after.ezbr_sha256 })) throw new Error('blocked');
+        sourceSha256: contract.source_sha256, providerPackageSha256: after.ezbr_sha256,
+        ...(priorAdoption ? { adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256, evidenceSha256: priorAdoption.evidenceSha256 } : {}) })) throw new Error('blocked');
     }
   }
   const prerequisites = { authority: approved, authoritySha256: authority.expectedPostStateSha256, migrations };
@@ -1726,7 +1738,7 @@ async function verifyB2PersistentRun(material, execution, verifyExecution) {
 /** Deploy or reconcile exactly the next approved Edge function. Each verified
  * checkpoint pins the actual provider receipt independently of its expected plan. */
 export async function executeB2PersistentFunctionCheckpoint({ material, store, archive, approval, execution,
-  renewal, verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch }) {
+  renewal, verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch, adoption }) {
   if ([verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch]
     .some(callback => typeof callback !== 'function' || types.isProxy(callback))) throw new Error('blocked');
   const { releaseId } = material;
@@ -1735,13 +1747,14 @@ export async function executeB2PersistentFunctionCheckpoint({ material, store, a
   const release = await readControl.readReleaseProgress(approval);
   if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256) throw new Error('blocked');
   const { selected, authority, authoritySha256, migrations } = await readB2PersistentFunctionChain({
-    material, release, archive, verifyPrerequisites, readRows, readback,
+    material, release, archive, verifyPrerequisites, readRows, readback, adoption,
   });
   if (!selected) return Object.freeze({ releaseId, complete: true, checkpoint: null });
   const prerequisites = { authority, authoritySha256, migrations };
   const receiptKind = stage => `${stage}:provider-receipt`;
-  const { stage, plan, expected, checkpoint, contract } = selected;
-  const inspect = () => reconcileB2FunctionStage({ plan, readRows, readback: target => readback({ contract, ...target }) });
+  const { stage, plan, expected, checkpoint, contract, adoption: stageAdoption } = selected;
+  const inspect = () => reconcileB2FunctionStage({ plan, readRows, readback: target => readback({ contract, ...target }),
+    ...(stageAdoption ? { adoption: stageAdoption } : {}) });
   const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
     if (intent.stage !== stage || intent.releaseId !== releaseId || intent.expectedPostStateSha256 !== expected) throw new Error('blocked');
     const observed = await inspect();
@@ -1818,7 +1831,7 @@ async function readB2TerminalReceipt({ archive, material, checkpoint, expected, 
  * Observations may be repeated. A pending read never authorizes another effect. */
 export async function executeB2PersistentTerminalCheckpoint({ stage, material, store, archive, approval, execution,
   renewal, verifyExecution, verifyPrerequisites, readRows, readback, observe,
-  preview = false, requireDispatched = false, readOnlyBaseline = false, prepareBaselineMerge, runtimeAnchorSha }) {
+  preview = false, requireDispatched = false, readOnlyBaseline = false, prepareBaselineMerge, runtimeAnchorSha, adoption }) {
   if (!Object.hasOwn(B2_TERMINAL_RESULTS, stage)
     || ((preview || readOnlyBaseline || prepareBaselineMerge !== undefined) && stage !== 'baseline')
     || (readOnlyBaseline && !requireDispatched)
@@ -1836,7 +1849,7 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
   const release = await readControl.readReleaseProgress(approval);
   if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256
     || sha256Hex(canonicalJson(material.manifest)) !== scope.manifestSha256) throw new Error('blocked');
-  const chain = await readB2PersistentFunctionChain({ material, release, archive, verifyPrerequisites, readRows, readback });
+  const chain = await readB2PersistentFunctionChain({ material, release, archive, verifyPrerequisites, readRows, readback, adoption });
   if (chain.selected) throw new Error('blocked');
   const checkpoints = material.manifest.functions.map(item =>
     release.checkpoints.find(checkpoint => checkpoint.stage === `function:${item.name}`));
@@ -2064,12 +2077,19 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     || approvedSha === correctionSha) throw new Error('blocked');
   const revisions = [];
   let ancestor = correctionSha;
-  while (ancestor !== approvedSha && revisions.length < 3) {
+  while (ancestor !== approvedSha && revisions.length < 4) {
     revisions.unshift(ancestor);
     ancestor = git('show', '-s', '--format=%P', ancestor);
     if (!shaPattern.test(ancestor)) throw new Error('blocked');
   }
   if (ancestor !== approvedSha) throw new Error('blocked');
+  // This is the only authorized extension of the three-link recovery boundary.
+  // PR 195 was integrated but never registered. Preserve both registered reviews.
+  const adoption = revisions.length === 4 ? B2_AI_HANDOFF_V42_ADOPTION : undefined;
+  if (adoption && (approvedSha !== 'e84a10c6502e4b02a599bc70735a2174ac3f2662'
+    || revisions[0] !== '8fa1efa5f6313a417cae65a9208e199e87d270fe'
+    || revisions[1] !== '229126e98e8e9a0f7e1f27807cf8cf41ff1edc07'
+    || revisions[2] !== '4ae3bb30b4819ae80b0a4a6c3121e2f0b7ecdb00')) throw new Error('blocked');
   const allowed = new Set([
     '.github/workflows/nelyon-production-release.yml',
     'scripts/nelyon-private-authority-cli.mjs',
@@ -2120,7 +2140,13 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
       if (changes[index] !== 'M' || !allowedPaths.has(changes[index + 1])) throw new Error('blocked');
     }
   }
-  const allowedLinks = [allowed, successorAllowed, readbackAllowed];
+  const adoptionAllowed = new Set([...readbackAllowed,
+    'scripts/nelyon-b2-explicit-connection.mjs',
+    'scripts/nelyon-b2-function-deployment-proof.mjs',
+    'tests/nelyonB2ExplicitConnection.test.mjs',
+    'tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs',
+  ]);
+  const allowedLinks = [allowed, successorAllowed, readbackAllowed, adoptionAllowed];
   const lineage = [approvedSha, ...revisions];
   for (const [index, revision] of revisions.entries()) verifyChangedPaths(lineage[index], revision, allowedLinks[index]);
   const prepare = source => prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: source,
@@ -2140,7 +2166,8 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
   if (new Set(materialLineage.map(item => item.scope.runtimeClosureSha256)).size !== materialLineage.length) throw new Error('blocked');
   return Object.freeze({ material,
     ...(reviewedMaterials.length >= 2 ? { firstCorrectedMaterial: reviewedMaterials[0] } : {}),
-    ...(reviewedMaterials.length === 3 ? { secondCorrectedMaterial: reviewedMaterials[1] } : {}),
+    ...(reviewedMaterials.length >= 3 ? { secondCorrectedMaterial: reviewedMaterials[1] } : {}),
+    ...(adoption ? { adoption, functionAdoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256 } : {}),
     correctedMaterial });
 }
 
@@ -2276,7 +2303,8 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
       await control.verifyRuntimeSuccessor(approval, firstApproval, successorApproval);
       if (correction.secondCorrectedMaterial) {
         const readbackApproval = authenticateTechnicalReview(correction.correctedMaterial, readbackSuccessorReference);
-        await control.verifyRuntimeReadbackSuccessor(approval, firstApproval, successorApproval, readbackApproval);
+        await control.verifyRuntimeReadbackSuccessor(approval, firstApproval, successorApproval, readbackApproval,
+          correction.functionAdoptionSha256);
       } else if (readbackSuccessorReference !== null) throw new Error('blocked');
     } else if (successorReference !== null || readbackSuccessorReference !== null) throw new Error('blocked');
   } else if (correctionReference !== null || successorReference !== null || readbackSuccessorReference !== null) throw new Error('blocked');
@@ -2352,6 +2380,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     };
     const stages = {
       ...options,
+      ...(correction?.adoption ? { adoption: correction.adoption } : {}),
       verifyExecution: async () => (await inspectGatePolicy()).verifiedRun,
       verifyPrerequisites: async ({ authority, authoritySha256, migrations }) => {
         const { migrationPrestate: predecessor, successorCatalog } = authority;

@@ -13,6 +13,8 @@ import { B2_AUTHORITY_FUNCTION_SCOPE_V2, B2_AUTHORITY_RELATION_SCOPE_V2,
 import {
   b2FunctionManifestSha256,
   verifyB2FunctionDeploymentProof,
+  B2_AI_HANDOFF_V42_ADOPTION_SHA256,
+  verifyB2AiHandoffV42Adoption,
 } from './nelyon-b2-function-deployment-proof.mjs';
 import { promisify, types } from 'node:util';
 import { brotliCompress, constants as zlibConstants } from 'node:zlib';
@@ -6805,7 +6807,7 @@ async function edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) {
 
 /** Read a candidate recovery effect without invoking a function or returning its source. */
 export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow,
-  projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive }) {
+  projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive, adoption }) {
   const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function readback differs from the reviewed deployment');
   const { name, entrypoint, import_map, source_files, source_sha256, verify_jwt } = contract;
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function'
@@ -6818,6 +6820,33 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
   const inventory = normalizeFunctions([inventoryRow]).items[0];
   if (inventory.slug !== name || inventory.verify_jwt !== verify_jwt
     || (expectedVersion !== undefined && inventory.version !== expectedVersion)) reject();
+  const expected = new Map(source_files.map(file => [file.path, file.sha256]));
+  if (expected.size !== source_files.length || !expected.has(entrypoint)
+    || (import_map !== null && !expected.has(import_map))) reject();
+  let adopted;
+  let adoptedFiles;
+  if (adoption !== undefined) {
+    try { adopted = verifyB2AiHandoffV42Adoption(adoption); } catch { reject(); }
+    adoptedFiles = new Map(adopted.files.map(file => [file.name, file]));
+    if (adopted.projectRef !== projectRef || adopted.name !== name
+      || adopted.observedVersion !== expectedVersion || adopted.verifyJwt !== verify_jwt
+      || adopted.importMap !== (import_map !== null) || inventory.ezbr_sha256 !== adopted.providerPackageSha256
+      || adoptedFiles.size !== expected.size || adopted.files.length !== expected.size
+      || new Set(adopted.files.map(file => file.path)).size !== expected.size
+      || adoptedFiles.get(adopted.bodyEntrypointPath)?.path !== entrypoint
+      || adopted.files.some(file => expected.get(file.path) !== file.sha256)) reject();
+  }
+  function checkAdoptionMetadata(row, detail) {
+    const timestamp = row.updated_at;
+    const updatedAt = Number.isSafeInteger(timestamp) && timestamp >= 0 && timestamp <= 8_640_000_000_000_000
+      ? new Date(timestamp).toISOString() : timestamp;
+    if (row.id !== adopted.functionId || updatedAt !== adopted.updatedAt
+      || ((detail || Object.hasOwn(row, 'entrypoint_path')) && row.entrypoint_path !== adopted.entrypointPath)
+      || ((detail || Object.hasOwn(row, 'source_sha256')) && row.source_sha256 !== adopted.providerSourceSha256)
+      || ((detail || Object.hasOwn(row, 'import_map')) && row.import_map !== adopted.importMap)
+      || (row.import_map_path ?? null) !== null) reject();
+  }
+  if (adopted) checkAdoptionMetadata(inventoryRow, false);
   const path = `/v1/projects/${projectRef}/functions/${name}`;
   const read = (suffix, edgeSource = false) => fixedRequest({ fetchImpl, token, path: `${path}${suffix}`,
     label: 'Edge function readback', expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS, edgeSource, sensitive: true });
@@ -6842,7 +6871,8 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
         || path.split('/').some(segment => segment === '.' || segment === '..')) reject();
       return path;
     }
-    if (sourcePath(row.entrypoint_path) !== entrypoint || row.import_map !== (import_map !== null)
+    if (adopted) checkAdoptionMetadata(row, true);
+    else if (sourcePath(row.entrypoint_path) !== entrypoint || row.import_map !== (import_map !== null)
       || (import_map === null ? (row.import_map_path ?? null) !== null : sourcePath(row.import_map_path) !== import_map)) reject();
     return { id: row.id, deploymentId, sourcePath };
   }
@@ -6856,29 +6886,32 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     if (relative.startsWith('functions/') || relative.startsWith('supabase/')) reject();
     return before.sourcePath(`supabase/functions/${relative}`);
   }
-  const expected = new Map(source_files.map(file => [file.path, file.sha256]));
-  if (expected.size !== source_files.length || !expected.has(entrypoint)
-    || (import_map !== null && !expected.has(import_map))) reject();
   const form = (await read('/body', true)).body;
   const metadata = form.getAll('metadata');
+  if (adopted && metadata.length !== 1) reject();
   let deno2;
   if (metadata.length > 0) {
     if (metadata.length !== 1 || typeof metadata[0] !== 'string' || metadata[0].length > 4096) reject();
     try { deno2 = JSON.parse(metadata[0]); } catch { reject(); }
     exactKeys(deno2, ['deployment_id', 'original_size', 'compressed_size', 'module_count',
       'deno2_entrypoint_path'], 'INVALID_EDGE_SOURCE');
-    if (deno2.deployment_id !== before.deploymentId
-      || deno2SourcePath(deno2.deno2_entrypoint_path) !== entrypoint
-      || [deno2.original_size, deno2.compressed_size, deno2.module_count]
-        .some(size => !Number.isSafeInteger(size) || size < 1)) reject();
+    if (deno2.deployment_id !== before.deploymentId || [deno2.original_size, deno2.compressed_size, deno2.module_count]
+      .some(size => !Number.isSafeInteger(size) || size < 1)) reject();
+    if (adopted) {
+      if (deno2.deno2_entrypoint_path !== adopted.bodyEntrypointPath
+        || deno2.original_size !== adopted.originalSize || deno2.compressed_size !== adopted.compressedSize
+        || deno2.module_count !== adopted.moduleCount) reject();
+    } else if (deno2SourcePath(deno2.deno2_entrypoint_path) !== entrypoint) reject();
   }
   for (const [field, file] of form) {
     if (field === 'metadata') continue;
     if (!(file instanceof File) || (deno2 && field !== 'file')) reject();
-    const path = deno2 ? deno2SourcePath(file.name) : before.sourcePath(file.name, true);
+    const pinned = adoptedFiles?.get(file.name);
+    if (adopted && !pinned) reject();
+    const path = pinned ? pinned.path : deno2 ? deno2SourcePath(file.name) : before.sourcePath(file.name, true);
     const bytes = new Uint8Array(await file.arrayBuffer());
     try {
-      if (expected.get(path) !== sha256(bytes)) reject();
+      if ((pinned && bytes.byteLength !== pinned.size) || expected.get(path) !== sha256(bytes)) reject();
       expected.delete(path);
     } finally {
       bytes.fill(0);
@@ -6902,7 +6935,8 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
   }
   if (checkedMetadata((await read('')).body).id !== before.id) reject();
   return Object.freeze({ name, version: inventory.version, verifyJwt: verify_jwt, sourceSha256: source_sha256,
-    providerPackageSha256: inventory.ezbr_sha256 });
+    providerPackageSha256: inventory.ezbr_sha256,
+    ...(adopted ? { adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256, evidenceSha256: adopted.evidenceSha256 } : {}) });
 }
 
 function singleSnapshot(body, validator, label) {

@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer';
 import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
+import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
 import { createProtectedB2JournalStore } from '../scripts/nelyon-private-authority-cli.mjs';
 import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
 import { createLockedB2JournalTransport } from './fixtures/nelyonB2LockedJournalTransport.mjs';
@@ -237,6 +238,34 @@ test('a verified migration permits one append-only authenticated runtime success
   blocked(all, advance(all, value => { value.runtimeReadbackSuccessor.reviewedSourceSha = 'f'.repeat(40); }));
   const allRevoked = revoke(all);
   blocked(allRevoked, state(allRevoked.revision + 1, [...allRevoked.consents, row('4')]));
+
+  const adoption = advance(dispatchedEdge, release => {
+    release.runtimeReadbackSuccessor = { ...readback, functionAdoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256 };
+  });
+  assert.equal(check(dispatchedEdge, adoption), true);
+  assert.equal(check(adoption, verifyEdge(adoption)), true);
+  assert.equal(check(adoption, revoke(adoption)), true);
+  for (const invalid of ['0'.repeat(64), null, undefined]) {
+    blocked(dispatchedEdge, advance(dispatchedEdge, release => {
+      release.runtimeReadbackSuccessor = { ...readback, functionAdoptionSha256: invalid };
+    }));
+  }
+  let coerced = false;
+  blocked(dispatchedEdge, advance(dispatchedEdge, release => {
+    release.runtimeReadbackSuccessor = { ...readback, functionAdoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256,
+      functionDispatchedAt: { [Symbol.toPrimitive]() { coerced = true; return edge.dispatchedAt; } } };
+  }));
+  assert.equal(coerced, false);
+  blocked(adoption, advance(adoption, release => { delete release.runtimeReadbackSuccessor.functionAdoptionSha256; }));
+  blocked(all, advance(all, release => {
+    release.runtimeReadbackSuccessor.functionAdoptionSha256 = B2_AI_HANDOFF_V42_ADOPTION_SHA256;
+  }));
+  const lateDispatch = clone(dispatchedEdge);
+  lateDispatch.consents[0].checkpoints.at(-1).dispatchedAt = B2_AI_HANDOFF_V42_ADOPTION.updatedAt;
+  blocked(lateDispatch, advance(lateDispatch, release => {
+    release.runtimeReadbackSuccessor = { ...readback, functionDispatchedAt: B2_AI_HANDOFF_V42_ADOPTION.updatedAt,
+      functionAdoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256 };
+  }));
 });
 
 test('completion is permitted only by verifying the final dispatched checkpoint', () => {

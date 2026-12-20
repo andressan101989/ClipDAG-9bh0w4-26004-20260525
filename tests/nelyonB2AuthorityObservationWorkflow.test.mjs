@@ -118,7 +118,7 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(record, /control\.readRuntimeCorrectionReference\(originalApproval\)/u);
   assert.match(record, /control\.recordRuntimeSuccessor\(originalApproval, firstApproval, attested, evidence\)/u);
   assert.match(record, /control\.readRuntimeSuccessorReference\(originalApproval\)/u);
-  assert.match(record, /control\.recordRuntimeReadbackSuccessor\(originalApproval, firstApproval, secondApproval, attested, evidence\)/u);
+  assert.match(record, /control\.recordRuntimeReadbackSuccessor\(originalApproval, firstApproval, secondApproval, attested, evidence,\s*corrected\.functionAdoptionSha256\)/u);
   assert.match(record, /second\.materialSha256 !== secondMaterial\.sha256/u);
   assert.match(record, /prior\.materialSha256 !== firstMaterial\.sha256/u);
   assert.match(record, /authenticateArchivedB2PersistentOwnerDecision/u);

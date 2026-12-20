@@ -2,7 +2,7 @@ import { syntheticVaultEdgeParity } from './fixtures/nelyonB2SyntheticVaultEdgeP
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -26,6 +26,8 @@ import {
   createTrustedB2ReviewedTree,
 } from '../scripts/nelyon-b2-source-parity.mjs';
 import {
+  B2_AI_HANDOFF_V42_ADOPTION,
+  B2_AI_HANDOFF_V42_ADOPTION_SHA256,
   b2FunctionManifestSha256,
   canonicalB2FunctionDeploymentProof,
   createB2FunctionDeploymentAttempt,
@@ -35,6 +37,8 @@ import {
 import * as privateCli from '../scripts/nelyon-private-authority-cli.mjs';
 import {
   B2_AUTHORITY_INTEGRATION_BASE_SHA,
+  authenticateArchivedB2PersistentOwnerDecision,
+  signB2PersistentOwnerDecision,
   computeB2ReleaseMaterialScope,
   createB2AuthorityIssuanceGithubObserver,
   createB2ReleaseConsentControl,
@@ -1733,7 +1737,7 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
   const approval = await authenticate('9912', 'approve');
   const revoke = await authenticate('9913', 'revoke');
   const baselineRows = functions.filter(({ name }) => name !== scheduler).map(({ name, verify_jwt }) => ({
-    slug: name, version: 4, verify_jwt, status: 'ACTIVE', ezbr_sha256: sha256('before:' + name),
+    slug: name, version: name === 'ai-handoff' ? 40 : 4, verify_jwt, status: 'ACTIVE', ezbr_sha256: sha256('before:' + name),
   }));
   for (let index = 0; index < 27; index++) {
     const slug = 'fixture-collateral-' + index;
@@ -1748,10 +1752,12 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
   })) });
   const catalogSha256 = sha256(canonicalJson(successorCatalog.records.filter(({ kind }) => kind !== 'function_inventory')));
   const execute = privateCli.executeB2PersistentFunctionCheckpoint;
-  async function fixture({ migrate = true, loseAck = false, unresolved = false } = {}) {
+  async function fixture({ migrate = true, loseAck = false, unresolved = false, exactAdoption = false } = {}) {
     let rows = structuredClone(baselineRows);
     let revision = 0;
     let applied = false;
+    let migrationLaunches = 0;
+    const readbacks = [];
     const launches = [];
     const archives = new Map();
     const genesis = Buffer.from(canonicalJson({ schemaVersion: 2, revision: 0, consents: [] }));
@@ -1793,8 +1799,60 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       },
     });
     const control = createB2ReleaseConsentControl(store);
-    await control.record(approval);
-    const common = { material, store, archive, approval, renewal };
+    let fixtureApproval = approval;
+    let firstRuntimeApproval;
+    let secondRuntimeApproval;
+    let registerAdoption;
+    let reviewRuntime;
+    if (exactAdoption) {
+      const pair = generateKeyPairSync('ed25519');
+      const signingKey = pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+      const publicKeyDerBase64 = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+      const archiveReview = (live, input, runId) => {
+        const bytes = signB2PersistentOwnerDecision(live, signingKey);
+        const capability = authenticateArchivedB2PersistentOwnerDecision({ materialInput: input, bytes, runId,
+          decision: 'approve', environmentId: String(environment.id), dispatcherId, publicKeyDerBase64 });
+        return { bytes, capability };
+      };
+      const original = archiveReview(approval, materialInput, '9912');
+      fixtureApproval = original.capability;
+      reviewRuntime = async (runId, source, tree, digest) => {
+        const input = { ...materialInput, reviewedSourceSha: source.repeat(40), reviewedSourceTreeSha: tree.repeat(40),
+          publicContractSha256: sha256('contract:' + digest), runtimeClosureSha256: digest.repeat(64) };
+        const identity = computeB2ReleaseMaterialScope(input);
+        const completed = { status: 'completed', conclusion: 'success', head_sha: input.reviewedSourceSha, run_attempt: 1 };
+        const route = '/actions/runs/' + runId;
+        reviewResponses.set(route, { ...completed, id: Number(runId), event: 'workflow_dispatch', head_branch: 'main',
+          path: workflowPath, repository: { full_name: repo }, actor: { id: Number(dispatcherId) },
+          triggering_actor: { id: Number(dispatcherId) }, display_title: 'Nelyon B2 consent | approve | ' + identity.releaseId,
+          updated_at: new Date().toISOString() });
+        reviewResponses.set('/git/commits/' + input.reviewedSourceSha, {
+          sha: input.reviewedSourceSha, tree: { sha: input.reviewedSourceTreeSha },
+        });
+        reviewResponses.set(route + '/attempts/1/jobs', { total_count: 1, jobs: [
+          { ...completed, id: 9920, run_id: Number(runId), name: 'Record persistent B2 owner consent' },
+        ] });
+        reviewResponses.set(route + '/approvals', [{ user: reviewer, state: 'approved', environments: [environment],
+          comment: 'NELYON_RELEASE_V2_APPROVE ' + identity.releaseId }]);
+        const live = await observer.authenticatePersistentOwnerDecision({ materialInput: input,
+          runId, environmentId: String(environment.id), decision: 'approve', dispatcherId });
+        return archiveReview(live, input, runId);
+      };
+      registerAdoption = async () => {
+        const third = await reviewRuntime('9916', 'c', 'd', 'e');
+        const reference = await control.recordRuntimeReadbackSuccessor(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, third.capability,
+          third.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+        assert.deepEqual(await control.verifyRuntimeReadbackSuccessor(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, third.capability,
+          B2_AI_HANDOFF_V42_ADOPTION_SHA256), reference);
+        return reference;
+      };
+      await control.record(fixtureApproval, original.bytes);
+    } else {
+      await control.record(approval);
+    }
+    const common = { material, store, archive, approval: fixtureApproval, renewal };
     const prepare = { ...common, execution: { runId: '9930', runAttempt: 1 } };
     await privateCli.executeB2PersistentPlanCheckpoint({ ...prepare, capturePlan: async () => ({
       remote_migration_inventory_sha256: migrationPrestate.ledgerSha256,
@@ -1808,13 +1866,32 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       migrationPrestate, successorCatalog, functionPrestate,
     }) });
     if (migrate) {
-      await privateCli.executeB2PersistentMigrationsCheckpoint({ ...prepare,
-        verifyExecution: async () => ({ ...prepare.execution, releaseId }),
+      const migrationOptions = runId => ({ ...prepare, execution: { runId, runAttempt: 1 },
+        verifyExecution: async () => ({ runId, runAttempt: 1, releaseId }),
         captureProgress: async () => applied ? { state: 'VERIFIED', ledgerSha256: '9'.repeat(64),
           cron: migrationPrestate.cron, catalog: { count: 115, sha256: catalogSha256 } }
           : { state: 'UNCHANGED', ledgerSha256: migrationPrestate.ledgerSha256, cron: migrationPrestate.cron },
-        applyMigration: async ({ dispatchApply }) => dispatchApply(() => () => { applied = true; }, { minimumValidityMs: 125_000 }),
+        applyMigration: async ({ dispatchApply }) => dispatchApply(() => () => {
+          migrationLaunches++;
+          applied = true;
+          if (exactAdoption) throw new Error('lost migration acknowledgement');
+        }, { minimumValidityMs: 125_000 }),
       });
+      if (exactAdoption) {
+        await assert.rejects(privateCli.executeB2PersistentMigrationsCheckpoint(migrationOptions('9930')), /lost migration acknowledgement/u);
+        t.mock.timers.tick(1000);
+        firstRuntimeApproval = await reviewRuntime('9914', '8', '9', 'a');
+        await control.recordRuntimeCorrection(fixtureApproval, firstRuntimeApproval.capability, firstRuntimeApproval.bytes);
+        t.mock.timers.tick(1000);
+        await privateCli.executeB2PersistentMigrationsCheckpoint({ ...migrationOptions('9937'),
+          applyMigration: () => assert.fail('the applied migration must never replay') });
+        t.mock.timers.tick(1000);
+        secondRuntimeApproval = await reviewRuntime('9915', 'a', 'b', 'c');
+        await control.recordRuntimeSuccessor(fixtureApproval, firstRuntimeApproval.capability,
+          secondRuntimeApproval.capability, secondRuntimeApproval.bytes);
+      } else {
+        await privateCli.executeB2PersistentMigrationsCheckpoint(migrationOptions('9930'));
+      }
     }
     function options(runId = '9931') {
       const execution = { runId, runAttempt: 1 };
@@ -1828,11 +1905,14 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
           assert.deepEqual(contract, functions.find(item => item.name === contract.name));
         },
         readRows: async () => structuredClone(rows),
-        readback: async ({ inventoryRow, expectedVersion }) => {
+        readback: async ({ inventoryRow, expectedVersion, adoption }) => {
           assert.equal(inventoryRow.version, expectedVersion);
+          readbacks.push({ slug: inventoryRow.slug, version: expectedVersion, adoption: adoption?.evidenceSha256 });
           const contract = functions.find(item => item.name === inventoryRow.slug);
           return { name: contract.name, version: expectedVersion, verifyJwt: contract.verify_jwt,
-            sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256 };
+            sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256,
+            ...(adoption ? { adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256,
+              evidenceSha256: adoption.evidenceSha256 } : {}) };
         },
         prepareLaunch: ({ name, verify_jwt }) => {
           assert.ok(functions.some(item => item.name === name));
@@ -1850,7 +1930,16 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
         },
       };
     }
-    return { options, launches, archives, revoke: () => control.record(revoke),
+    return { options, launches, archives, readbacks, migrationLaunches: () => migrationLaunches,
+      revoke: () => control.record(revoke), registerAdoption,
+      observeVersion42: () => {
+        assert.equal(rows.find(row => row.slug === 'ai-handoff')?.version, 41);
+        const adoption = B2_AI_HANDOFF_V42_ADOPTION;
+        rows = [...rows.filter(row => row.slug !== adoption.name), { slug: adoption.name,
+          status: 'ACTIVE', version: adoption.observedVersion, verify_jwt: adoption.verifyJwt,
+          ezbr_sha256: adoption.providerPackageSha256, id: adoption.functionId, updated_at: adoption.updatedAt,
+          import_map: adoption.importMap, entrypoint_path: adoption.entrypointPath, source_sha256: adoption.providerSourceSha256 }];
+      },
       consent: () => JSON.parse(head.bytes).consents[0] };
   }
   await t.test('Edge cannot stage before the migration or with an unauthenticated run', async () => {
@@ -2092,5 +2181,81 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     const recovered = await terminal({ ...ready.options('9961'), stage: 'postcheck', observe: async () => postcheck });
     assert.equal(recovered.result, 'POSTCHECK_VERIFIED');
     assert.equal(ready.launches.length, functions.length);
+  });
+
+  await t.test('authenticated v42 adoption reconciles the stamped v41 intent before the next Edge function', async () => {
+    t.mock.timers.setTime(Date.parse('2026-12-06T12:00:00Z'));
+    const ready = await fixture({ exactAdoption: true, loseAck: true });
+    const oldMigration = ready.consent().checkpoints.find(item => item.stage === 'migrations');
+    assert.equal(oldMigration.status, 'VERIFIED');
+    assert.equal(ready.migrationLaunches(), 1);
+    await assert.rejects(execute(ready.options('9990')), /lost Edge acknowledgement/u);
+    const pending = ready.consent().checkpoints.at(-1);
+    assert.equal(pending.stage, 'function:ai-handoff');
+    assert.equal(pending.status, 'PENDING');
+    assert.ok(pending.dispatchedAt);
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    const original = ready.consent();
+    ready.observeVersion42();
+    const adoption = B2_AI_HANDOFF_V42_ADOPTION;
+    const recover = (overrides = {}) => execute({ ...ready.options('9991'), adoption,
+      prepareLaunch: () => assert.fail('the stamped ai-handoff intent must never redeploy'), ...overrides });
+    await assert.rejects(recover(), 'adoption without an authenticated journal reference is blocked');
+    await assert.rejects(recover({ adoption: undefined }), 'v42 cannot satisfy the v41 plan');
+    assert.deepEqual(ready.consent(), original);
+    t.mock.timers.setTime(Date.parse('2026-12-20T07:00:00Z'));
+    const reference = await ready.registerAdoption();
+    assert.equal(reference.functionIntentId, pending.intentId);
+    assert.equal(reference.functionFence, pending.fence);
+    assert.equal(reference.functionExpectedPostStateSha256, pending.expectedPostStateSha256);
+    assert.equal(reference.functionAdoptionSha256, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+    assert.deepEqual(ready.consent().runtimeCorrection, original.runtimeCorrection);
+    assert.deepEqual(ready.consent().runtimeSuccessor, original.runtimeSuccessor);
+    assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
+    assert.equal(ready.consent().approvalSha256, original.approvalSha256);
+    await assert.rejects(recover({ adoption: undefined }));
+    await assert.rejects(recover({ adoption: { ...adoption, observedVersion: 43 } }));
+    await assert.rejects(recover({ readback: async input => {
+      const proof = await ready.options().readback(input);
+      return { ...proof, evidenceSha256: '0'.repeat(64) };
+    } }));
+    assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    const recovered = await recover();
+    assert.equal(recovered.checkpoint.status, 'VERIFIED');
+    assert.equal(recovered.checkpoint.intentId, pending.intentId);
+    assert.equal(recovered.checkpoint.fence, pending.fence);
+    assert.equal(recovered.checkpoint.expectedPostStateSha256, pending.expectedPostStateSha256);
+    const key = recovered.checkpoint.providerReceiptSha256;
+    const archived = ready.archives.get(key);
+    assert.equal(sha256(archived), key);
+    const { receipt } = JSON.parse(archived)['function:ai-handoff:provider-receipt'];
+    assert.equal(receipt.before.version, 40);
+    assert.equal(receipt.plannedVersion, 41);
+    assert.equal(receipt.after.version, 42);
+    assert.equal(receipt.observedVersion, 42);
+    assert.equal(receipt.adoptionSha256, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+    assert.equal(receipt.evidenceSha256, adoption.evidenceSha256);
+    assert.equal(receipt.after.ezbr_sha256, adoption.providerPackageSha256);
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    ready.archives.set(key, Buffer.from('{}'));
+    await assert.rejects(execute({ ...ready.options('9992'), adoption }));
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    ready.archives.set(key, archived);
+    await assert.rejects(execute({ ...ready.options('9993'), adoption, readback: async input => {
+      const proof = await ready.options().readback(input);
+      if (input.inventoryRow.slug === 'ai-handoff') return { ...proof, version: 41 };
+      return proof;
+    } }));
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    const next = await execute({ ...ready.options('9994'), adoption });
+    assert.equal(next.checkpoint.stage, 'function:cleanup-stale-media-uploads');
+    assert.equal(next.checkpoint.status, 'VERIFIED');
+    assert.deepEqual(ready.launches, ['ai-handoff', 'cleanup-stale-media-uploads']);
+    assert.equal(ready.migrationLaunches(), 1);
+    assert.deepEqual(ready.consent().checkpoints.find(item => item.stage === 'migrations'), oldMigration);
+    assert.ok(ready.readbacks.some(row => row.slug === 'ai-handoff' && row.version === 42
+      && row.adoption === adoption.evidenceSha256));
+    assert.deepEqual(ready.archives.get(key), archived);
   });
 });

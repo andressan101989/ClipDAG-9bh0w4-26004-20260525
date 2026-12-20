@@ -6,6 +6,56 @@ const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const EXPECTED_FUNCTION_COUNT = 8;
 const SCHEDULER_NAME = 'process-scheduled-publications';
 
+// Exact, owner-authorized reconciliation of the previously dispatched ai-handoff stage.
+// The original plan remains version 41; only this observed deployment may be adopted.
+export const B2_AI_HANDOFF_V42_ADOPTION = Object.freeze({
+  projectRef: 'aewwdlvbwpczqyvkwvvj',
+  name: 'ai-handoff',
+  plannedVersion: 41,
+  observedVersion: 42,
+  functionId: 'f796e5d0-089d-410a-b46d-08a78fe2a655',
+  updatedAt: '2026-12-20T06:14:41.763Z',
+  verifyJwt: false,
+  importMap: false,
+  providerPackageSha256: '611b972807a15cce3de80f82fbf0148e8a7cadaf9fe3f37c2392bcde9cd88938',
+  providerSourceSha256: '0dbdd47bbb7b979b0ae409aedd6882532b701a01a27d68dc5532dd0c347fb6a6',
+  evidenceSha256: 'e9185acdbe3cc00942d907048cd8b08f2089cdf07c833794564ea786f149ae0a',
+  entrypointPath: '/tmp/user_fn_aewwdlvbwpczqyvkwvvj_f796e5d0-089d-410a-b46d-08a78fe2a655_42/source/index.ts',
+  bodyEntrypointPath: 'user_fn_aewwdlvbwpczqyvkwvvj_f796e5d0-089d-410a-b46d-08a78fe2a655_42/source/index.ts',
+  originalSize: 13303940,
+  compressedSize: 1428191,
+  moduleCount: 3,
+  files: Object.freeze([
+    Object.freeze({
+      name: 'user_fn_aewwdlvbwpczqyvkwvvj_f796e5d0-089d-410a-b46d-08a78fe2a655_42/source/index.ts',
+      path: 'supabase/functions/ai-handoff/index.ts',
+      sha256: '57d9f428330413d89d10bf7d361d3f3dad402c9032a535e8281f3c4ee8fdefba',
+      size: 3271,
+    }),
+    Object.freeze({
+      name: 'user_fn_aewwdlvbwpczqyvkwvvj_f796e5d0-089d-410a-b46d-08a78fe2a655_42/source/core.ts',
+      path: 'supabase/functions/ai-handoff/core.ts',
+      sha256: '2b84d80fa7e4d258833f4521063602426fd440f6178827f4b421a3f5da328a1e',
+      size: 21493,
+    }),
+    Object.freeze({
+      name: 'user_fn_aewwdlvbwpczqyvkwvvj_f796e5d0-089d-410a-b46d-08a78fe2a655_42/_shared/r2.ts',
+      path: 'supabase/functions/_shared/r2.ts',
+      sha256: '4575b2eaf8c13ecfc59272ab52546e85a370068b19f2a1a956f2e8426afb0395',
+      size: 8632,
+    }),
+  ]),
+});
+
+export const B2_AI_HANDOFF_V42_ADOPTION_SHA256 = 'c74d690390cccbbec3f1af26b809e905d411172f8b51a7c7352f6f5629232e11';
+
+export function verifyB2AiHandoffV42Adoption(adoption) {
+  if (!adoption || canonicalB2FunctionDeploymentProof(adoption) !== canonicalB2FunctionDeploymentProof(B2_AI_HANDOFF_V42_ADOPTION)
+    || createHash('sha256').update(canonicalB2FunctionDeploymentProof(adoption)).digest('hex')
+      !== B2_AI_HANDOFF_V42_ADOPTION_SHA256) reject();
+  return B2_AI_HANDOFF_V42_ADOPTION;
+}
+
 function reject() {
   const error = new Error('B2_FUNCTION_DEPLOYMENT_PROOF_INVALID');
   error.code = 'B2_FUNCTION_DEPLOYMENT_PROOF_INVALID';

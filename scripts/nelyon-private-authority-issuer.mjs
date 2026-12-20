@@ -26,6 +26,7 @@ import {
   runB2ReviewedAuthorityEvidenceProofs,
   verifyB2AdvisorAuthorizationClaims,
 } from './nelyon-b2-authority-preparation.mjs';
+import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from './nelyon-b2-function-deployment-proof.mjs';
 import { parseB2PrivateAuthority } from './nelyon-private-authority.mjs';
 import {
   buildPrivateRuntimeClosureFromExactBytes,
@@ -992,12 +993,14 @@ const B2_READBACK_SUCCESSOR_STAGE = 'function:ai-handoff';
 function validateRuntimeReadbackSuccessor(row) {
   if (!row.runtimeCorrection || !row.runtimeSuccessor) reject();
   const successor = row.runtimeReadbackSuccessor;
-  exact(successor, ['materialSha256', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'runtimeClosureSha256',
+  const keys = ['materialSha256', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'runtimeClosureSha256',
     'approvalSha256', 'approvalReference', 'migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256',
     'predecessorMaterialSha256', 'predecessorReviewedSourceSha', 'migrationVerifiedAt',
-    'functionStage', 'functionIntentId', 'functionFence', 'functionExpectedPostStateSha256', 'functionDispatchedAt']);
+    'functionStage', 'functionIntentId', 'functionFence', 'functionExpectedPostStateSha256', 'functionDispatchedAt'];
+  if (Object.hasOwn(plain(successor), 'functionAdoptionSha256')) keys.push('functionAdoptionSha256');
+  exact(successor, keys);
   const { functionStage, functionIntentId, functionFence, functionExpectedPostStateSha256,
-    functionDispatchedAt, ...reference } = successor;
+    functionDispatchedAt, functionAdoptionSha256, ...reference } = successor;
   validateRuntimeCorrection(row, reference, row.runtimeSuccessor);
   if (runtimeReferencesOverlap(reference, row.runtimeCorrection)) reject();
   const checkpoint = row.checkpoints.find(entry => entry.stage === B2_READBACK_SUCCESSOR_STAGE);
@@ -1005,6 +1008,8 @@ function validateRuntimeReadbackSuccessor(row) {
     || functionIntentId !== checkpoint.intentId || functionFence !== checkpoint.fence
     || functionExpectedPostStateSha256 !== checkpoint.expectedPostStateSha256
     || functionDispatchedAt !== checkpoint.dispatchedAt) reject();
+  if (keys.includes('functionAdoptionSha256') && (functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
+    || checkpoint.dispatchedAt >= B2_AI_HANDOFF_V42_ADOPTION.updatedAt)) reject();
 }
 
 function validateReleaseCheckpoints(row, revision, fences) {
@@ -1318,7 +1323,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     return Object.freeze({ ...next, predecessorMaterialSha256: first.materialSha256,
       predecessorReviewedSourceSha: first.reviewedSourceSha, migrationVerifiedAt: migration.verifiedAt });
   }
-  function runtimeReadbackSuccessorFor(row, oldCapability, firstCapability, secondCapability, thirdCapability, evidence) {
+  function runtimeReadbackSuccessorFor(row, oldCapability, firstCapability, secondCapability, thirdCapability, evidence, functionAdoptionSha256) {
     const second = row.runtimeSuccessor;
     if (!second || canonicalJson(runtimeSuccessorFor(row, oldCapability, firstCapability, secondCapability,
       Buffer.from(second.approvalReference.evidence, 'base64'))) !== canonicalJson(second)) reject();
@@ -1329,10 +1334,14 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     if (!checkpoint || checkpoint.dispatchedAt === null
       || thirdDecision.recordedAt <= secondDecision.recordedAt || thirdDecision.recordedAt <= checkpoint.dispatchedAt
       || runtimeReferencesOverlap(next, row.runtimeCorrection) || runtimeReferencesOverlap(next, second)) reject();
+    if (functionAdoptionSha256 !== undefined && (functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
+      || checkpoint.dispatchedAt >= B2_AI_HANDOFF_V42_ADOPTION.updatedAt
+      || thirdDecision.recordedAt <= B2_AI_HANDOFF_V42_ADOPTION.updatedAt)) reject();
     return Object.freeze({ ...next, predecessorMaterialSha256: second.materialSha256,
       predecessorReviewedSourceSha: second.reviewedSourceSha, migrationVerifiedAt: second.migrationVerifiedAt,
       functionStage: checkpoint.stage, functionIntentId: checkpoint.intentId, functionFence: checkpoint.fence,
-      functionExpectedPostStateSha256: checkpoint.expectedPostStateSha256, functionDispatchedAt: checkpoint.dispatchedAt });
+      functionExpectedPostStateSha256: checkpoint.expectedPostStateSha256, functionDispatchedAt: checkpoint.dispatchedAt,
+      ...(functionAdoptionSha256 === undefined ? {} : { functionAdoptionSha256 }) });
   }
   async function readReference(materialInput, predicate) {
     const { releaseId } = computeB2ReleaseMaterialScope(materialInput);
@@ -1525,16 +1534,16 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       const { row } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
       return row.runtimeReadbackSuccessor ? Object.freeze(row.runtimeReadbackSuccessor) : null;
     },
-    async verifyRuntimeReadbackSuccessor(oldApproval, firstApproval, secondApproval, thirdApproval) {
+    async verifyRuntimeReadbackSuccessor(oldApproval, firstApproval, secondApproval, thirdApproval, functionAdoptionSha256) {
       const { row } = await readApproval(oldApproval, ['OPEN', 'REVOKED', 'COMPLETED']);
       const successor = row.runtimeReadbackSuccessor;
       if (!successor || canonicalJson(runtimeReadbackSuccessorFor(row, oldApproval, firstApproval, secondApproval,
-        thirdApproval, Buffer.from(successor.approvalReference.evidence, 'base64'))) !== canonicalJson(successor)) reject();
+        thirdApproval, Buffer.from(successor.approvalReference.evidence, 'base64'), functionAdoptionSha256)) !== canonicalJson(successor)) reject();
       return Object.freeze(successor);
     },
-    async recordRuntimeReadbackSuccessor(oldApproval, firstApproval, secondApproval, thirdApproval, evidence) {
+    async recordRuntimeReadbackSuccessor(oldApproval, firstApproval, secondApproval, thirdApproval, evidence, functionAdoptionSha256) {
       const { current, state, row } = await readApproval(oldApproval, ['OPEN']);
-      const successor = runtimeReadbackSuccessorFor(row, oldApproval, firstApproval, secondApproval, thirdApproval, evidence);
+      const successor = runtimeReadbackSuccessorFor(row, oldApproval, firstApproval, secondApproval, thirdApproval, evidence, functionAdoptionSha256);
       if (row.runtimeReadbackSuccessor) {
         if (canonicalJson(row.runtimeReadbackSuccessor) !== canonicalJson(successor)) reject();
         return Object.freeze(row.runtimeReadbackSuccessor);
