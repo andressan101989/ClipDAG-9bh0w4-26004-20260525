@@ -7256,3 +7256,200 @@ test('Exact ai-handoff v42 adoption verifies the reviewed source and all provide
     assert.equal(reads, 1);
   });
 });
+
+test('Bounded native Edge archive transport accepts byte-safe fragmentation and retries only evidenced negotiation', async t => {
+  const adapter = await loadAdapter();
+  const { Readable } = await import('node:stream');
+  const maxCompressed = 8 * 1024 * 1024;
+  const maxDecoded = 32 * 1024 * 1024;
+  const privateMarker = 'private-provider-payload-must-not-be-logged';
+  function response(pieces, { status = 200, headers = {}, complete = true, fault, onFault, emitted = [] } = {}) {
+    const stream = Readable.from((async function* () {
+      for (const piece of pieces) {
+        const chunk = Buffer.from(piece);
+        emitted.push(chunk);
+        yield chunk;
+      }
+      if (fault) {
+        await new Promise(resolve => setImmediate(resolve));
+        onFault?.();
+        throw fault;
+      }
+    })());
+    Object.assign(stream, { statusCode: status, headers, complete });
+    return stream;
+  }
+  function fixture(sequence, maximumBytes, now = () => 0) {
+    const calls = [];
+    const warnings = [];
+    const read = () => adapter.readBoundedB2EdgeArchiveTransport({ maximumBytes, now,
+      request: async ({ accept, acceptEncoding, signal, timeoutMs }) => {
+        assert.ok(signal instanceof AbortSignal);
+        calls.push({ accept, acceptEncoding, timeoutMs });
+        const answer = sequence[calls.length - 1];
+        assert.ok(answer, 'unexpected extra request');
+        return answer();
+      }, warn: message => warnings.push(message) });
+    return { read, calls, warnings };
+  }
+  const primary = { accept: '*/*', acceptEncoding: 'br, identity', timeoutMs: 15000 };
+  const alternate = { accept: 'application/octet-stream', acceptEncoding: 'br', timeoutMs: 15000 };
+  const archive = Buffer.from('EZBR exact synthetic transport bytes');
+  async function rejected(setup, reason, expectedAttempts = 1) {
+    let diagnoses;
+    await assert.rejects(setup.read(), error => {
+      assert.equal(error.code, 'INVALID_EDGE_SOURCE');
+      assert.deepEqual(adapter.readSnapshotDiagnostic(error), { phase: 'EDGE_ARCHIVE_READBACK', category: reason });
+      assert.doesNotMatch(error.message, /private-provider-payload-must-not-be-logged/u);
+      diagnoses = JSON.parse(error.message.slice(error.message.indexOf('{'))).attempts;
+      assert.equal(diagnoses[0].reason, reason);
+      assert.equal(diagnoses.length, expectedAttempts);
+      return true;
+    });
+    assert.equal(setup.calls.length, expectedAttempts);
+    assert.equal(setup.warnings.length, 0);
+    return diagnoses;
+  }
+  function recoveredWarning(setup, reason, variant, timeoutMs = 15000) {
+    assert.equal(setup.warnings.length, 1);
+    assert.doesNotMatch(setup.warnings[0], /private-provider-payload-must-not-be-logged/u);
+    const warning = JSON.parse(setup.warnings[0].slice(setup.warnings[0].indexOf('{')));
+    assert.equal(warning.first.reason, reason);
+    assert.equal(warning.alternate, variant);
+    assert.equal(warning.alternateTimeoutMs, timeoutMs);
+    return warning.first;
+  }
+  await t.test('real Node Readable collects more than 2048 fragments including a split ESZIP prefix at the exact byte limit', async () => {
+    const original = Buffer.alloc(13303940, 0x62);
+    original.write('ESZIP2.3');
+    const pieces = [original.subarray(0, 1), original.subarray(1, 3), original.subarray(3, 8)];
+    for (let offset = 8; offset < original.length; offset += 4096) pieces.push(original.subarray(offset, offset + 4096));
+    assert.ok(pieces.length > 2048);
+    const emitted = [];
+    const setup = fixture([() => response(pieces, { headers: { 'content-length': String(original.length) }, emitted })],
+      original.length);
+    const result = await setup.read();
+    assert.equal(result.encoding, 'identity');
+    assert.deepEqual(result.bytes, original);
+    assert.deepEqual(setup.calls, [primary]);
+    assert.equal(setup.warnings.length, 0);
+    assert.equal(emitted.length, pieces.length);
+    assert.ok(emitted.every(chunk => chunk.every(byte => byte === 0)));
+    result.bytes.fill(0);
+  });
+  await t.test('byte caps, compressed formats, short and incomplete streams are terminal', async () => {
+    const decodedTooLarge = Buffer.alloc(1025);
+    decodedTooLarge.write('ESZIP2.3');
+    await rejected(fixture([() => response([decodedTooLarge.subarray(0, 8), decodedTooLarge.subarray(8)])], 1024), 'SIZE');
+    const tooLarge = Buffer.alloc(maxCompressed + 1);
+    tooLarge.write('EZBR');
+    for (const encoding of ['br', 'identity']) {
+      const setup = fixture([() => response([tooLarge.subarray(0, 8), tooLarge.subarray(8)],
+        { headers: { 'content-encoding': encoding } })], 13303940);
+      await rejected(setup, 'SIZE');
+    }
+    await rejected(fixture([() => response([Buffer.from('EZBR')])], 1024), 'SHORT');
+    await rejected(fixture([() => response([archive], { complete: false })], 1024), 'INCOMPLETE');
+    const nonBuffer = Readable.from(['wrong stream chunk']);
+    Object.assign(nonBuffer, { statusCode: 200, headers: {}, complete: true });
+    await rejected(fixture([() => nonBuffer], 1024), 'STREAM');
+    let calls = 0;
+    await assert.rejects(adapter.readBoundedB2EdgeArchiveTransport({ maximumBytes: maxDecoded + 1,
+      request: async () => { calls += 1; } }), { code: 'INVALID_EDGE_SOURCE' });
+    assert.equal(calls, 0);
+  });
+  await t.test('only negotiation HTTP errors and proven wrong representations use one documented alternate', async () => {
+    for (const status of [406, 415]) {
+      const setup = fixture([() => response([], { status }), () => response([archive])], 1024);
+      const result = await setup.read();
+      assert.deepEqual(result.bytes, archive);
+      assert.deepEqual(setup.calls, [primary, alternate]);
+      assert.equal(recoveredWarning(setup, 'HTTP', 'ALTERNATE_BR').status, status);
+      result.bytes.fill(0);
+    }
+    for (const [prefix, contentType, magic] of [
+      ['--' + privateMarker, 'multipart/form-data; boundary=' + privateMarker, 'MULTIPART'],
+      ['{"value":"' + privateMarker + '"}', 'application/json', 'JSON'],
+    ]) {
+      const setup = fixture([() => response([Buffer.from(prefix)], { headers: { 'content-type': contentType } }),
+        () => response([archive])], 1024);
+      const result = await setup.read();
+      assert.deepEqual(result.bytes, archive);
+      assert.deepEqual(setup.calls, [primary, alternate]);
+      assert.equal(recoveredWarning(setup, 'FORMAT', 'ALTERNATE_BR').magic, magic);
+      result.bytes.fill(0);
+    }
+    const encoding = fixture([() => response([], { headers: { 'content-encoding': 'gzip' } }),
+      () => response([archive])], 1024);
+    const received = await encoding.read();
+    assert.deepEqual(received.bytes, archive);
+    assert.deepEqual(encoding.calls, [primary, { ...alternate, acceptEncoding: 'identity' }]);
+    assert.equal(recoveredWarning(encoding, 'ENCODING', 'ALTERNATE_IDENTITY').encoding, 'gzip');
+    received.bytes.fill(0);
+    const twice = fixture([() => response([], { status: 406 }), () => response([], { status: 502 })], 1024);
+    assert.deepEqual((await rejected(twice, 'HTTP', 2)).map(item => item.status), [406, 502]);
+  });
+  await t.test('authorization, missing, rate limit, server, redirect, corrupted binary and network failures do not retry', async () => {
+    for (const status of [401, 403, 404, 429, 500, 503, 302]) {
+      const setup = fixture([() => response([], { status, headers: { 'authorization': privateMarker } })], 1024);
+      assert.equal((await rejected(setup, 'HTTP'))[0].status, status);
+    }
+    const corrupted = fixture([() => response([Buffer.from(privateMarker)],
+      { headers: { 'content-type': 'application/octet-stream' } })], 1024);
+    assert.equal((await rejected(corrupted, 'FORMAT'))[0].magic, 'OTHER');
+    const network = fixture([() => { throw new Error(privateMarker); }], 1024);
+    await rejected(network, 'REQUEST');
+    const interrupted = fixture([() => response([archive], { fault: new Error(privateMarker), complete: false })], 1024);
+    await rejected(interrupted, 'INCOMPLETE');
+  });
+  await t.test('timeout alternate budget is derived only from confirmed partial decoded throughput and is capped', async () => {
+    const timeout = Object.assign(new Error(privateMarker), { code: 'ABORT_ERR' });
+    const partial = Buffer.alloc(600, 0x62);
+    partial.write('ESZIP2.3');
+    let elapsed = 0;
+    const setup = fixture([() => response([partial], { fault: timeout, complete: false, onFault: () => { elapsed = 15000; } }),
+      () => response([archive])], 1000, () => elapsed);
+    const result = await setup.read();
+    assert.deepEqual(result.bytes, archive);
+    assert.deepEqual(setup.calls, [primary, { ...alternate, timeoutMs: 30000 }]);
+    const first = recoveredWarning(setup, 'TIMEOUT', 'ALTERNATE_BR', 30000);
+    assert.equal(first.bytes, 600);
+    assert.equal(first.elapsedMs, 15000);
+    result.bytes.fill(0);
+
+    elapsed = 0;
+    const tooSlow = fixture([() => response([partial.subarray(0, 300)],
+      { fault: timeout, complete: false, onFault: () => { elapsed = 15000; } })], 1000, () => elapsed);
+    assert.equal((await rejected(tooSlow, 'TIMEOUT'))[0].bytes, 300);
+    elapsed = 0;
+    await rejected(fixture([() => { elapsed = 15000; throw timeout; }], 1000, () => elapsed), 'TIMEOUT');
+    elapsed = 0;
+    await rejected(fixture([() => response([archive],
+      { fault: timeout, complete: false, onFault: () => { elapsed = 15000; } })], 1000, () => elapsed), 'TIMEOUT');
+  });
+  await t.test('an archive with a valid wire representation but divergent cryptographic identity is never retried', async () => {
+    const name = 'ai-handoff', projectRef = 'x'.repeat(20);
+    const entrypoint = 'supabase/functions/ai-handoff/index.ts';
+    const source = 'export const fixture = 1;\n';
+    const scope = { entrypoint, import_map: null, source_files: [{ path: entrypoint, sha256: sha256(source) }] };
+    const contract = { name, verify_jwt: false, ...scope, source_sha256: sha256(canonicalJson(scope)) };
+    const row = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE', version: 1,
+      verify_jwt: false, import_map: false, ezbr_sha256: sha256(archive) };
+    const deploymentId = projectRef + '_' + row.id + '_' + row.version;
+    row.entrypoint_path = '/tmp/user_fn_' + deploymentId + '/source/' + entrypoint;
+    const divergent = Buffer.from(archive);
+    divergent[divergent.length - 1] ^= 1;
+    const transport = fixture([() => response([divergent]), () => response([archive])], maxCompressed);
+    await assert.rejects(adapter.captureReviewedB2FunctionReadback({ token: 'synthetic-only', projectRef, contract,
+      inventoryRow: row, expectedVersion: 1, fetchImpl: async url => {
+        if (!url.pathname.endsWith('/body')) return jsonResponse(row);
+        const form = new FormData();
+        form.append('metadata', JSON.stringify({ deployment_id: deploymentId, original_size: 100,
+          compressed_size: archive.length, module_count: 1, deno2_entrypoint_path: 'ai-handoff/index.ts' }));
+        form.append('file', new Blob([source]), 'ai-handoff/index.ts');
+        return new Response(form);
+      }, readArchive: transport.read }), { code: 'INVALID_EDGE_SOURCE' });
+    assert.deepEqual(transport.calls, [primary]);
+    assert.equal(transport.warnings.length, 0);
+  });
+});

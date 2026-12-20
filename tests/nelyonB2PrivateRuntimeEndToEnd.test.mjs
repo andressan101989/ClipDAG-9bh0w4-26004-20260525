@@ -1803,9 +1803,12 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     let firstRuntimeApproval;
     let secondRuntimeApproval;
     let thirdRuntimeApproval;
+    let fourthRuntimeApproval;
     let registerAdoption;
     let registerRepair;
     let verifyRepair;
+    let registerArchiveRepair;
+    let verifyArchiveRepair;
     let reviewRuntime;
     if (exactAdoption) {
       const pair = generateKeyPairSync('ed25519');
@@ -1852,14 +1855,25 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
         return reference;
       };
       registerRepair = async () => {
-        const fourth = await reviewRuntime('9917', 'f', 'f', 'f');
+        fourthRuntimeApproval = await reviewRuntime('9917', 'f', 'f', 'f');
         const reference = await control.recordRuntimeReadbackRepair(fixtureApproval,
           firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
-          fourth.capability, fourth.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+          fourthRuntimeApproval.capability, fourthRuntimeApproval.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
         verifyRepair = () => control.verifyRuntimeReadbackRepair(fixtureApproval,
           firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
-          fourth.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+          fourthRuntimeApproval.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
         assert.deepEqual(await verifyRepair(), reference);
+        return reference;
+      };
+      registerArchiveRepair = async () => {
+        const fifth = await reviewRuntime('9918', 'e', '8', 'b');
+        const reference = await control.recordRuntimeArchiveTransportRepair(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
+          fourthRuntimeApproval.capability, fifth.capability, fifth.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+        verifyArchiveRepair = () => control.verifyRuntimeArchiveTransportRepair(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
+          fourthRuntimeApproval.capability, fifth.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+        assert.deepEqual(await verifyArchiveRepair(), reference);
         return reference;
       };
       await control.record(fixtureApproval, original.bytes);
@@ -1946,6 +1960,7 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     }
     return { options, launches, archives, readbacks, migrationLaunches: () => migrationLaunches,
       revoke: () => control.record(revoke), registerAdoption, registerRepair, verifyRepair: () => verifyRepair(),
+      registerArchiveRepair, verifyArchiveRepair: () => verifyArchiveRepair(),
       observeVersion42: () => {
         assert.equal(rows.find(row => row.slug === 'ai-handoff')?.version, 41);
         const adoption = B2_AI_HANDOFF_V42_ADOPTION;
@@ -2250,8 +2265,24 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       'functionExpectedPostStateSha256', 'functionAdoptionSha256']) assert.equal(repair[field], reference[field]);
     assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
     assert.deepEqual(ready.launches, ['ai-handoff']);
+    const beforeArchiveRepair = ready.consent();
+    await assert.rejects(recover({ readback: async () => {
+      throw new Error('simulated archive transport closed before package readback');
+    } }), /simulated archive transport closed before package readback/u);
+    assert.deepEqual(ready.consent(), beforeArchiveRepair);
+    t.mock.timers.tick(1000);
+    const archiveRepair = await ready.registerArchiveRepair();
+    assert.deepEqual(ready.consent().runtimeReadbackRepair, repair);
+    assert.equal(archiveRepair.predecessorMaterialSha256, repair.materialSha256);
+    assert.equal(archiveRepair.predecessorReviewedSourceSha, repair.reviewedSourceSha);
+    for (const field of ['functionIntentId', 'functionFence', 'functionDispatchedAt',
+      'functionExpectedPostStateSha256', 'functionAdoptionSha256']) assert.equal(archiveRepair[field], repair[field]);
+    assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    assert.equal(ready.migrationLaunches(), 1);
     const recovered = await recover();
     assert.deepEqual(await ready.verifyRepair(), repair);
+    assert.deepEqual(await ready.verifyArchiveRepair(), archiveRepair);
     assert.equal(recovered.checkpoint.status, 'VERIFIED');
     assert.equal(recovered.checkpoint.intentId, pending.intentId);
     assert.equal(recovered.checkpoint.fence, pending.fence);
@@ -2288,5 +2319,6 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       && row.adoption === adoption.evidenceSha256));
     assert.deepEqual(ready.archives.get(key), archived);
     assert.deepEqual(await ready.verifyRepair(), repair);
+    assert.deepEqual(await ready.verifyArchiveRepair(), archiveRepair);
   });
 });
