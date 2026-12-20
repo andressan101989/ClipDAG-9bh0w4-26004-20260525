@@ -72,7 +72,7 @@ test('reviewed material resolves before an observation and matches the material 
   }
 });
 
-test('runtime correction Git boundary accepts two reviewed infrastructure-only links and rejects productive or unrelated drift', () => {
+test('runtime correction Git boundary accepts three reviewed infrastructure-only links and rejects productive or unrelated drift', () => {
   const repo = createCandidateRepositoryFixture({ isolated: true });
   try {
     const root = repo.repositoryRoot;
@@ -105,7 +105,23 @@ test('runtime correction Git boundary accepts two reviewed infrastructure-only l
     assert.equal(linked.correctedMaterial.scope.reviewedSourceSha, indirect);
     assert.deepEqual(linked.correctedMaterial.manifest, material.manifest);
     assert.notEqual(linked.correctedMaterial.scope.runtimeClosureSha256, correctedMaterial.scope.runtimeClosureSha256);
-    assert.throws(() => check(commit(infrastructure, '// Third, unauthorized correction.\n')));
+    const readback = commit('scripts/nelyon-production-snapshot-adapter.mjs', '\n// Synthetic hosted readback correction.\n');
+    const chained = check(readback);
+    assert.equal(chained.material.scope.reviewedSourceSha, repo.approvedSha);
+    assert.equal(chained.firstCorrectedMaterial.scope.reviewedSourceSha, direct);
+    assert.equal(chained.secondCorrectedMaterial.scope.reviewedSourceSha, indirect);
+    assert.equal(chained.correctedMaterial.scope.reviewedSourceSha, readback);
+    assert.deepEqual(chained.correctedMaterial.manifest, material.manifest);
+    assert.notEqual(chained.correctedMaterial.scope.runtimeClosureSha256, linked.correctedMaterial.scope.runtimeClosureSha256);
+    assert.throws(() => check(commit(infrastructure, '// Fourth, unauthorized correction.\n')));
+    for (const [file, suffix] of [
+      [material.manifest.migration.path, '\n-- Synthetic SQL drift.\n'],
+      ['.github/nelyon-production-release-policy.json', '\n'],
+      ['README.md', '\nSynthetic unrelated drift.\n'],
+    ]) {
+      git('switch', '--detach', indirect);
+      assert.throws(() => check(commit(file, suffix)));
+    }
     git('switch', '--detach', direct);
     for (const [file, suffix] of [
       [material.manifest.migration.path, '\n-- Synthetic SQL drift.\n'],
@@ -859,14 +875,137 @@ test('persistent consent requires the exact protected review and remains revocab
       { ...nextMaterial, reviewedSourceSha: 'f'.repeat(40) }, { ...nextReview, reviewId: '9114' })));
     await assert.rejects(resumedController.record(next.capability, next.bytes));
     assert.equal(resumed.writes(), 1);
+    const thirdMaterial = { ...nextMaterial, reviewedSourceSha: 'f'.repeat(40),
+      reviewedSourceTreeSha: 'a'.repeat(40), publicContractSha256: 'f'.repeat(64), runtimeClosureSha256: 'f'.repeat(64) };
+    const thirdReview = { reviewId: '9115', recordedAt: '2026-11-26T11:32:00Z' };
+    const third = await reviewCorrected(thirdMaterial, thirdReview);
+    const thirdIdentity = issuerModule.computeB2ReleaseMaterialScope(thirdMaterial);
+    const registerThird = (control, first = corrected, second = next, reviewed = third, evidence = reviewed.bytes) =>
+      control.recordRuntimeReadbackSuccessor(original.capability, first.capability, second.capability, reviewed.capability, evidence);
+    assert.equal(await resumedController.readRuntimeReadbackSuccessorReference(original.capability), null);
+    await assert.rejects(registerThird(resumedController), 'third succession requires the stamped ai-handoff effect');
+    const edgeReady = structuredClone(both); edgeReady.revision++;
+    edgeReady.consents[0].checkpoints.push({ ...checkpoints.at(-1), stage: 'function:ai-handoff',
+      status: 'PENDING', runId: '9601', fence: edgeReady.revision, enteredAt: '2026-11-25T12:00:00.000Z',
+      dispatchedAt: null, verifiedAt: null, intentId: hash('edge-ready-intent'), expectedPostStateSha256: hash('edge-ready-state') });
+    assert.equal(issuerModule.validateB2JournalTransition(both, edgeReady), true);
+    const ready = makeStore(edgeReady);
+    await assert.rejects(registerThird(issuerModule.createB2ReleaseConsentControl(ready.store)));
+    assert.equal(ready.writes(), 0);
+    const edgeDispatched = structuredClone(edgeReady); edgeDispatched.revision++;
+    edgeDispatched.consents[0].checkpoints.at(-1).dispatchedAt = '2026-11-25T12:01:00.000Z';
+    assert.equal(issuerModule.validateB2JournalTransition(edgeReady, edgeDispatched), true);
+    const dispatch = edgeDispatched.consents[0].checkpoints.at(-1);
+    const thirdStore = makeStore(edgeDispatched);
+    const thirdController = issuerModule.createB2ReleaseConsentControl(thirdStore.store);
+    await assert.rejects(thirdController.verifyRuntimeReadbackSuccessor(original.capability, corrected.capability, next.capability, third.capability));
+    await assert.rejects(registerThird(thirdController, other));
+    await assert.rejects(registerThird(thirdController, corrected, other));
+    await assert.rejects(registerThird(thirdController, corrected, next, third, next.bytes));
+    for (const invalid of [
+      next, corrected,
+      await reviewCorrected({ ...thirdMaterial, reviewedSourceSha: SHA }, thirdReview),
+      await reviewCorrected({ ...thirdMaterial, reviewedSourceSha: correctedMaterial.reviewedSourceSha }, thirdReview),
+      await reviewCorrected({ ...thirdMaterial, reviewedSourceTreeSha: nextMaterial.reviewedSourceTreeSha }, thirdReview),
+      await reviewCorrected({ ...thirdMaterial, runtimeClosureSha256: correctedMaterial.runtimeClosureSha256 }, thirdReview),
+      await reviewCorrected({ ...thirdMaterial, manifestSha256: 'c'.repeat(64) }, thirdReview),
+      await reviewCorrected({ ...thirdMaterial, policySha256: 'c'.repeat(64) }, thirdReview),
+      await reviewCorrected({ ...thirdMaterial, baselineSha: 'c'.repeat(40) }, thirdReview),
+      await reviewCorrected(thirdMaterial, { ...thirdReview, reviewId: '9113' }),
+      await reviewCorrected(thirdMaterial, { ...thirdReview, recordedAt: '2026-11-25T12:00:00Z' }),
+      await reviewCorrected(thirdMaterial, { ...thirdReview, actorId: 914 }),
+      await reviewCorrected(thirdMaterial, { ...thirdReview, environmentId: 714 }),
+      await reviewCorrected(thirdMaterial, { ...thirdReview, keyPair: generateKeyPairSync('ed25519') }),
+    ]) await assert.rejects(registerThird(thirdController, corrected, next, invalid));
+    assert.equal(thirdStore.writes(), 0);
+    const thirdProof = await registerThird(thirdController);
+    assert.equal(thirdProof.materialSha256, thirdIdentity.sha256);
+    assert.equal(thirdProof.predecessorMaterialSha256, nextProof.materialSha256);
+    assert.equal(thirdProof.predecessorReviewedSourceSha, nextProof.reviewedSourceSha);
+    assert.equal(thirdProof.migrationIntentId, proof.migrationIntentId);
+    assert.equal(thirdProof.migrationFence, proof.migrationFence);
+    assert.equal(thirdProof.migrationExpectedPostStateSha256, proof.migrationExpectedPostStateSha256);
+    assert.equal(thirdProof.migrationVerifiedAt, nextProof.migrationVerifiedAt);
+    assert.equal(thirdProof.functionStage, dispatch.stage);
+    assert.equal(thirdProof.functionIntentId, dispatch.intentId);
+    assert.equal(thirdProof.functionFence, dispatch.fence);
+    assert.equal(thirdProof.functionExpectedPostStateSha256, dispatch.expectedPostStateSha256);
+    assert.equal(thirdProof.functionDispatchedAt, dispatch.dispatchedAt);
+    assert.equal(thirdProof.approvalReference.evidence, third.bytes.toString('base64'));
+    const all = thirdStore.state();
+    const { runtimeReadbackSuccessor, ...previous } = all.consents[0];
+    assert.deepEqual(previous, edgeDispatched.consents[0]);
+    assert.deepEqual(runtimeReadbackSuccessor, thirdProof);
+    assert.equal(all.consents.length, 1);
+    assert.deepEqual(await registerThird(thirdController), thirdProof);
+    assert.deepEqual(await thirdController.readRuntimeReadbackSuccessorReference(original.capability), thirdProof);
+    assert.deepEqual(await thirdController.verifyRuntimeReadbackSuccessor(original.capability, corrected.capability, next.capability, third.capability), thirdProof);
+    await assert.rejects(thirdController.verifyRuntimeReadbackSuccessor(original.capability, other.capability, next.capability, third.capability));
+    await assert.rejects(registerThird(thirdController, corrected, next, await reviewCorrected(
+      { ...thirdMaterial, reviewedSourceSha: 'b'.repeat(40) }, { ...thirdReview, reviewId: '9116' })));
+    await assert.rejects(thirdController.record(third.capability, third.bytes));
+    assert.equal(thirdStore.writes(), 1);
+    let observed = null;
+    const recovering = issuerModule.createB2ReleaseConsentControl(thirdStore.store, {
+      now: () => '2026-11-26T12:00:00.000Z',
+      verifyEffect: async intent => {
+        assert.equal(intent.intentId, dispatch.intentId);
+        assert.equal(intent.fence, dispatch.fence);
+        return observed;
+      },
+    });
+    const recover = () => recovering.executeFunctionStage(original.capability, {
+      stage: dispatch.stage, runId: '9602', runAttempt: 1, minimumValidityMs: 125_000,
+      expectedPostStateSha256: dispatch.expectedPostStateSha256,
+    }, { current: async () => assert.fail('stamped dispatch may not reserve again') },
+    async () => assert.fail('stamped Edge dispatch may not launch again'));
+    assert.equal((await recover()).status, 'PENDING');
+    await assert.rejects(recovering.admit(original.capability, { stage: 'function:cleanup-stale-media-uploads',
+      runId: '9603', runAttempt: 1, minimumValidityMs: 125_000, expectedPostStateSha256: hash('dependent-effect'), evidence: {} }));
+    observed = { postStateSha256: hash('divergent-effect'), providerReceiptSha256: hash('edge-receipt') };
+    await assert.rejects(recover());
+    assert.equal(thirdStore.writes(), 1);
+    observed = { ...observed, postStateSha256: dispatch.expectedPostStateSha256 };
+    const reconciledEdge = await recover();
+    assert.equal(reconciledEdge.status, 'VERIFIED');
+    assert.equal(reconciledEdge.providerReceiptSha256, observed.providerReceiptSha256);
+    assert.equal(reconciledEdge.intentId, dispatch.intentId);
+    assert.equal(thirdStore.writes(), 2);
+    assert.deepEqual(await recovering.verifyRuntimeReadbackSuccessor(original.capability,
+      corrected.capability, next.capability, third.capability), thirdProof);
+    const afterEdge = thirdStore.state();
+    const alreadyVerified = structuredClone(afterEdge); delete alreadyVerified.consents[0].runtimeReadbackSuccessor;
+    const noLateRegistration = makeStore(alreadyVerified);
+    await assert.rejects(registerThird(issuerModule.createB2ReleaseConsentControl(noLateRegistration.store)));
+    assert.equal(noLateRegistration.writes(), 0);
+    const completed = structuredClone(afterEdge);
+    for (const stage of ['function:cleanup-stale-media-uploads', 'function:content-safety-scan',
+      'function:create-media-upload', 'function:finalize-media-upload', 'function:get-media-url',
+      'function:process-scheduled-publications', 'function:video-semantic-index', 'postcheck', 'baseline', 'final-plan']) {
+      completed.revision++;
+      completed.consents[0].checkpoints.push({ ...dispatch, stage, status: 'VERIFIED', fence: completed.revision,
+        runId: String(9700 + completed.revision), enteredAt: '2026-11-26T12:00:00.000Z',
+        dispatchedAt: '2026-11-26T12:00:00.000Z', verifiedAt: '2026-11-26T12:00:00.000Z',
+        intentId: hash('completed-' + stage), expectedPostStateSha256: hash('completed-state-' + stage),
+        providerReceiptSha256: hash('completed-receipt-' + stage) });
+    }
+    completed.consents[0].status = 'COMPLETED';
+    const completedStore = makeStore(completed);
+    const completedController = issuerModule.createB2ReleaseConsentControl(completedStore.store);
+    assert.deepEqual(await completedController.verifyRuntimeReadbackSuccessor(original.capability,
+      corrected.capability, next.capability, third.capability), thirdProof);
+    await assert.rejects(registerThird(completedController));
+    await assert.rejects(completedController.record(third.capability, third.bytes));
+    assert.equal(completedStore.writes(), 0);
     const revocation = signAndRestore(revoke, materialInput, runId, 'revoke');
-    for (const initial of [successor, verified, both]) {
+    for (const initial of [successor, verified, both, all, afterEdge]) {
       const isolated = makeStore(initial);
       const closedController = issuerModule.createB2ReleaseConsentControl(isolated.store);
       const revoked = await closedController.record(revocation.capability, revocation.bytes);
       assert.equal(revoked.status, 'REVOKED');
       assert.deepEqual(revoked.runtimeCorrection, proof);
       assert.deepEqual(revoked.runtimeSuccessor, initial.consents[0].runtimeSuccessor);
+      assert.deepEqual(revoked.runtimeReadbackSuccessor, initial.consents[0].runtimeReadbackSuccessor);
       assert.deepEqual(revoked.checkpoints, initial.consents[0].checkpoints);
       assert.equal(isolated.writes(), 1);
       await assert.rejects(closedController.readActive(original.capability));
@@ -879,6 +1018,12 @@ test('persistent consent requires the exact protected review and remains revocab
         await assert.rejects(closedController.record(next.capability, next.bytes));
         assert.deepEqual(await closedController.verifyRuntimeSuccessor(original.capability, corrected.capability, next.capability),
           nextProof);
+      }
+      await assert.rejects(registerThird(closedController));
+      if (initial.consents[0].runtimeReadbackSuccessor) {
+        await assert.rejects(closedController.record(third.capability, third.bytes));
+        assert.deepEqual(await closedController.verifyRuntimeReadbackSuccessor(original.capability, corrected.capability,
+          next.capability, third.capability), thirdProof);
       }
     }
   });

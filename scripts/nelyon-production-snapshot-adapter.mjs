@@ -796,6 +796,7 @@ export function b2FreshAdvisors(body, authorizations) {
 const API_ORIGIN = 'https://api.supabase.com';
 const PRODUCTION_PROJECT_REF = 'aewwdlvbwpczqyvkwvvj';
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_DECODED_EDGE_ARCHIVE_BYTES = 32 * 1024 * 1024;
 const GET_TIMEOUT_MS = 15_000;
 const SQL_TIMEOUT_MS = 60_000;
 const HEALTH_MAX_ATTEMPTS = 3;
@@ -6731,11 +6732,16 @@ async function fixedRequest({ fetchImpl, token, path, method = 'GET', body, expe
   }
 }
 
+function isDecodedEdgeArchive(bytes) {
+  return /^ESZIP(?:_V2|2\.[0-9])$/u.test(bytes.subarray(0, 8).toString());
+}
+
 /** Keep the exact management API bytes, including any Brotli content encoding. */
-export async function readB2EdgeArchive({ token, projectRef, name }) {
+export async function readB2EdgeArchive({ token, projectRef, name, maximumBytes = MAX_RESPONSE_BYTES }) {
   const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed');
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
-    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '') || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '')) reject();
+    || !/^[a-z0-9]{20}$/u.test(projectRef ?? '') || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '')
+    || !Number.isSafeInteger(maximumBytes) || maximumBytes < 5 || maximumBytes > MAX_DECODED_EDGE_ARCHIVE_BYTES) reject();
   const url = new URL(`/v1/projects/${projectRef}/functions/${name}/body`, API_ORIGIN);
   let response;
   const chunks = [];
@@ -6747,10 +6753,16 @@ export async function readB2EdgeArchive({ token, projectRef, name }) {
     const encoding = response.headers['content-encoding'] ?? 'identity';
     if (response.statusCode !== 200 || !['br', 'identity'].includes(encoding)) reject();
     let length = 0;
+    let limit = encoding === 'identity' ? maximumBytes : Math.min(maximumBytes, MAX_RESPONSE_BYTES);
+    let checkDecoded = limit > MAX_RESPONSE_BYTES;
     for await (const chunk of response) {
       chunks.push(chunk);
       length += chunk.length;
-      if (length > MAX_RESPONSE_BYTES || chunks.length > 2048) reject();
+      if (checkDecoded && length >= 8) {
+        if (!isDecodedEdgeArchive(Buffer.concat(chunks, 8))) limit = MAX_RESPONSE_BYTES;
+        checkDecoded = false;
+      }
+      if (length > limit || chunks.length > 2048) reject();
     }
     if (length < 5) reject();
     return { bytes: Buffer.concat(chunks, length), encoding };
@@ -6764,16 +6776,21 @@ export async function readB2EdgeArchive({ token, projectRef, name }) {
 
 const compressEdgeArchive = promisify(brotliCompress);
 
-async function edgeArchiveSha256(bytes, encoding, deno2, reject) {
-  if (bytes.length < 5 || bytes.length > MAX_RESPONSE_BYTES) reject();
+async function edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) {
+  if (bytes.length < 5 || bytes.length > maximumBytes) reject();
   const digest = createHash('sha256');
-  if (encoding === 'br') return digest.update('EZBR').update(bytes).digest('hex');
+  if (encoding === 'br') {
+    if (bytes.length > MAX_RESPONSE_BYTES || (deno2 && bytes.length + 4 !== deno2.compressed_size)) reject();
+    return digest.update('EZBR').update(bytes).digest('hex');
+  }
   if (encoding !== 'identity') reject();
-  if (bytes.subarray(0, 4).toString() === 'EZBR') return digest.update(bytes).digest('hex');
+  if (bytes.subarray(0, 4).toString() === 'EZBR') {
+    if (bytes.length > MAX_RESPONSE_BYTES || (deno2 && bytes.length !== deno2.compressed_size)) reject();
+    return digest.update(bytes).digest('hex');
+  }
 
   // Hosted Deno 2 QA returned decoded ESZIP. Rebuild the observed EZBR encoding and require the provider hash.
-  if (!deno2 || bytes.length !== deno2.original_size
-    || !/^ESZIP(?:_V2|2\.[0-9])$/u.test(bytes.subarray(0, 8).toString())) reject();
+  if (!deno2 || bytes.length !== deno2.original_size || !isDecodedEdgeArchive(bytes)) reject();
   const compressed = await compressEdgeArchive(bytes, { params: {
     [zlibConstants.BROTLI_PARAM_QUALITY]: 2,
     [zlibConstants.BROTLI_PARAM_LGWIN]: 22,
@@ -6831,6 +6848,14 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
   }
 
   const before = checkedMetadata((await read('')).body);
+  function deno2SourcePath(value) {
+    if (typeof value !== 'string') reject();
+    // QA returned paths relative to functions/, while the hosted CLI returns
+    // paths relative to supabase/. Both must resolve to the same reviewed path.
+    const relative = value.startsWith('functions/') ? value.slice('functions/'.length) : value;
+    if (relative.startsWith('functions/') || relative.startsWith('supabase/')) reject();
+    return before.sourcePath(`supabase/functions/${relative}`);
+  }
   const expected = new Map(source_files.map(file => [file.path, file.sha256]));
   if (expected.size !== source_files.length || !expected.has(entrypoint)
     || (import_map !== null && !expected.has(import_map))) reject();
@@ -6843,15 +6868,14 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     exactKeys(deno2, ['deployment_id', 'original_size', 'compressed_size', 'module_count',
       'deno2_entrypoint_path'], 'INVALID_EDGE_SOURCE');
     if (deno2.deployment_id !== before.deploymentId
-      || typeof deno2.deno2_entrypoint_path !== 'string'
-      || `supabase/functions/${deno2.deno2_entrypoint_path}` !== entrypoint
+      || deno2SourcePath(deno2.deno2_entrypoint_path) !== entrypoint
       || [deno2.original_size, deno2.compressed_size, deno2.module_count]
         .some(size => !Number.isSafeInteger(size) || size < 1)) reject();
   }
   for (const [field, file] of form) {
     if (field === 'metadata') continue;
     if (!(file instanceof File) || (deno2 && field !== 'file')) reject();
-    const path = deno2 ? before.sourcePath(`supabase/functions/${file.name}`) : before.sourcePath(file.name, true);
+    const path = deno2 ? deno2SourcePath(file.name) : before.sourcePath(file.name, true);
     const bytes = new Uint8Array(await file.arrayBuffer());
     try {
       if (expected.get(path) !== sha256(bytes)) reject();
@@ -6862,10 +6886,16 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
   }
   if (expected.size !== 0) reject();
   if (readArchive) {
-    const { bytes, encoding } = await readArchive({ token, projectRef, name });
+    if (deno2 && (deno2.original_size > MAX_DECODED_EDGE_ARCHIVE_BYTES
+      || deno2.compressed_size > MAX_RESPONSE_BYTES)) reject();
+    // Bound the decoded archive to the exact sizes of the already verified
+    // Deno 2 metadata. The other response transports keep their 8 MiB limit.
+    const maximumBytes = deno2 ? Math.max(deno2.original_size, deno2.compressed_size) : MAX_RESPONSE_BYTES;
+    const { bytes, encoding } = await readArchive({ token, projectRef, name,
+      ...(maximumBytes > MAX_RESPONSE_BYTES ? { maximumBytes } : {}) });
     if (!Buffer.isBuffer(bytes)) reject();
     try {
-      if (await edgeArchiveSha256(bytes, encoding, deno2, reject) !== inventory.ezbr_sha256) reject();
+      if (await edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) !== inventory.ezbr_sha256) reject();
     } finally {
       bytes.fill(0);
     }

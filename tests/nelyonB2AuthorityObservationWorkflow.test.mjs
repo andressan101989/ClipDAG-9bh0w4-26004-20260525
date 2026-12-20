@@ -117,6 +117,9 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(record, /control\.recordRuntimeCorrection\(originalApproval, attested, evidence\)/u);
   assert.match(record, /control\.readRuntimeCorrectionReference\(originalApproval\)/u);
   assert.match(record, /control\.recordRuntimeSuccessor\(originalApproval, firstApproval, attested, evidence\)/u);
+  assert.match(record, /control\.readRuntimeSuccessorReference\(originalApproval\)/u);
+  assert.match(record, /control\.recordRuntimeReadbackSuccessor\(originalApproval, firstApproval, secondApproval, attested, evidence\)/u);
+  assert.match(record, /second\.materialSha256 !== secondMaterial\.sha256/u);
   assert.match(record, /prior\.materialSha256 !== firstMaterial\.sha256/u);
   assert.match(record, /authenticateArchivedB2PersistentOwnerDecision/u);
   assert.doesNotMatch(record, /initializeProtectedB2JournalGenesis|executeProtectedB2Persistent|SUPABASE_ACCESS_TOKEN/u);
@@ -183,7 +186,9 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
   assert.match(closure, /is_runtime_candidate\(\) \{/u);
   assert.match(closure, /predecessor="\$\(git show -s --format=%P "\$candidate"\)"/u);
-  assert.match(closure, /"\$predecessor" == "\$INPUT_APPROVED_SHA" \|\| "\$\(git show -s --format=%P "\$predecessor"\)" == "\$INPUT_APPROVED_SHA"/u);
+  assert.match(closure, /"\$predecessor" == "\$INPUT_APPROVED_SHA" \]\] && return 0/u);
+  assert.match(closure, /ancestor="\$\(git show -s --format=%P "\$predecessor"\)"/u);
+  assert.match(closure, /"\$ancestor" == "\$INPUT_APPROVED_SHA" \|\| "\$\(git show -s --format=%P "\$ancestor"\)" == "\$INPUT_APPROVED_SHA"/u);
   assert.match(closure, /"\$INPUT_CONFIRMATION" == RELEASE_V2_RECORD_RUNTIME_CORRECTION \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);
   assert.match(closure, /"\$parent" == "\$INPUT_APPROVED_SHA" \]\] \|\| is_runtime_candidate "\$parent"/u);
   assert.match(closure, /"\$INPUT_MODE" == release_v2_baseline \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);

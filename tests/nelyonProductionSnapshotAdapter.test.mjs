@@ -6968,3 +6968,149 @@ test('F4 promoted baseline preserves the owner-reviewed raw cron command identit
   assert.equal(digests.cron_security, expectedRawDigest,
     'the promoted F4 baseline was signed over raw cron command bytes');
 });
+
+test('Deno 2 readback reconciles the exact QA and hosted CLI source roots', async t => {
+  const adapter = await loadAdapter();
+  const projectRef = 'x'.repeat(20);
+  const name = 'ai-handoff';
+  const entrypoint = 'supabase/functions/ai-handoff/index.ts';
+  const relativeEntry = 'ai-handoff/index.ts';
+  const files = [
+    [relativeEntry, 'import "./core.ts";\nimport "../_shared/r2.ts";\n'],
+    ['ai-handoff/core.ts', 'export const fixture = 1;\n'],
+    ['_shared/r2.ts', 'export const fixture = 2;\n'],
+  ];
+  const scope = { entrypoint, import_map: null, source_files: files.map(([path, source]) =>
+    ({ path: 'supabase/functions/' + path, sha256: sha256(source) }))
+    .sort((left, right) => left.path.localeCompare(right.path)) };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha256(canonicalJson(scope)) };
+  // Synthetic package and deployment ID, with the exact sizes and version observed
+  // on the provider's Deno 2 CLI multipart response.
+  const archive = Buffer.alloc(1413497, 0x61);
+  archive.write('EZBR');
+  const row = { id: '01010101-0202-0303-0404-050505050505', slug: name,
+    status: 'ACTIVE', version: 41, verify_jwt: false, import_map: false, ezbr_sha256: sha256(archive) };
+  const deploymentId = projectRef + '_' + row.id + '_' + row.version;
+  row.entrypoint_path = '/tmp/user_fn_' + deploymentId + '/source/' + entrypoint;
+  const meta = { deployment_id: deploymentId, original_size: 13303554, compressed_size: 1413497,
+    module_count: 3, deno2_entrypoint_path: 'functions/' + relativeEntry };
+  const cliFiles = files.map(([path, source]) => ['functions/' + path, source]);
+  const read = ({ metadata = meta, source = cliFiles, inventory = row, ending = inventory,
+    expectedVersion = 41, rawArchive = archive, rawEncoding = 'identity', inspectArchiveRequest } = {}) => {
+    let beforeRead = true;
+    return adapter.captureReviewedB2FunctionReadback({ token: 'synthetic-only', projectRef, contract,
+      inventoryRow: inventory, expectedVersion, fetchImpl: async (url, options) => {
+        assert.equal(url.origin, 'https://api.supabase.com');
+        assert.equal(options.method, 'GET');
+        const path = '/v1/projects/' + projectRef + '/functions/' + name;
+        if (url.pathname === path + '/body') {
+          assert.equal(options.headers.Accept, 'multipart/form-data');
+          const form = new FormData();
+          if (metadata !== null) form.append('metadata', JSON.stringify(metadata));
+          for (const [file, content] of source) form.append('file', new Blob([content]), file);
+          return new Response(form);
+        }
+        assert.equal(url.pathname, path);
+        const value = beforeRead ? inventory : ending;
+        beforeRead = false;
+        return jsonResponse(value);
+      }, readArchive: async request => {
+        const { maximumBytes, ...identity } = request;
+        assert.deepEqual(identity, { token: 'synthetic-only', projectRef, name });
+        inspectArchiveRequest?.(maximumBytes);
+        return { bytes: Buffer.from(rawArchive), encoding: rawEncoding };
+      } });
+  };
+  const expected = { name, version: 41, verifyJwt: false, sourceSha256: contract.source_sha256,
+    providerPackageSha256: row.ezbr_sha256 };
+  await t.test('hosted CLI functions-prefixed metadata and all three files match exact reviewed bytes', async () => {
+    assert.deepEqual(await read(), expected);
+  });
+  await t.test('hosted QA unprefixed metadata and files continue to match', async () => {
+    assert.deepEqual(await read({ metadata: { ...meta, deno2_entrypoint_path: relativeEntry }, source: files }), expected);
+  });
+  await t.test('large decoded ESZIP archive uses its exact provider-bound size and reconstructed EZBR digest', async () => {
+    const { brotliCompressSync, constants } = await import('node:zlib');
+    const decoded = Buffer.alloc(meta.original_size, 0x62);
+    decoded.write('ESZIP2.3');
+    const compressed = brotliCompressSync(decoded, { params: {
+      [constants.BROTLI_PARAM_QUALITY]: 2, [constants.BROTLI_PARAM_LGWIN]: 22,
+    } });
+    const ezbr = Buffer.concat([Buffer.from('EZBR'), compressed]);
+    const metadata = { ...meta, compressed_size: ezbr.length };
+    const inventory = { ...row, ezbr_sha256: sha256(ezbr) };
+    const expectedDecoded = { ...expected, providerPackageSha256: inventory.ezbr_sha256 };
+    const parameters = { metadata, inventory, rawArchive: decoded };
+    let observedMaximumBytes;
+    assert.deepEqual(await read({ ...parameters, inspectArchiveRequest: value => { observedMaximumBytes = value; } }),
+      expectedDecoded);
+    assert.equal(observedMaximumBytes, metadata.original_size);
+    assert.deepEqual(await read({ ...parameters, rawArchive: compressed, rawEncoding: 'br' }), expectedDecoded);
+    assert.deepEqual(await read({ ...parameters, rawArchive: ezbr }), expectedDecoded);
+    for (const changed of [
+      { original_size: decoded.length - 1 }, { original_size: decoded.length + 1 },
+      { compressed_size: ezbr.length + 1 },
+    ]) await assert.rejects(read({ ...parameters, metadata: { ...metadata, ...changed } }), { code: 'INVALID_EDGE_SOURCE' });
+    const divergent = Buffer.from(decoded);
+    divergent[decoded.length - 1] ^= 1;
+    await assert.rejects(read({ ...parameters, rawArchive: divergent }), { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ ...parameters, rawArchive: ezbr, metadata: { ...metadata, compressed_size: ezbr.length + 1 } }),
+      { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ ...parameters, rawArchive: compressed, rawEncoding: 'br',
+      metadata: { ...metadata, compressed_size: ezbr.length - 1 } }), { code: 'INVALID_EDGE_SOURCE' });
+  });
+  await t.test('archive limits reject oversized and unsafe metadata before reading and bound returned buffers', async () => {
+    let archiveRequests = 0;
+    for (const changed of [
+      { original_size: 32 * 1024 * 1024 + 1 }, { compressed_size: 8 * 1024 * 1024 + 1 },
+      { original_size: Number.MAX_SAFE_INTEGER + 1 }, { compressed_size: Number.MAX_SAFE_INTEGER + 1 },
+    ]) await assert.rejects(read({ metadata: { ...meta, ...changed }, inspectArchiveRequest: () => { archiveRequests += 1; } }),
+      { code: 'INVALID_EDGE_SOURCE' });
+    assert.equal(archiveRequests, 0);
+    const tooLarge = Buffer.alloc(32 * 1024 * 1024 + 1);
+    tooLarge.write('ESZIP2.3');
+    await assert.rejects(read({ rawArchive: tooLarge }), { code: 'INVALID_EDGE_SOURCE' });
+    const compressedTooLarge = Buffer.alloc(8 * 1024 * 1024 + 1);
+    compressedTooLarge.write('EZBR');
+    await assert.rejects(read({ rawArchive: compressedTooLarge,
+      inventory: { ...row, ezbr_sha256: sha256(compressedTooLarge) } }), { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ rawArchive: compressedTooLarge, rawEncoding: 'br',
+      inventory: { ...row, ezbr_sha256: sha256(Buffer.concat([Buffer.from('EZBR'), compressedTooLarge])) } }),
+      { code: 'INVALID_EDGE_SOURCE' });
+    const prefix = '/tmp/user_fn_' + deploymentId + '/source/supabase/functions/';
+    await assert.rejects(read({ metadata: null, source: files.map(([path, content]) => [prefix + path, content]),
+      rawArchive: compressedTooLarge, inventory: { ...row, ezbr_sha256: sha256(compressedTooLarge) },
+      inspectArchiveRequest: maximum => { assert.equal(maximum, undefined); } }), { code: 'INVALID_EDGE_SOURCE' });
+  });
+  await t.test('unreviewed roots, traversal, absolute and doubled prefixes reject in metadata and filenames', async () => {
+    for (const path of [
+      '../' + relativeEntry, '/functions/' + relativeEntry, 'functions/../' + relativeEntry,
+      'functions/functions/' + relativeEntry, 'supabase/functions/' + relativeEntry,
+      'functions/supabase/functions/' + relativeEntry, 'file:///functions/' + relativeEntry,
+      'functions/%2e%2e/' + relativeEntry, 'functions/' + name + '//index.ts',
+      'functions/' + name + '/./index.ts', 'functions/' + name + '/core.ts',
+    ]) {
+      await assert.rejects(read({ metadata: { ...meta, deno2_entrypoint_path: path } }), { code: 'INVALID_EDGE_SOURCE' });
+      await assert.rejects(read({ source: [[path, files[0][1]], ...cliFiles.slice(1)] }), { code: 'INVALID_EDGE_SOURCE' });
+    }
+  });
+  await t.test('duplicate aliases, missing, extra and changed source bytes reject', async () => {
+    for (const source of [
+      [...cliFiles, files[0]], [...cliFiles, cliFiles[0]], cliFiles.slice(0, -1),
+      [...cliFiles, ['functions/ai-handoff/unreviewed.ts', 'export {};']],
+      [[cliFiles[0][0], 'export {};'], ...cliFiles.slice(1)],
+    ]) await assert.rejects(read({ source }), { code: 'INVALID_EDGE_SOURCE' });
+  });
+  await t.test('deployment identity, version, JWT, sizes and archive digest remain exact', async () => {
+    for (const metadata of [
+      { ...meta, deployment_id: deploymentId.replace(/41$/u, '40') },
+      { ...meta, original_size: 0 }, { ...meta, compressed_size: '1413497' }, { ...meta, module_count: 3.5 },
+    ]) await assert.rejects(read({ metadata }), { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ expectedVersion: 40 }), { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ inventory: { ...row, verify_jwt: true } }), { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ ending: { ...row, version: 42 } }), { code: 'INVALID_EDGE_SOURCE' });
+    const divergent = Buffer.from(archive);
+    divergent[divergent.length - 1] ^= 1;
+    await assert.rejects(read({ rawArchive: divergent }), { code: 'INVALID_EDGE_SOURCE' });
+  });
+});
