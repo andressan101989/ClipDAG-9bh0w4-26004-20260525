@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { resolve } from 'node:path';
 import * as explicitConnection from '../scripts/nelyon-b2-explicit-connection.mjs';
+import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
 const {runB2ExplicitConnection} = explicitConnection;
 const ref='aewwdlvbwpczqyvkwvvj';
 const secret='temporary-test-password';
@@ -990,5 +991,104 @@ test('B2 per-function inventory rejects malformed provider slugs without widenin
     assert.throws(() => explicitConnection.planB2FunctionStage({
       beforeRows: [before, { ...collateral, slug }], contract,
     }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+});
+
+function adoptedAiHandoffFixture() {
+  const adoption = B2_AI_HANDOFF_V42_ADOPTION;
+  const { contract, before, collateral } = individualFunctionFixture();
+  const prior = { ...before, version: adoption.plannedVersion - 1 };
+  const plan = explicitConnection.planB2FunctionStage({ beforeRows: [prior, collateral], contract });
+  const after = { ...prior, version: adoption.observedVersion, ezbr_sha256: adoption.providerPackageSha256 };
+  const providerRow = { ...after, id: adoption.functionId, updated_at: Date.parse(adoption.updatedAt) };
+  const proof = { name: contract.name, version: adoption.observedVersion, verifyJwt: adoption.verifyJwt,
+    sourceSha256: contract.source_sha256, providerPackageSha256: adoption.providerPackageSha256,
+    adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256, evidenceSha256: adoption.evidenceSha256 };
+  return { adoption, plan, contract, prior, collateral, after, providerRow, proof };
+}
+
+test('B2 exact ai-handoff v42 adoption reconciles the original v41 plan and retains complete collateral', async () => {
+  const { adoption, plan, contract, prior, collateral, after, providerRow, proof } = adoptedAiHandoffFixture();
+  assert.equal(plan.expectedVersion, 41);
+  for (const row of [providerRow, { ...providerRow, updated_at: adoption.updatedAt, import_map: adoption.importMap,
+    entrypoint_path: adoption.entrypointPath, source_sha256: adoption.providerSourceSha256 }]) {
+    let reads = 0;
+    let readbacks = 0;
+    const result = await explicitConnection.reconcileB2FunctionStage({ plan, adoption,
+      readRows: async () => { reads++; return [collateral, row]; },
+      readback: async input => {
+        readbacks++;
+        assert.strictEqual(input.inventoryRow, row);
+        assert.equal(input.expectedVersion, 42);
+        assert.deepEqual(input.adoption, adoption);
+        return proof;
+      } });
+    assert.deepEqual(result, { state: 'VERIFIED', receipt: { name: contract.name,
+      before: prior, after, sourceSha256: contract.source_sha256, configSha256: contract.config_sha256,
+      plannedVersion: 41, observedVersion: 42, adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256,
+      evidenceSha256: adoption.evidenceSha256 } });
+    assert.equal(reads, 2);
+    assert.equal(readbacks, 1);
+  }
+});
+
+test('B2 v42 adoption fails closed without the exact approved descriptor and original plan', async () => {
+  const { adoption, plan, contract, prior, collateral, providerRow } = adoptedAiHandoffFixture();
+  for (const candidate of [undefined, null, { ...adoption, observedVersion: 43 },
+    { ...adoption, evidenceSha256: '0'.repeat(64) }, { ...adoption, providerPackageSha256: '0'.repeat(64) },
+    { ...adoption, files: [] }]) {
+    await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, adoption: candidate,
+      readRows: async () => [providerRow, collateral], readback: async () => assert.fail('unapproved adoption must stop') }),
+    { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+  const divergentPlan = explicitConnection.planB2FunctionStage({
+    beforeRows: [{ ...prior, version: 39 }, collateral], contract,
+  });
+  await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan: divergentPlan, adoption,
+    readRows: async () => assert.fail('wrong original plan must fail before provider reads'),
+    readback: async () => assert.fail('wrong original plan must fail before package readback') }),
+  { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  const wrongTarget = explicitConnection.planB2FunctionStage({
+    beforeRows: [{ ...prior, slug: 'cleanup-stale-media-uploads' }, collateral],
+    contract: { ...contract, name: 'cleanup-stale-media-uploads' },
+  });
+  await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan: wrongTarget, adoption,
+    readRows: async () => assert.fail('adoption cannot authorize a different target'), readback: async () => assert.fail('different target') }),
+  { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+});
+
+test('B2 v42 adoption rejects any different live provider identity, metadata, or collateral', async () => {
+  const { adoption, plan, prior, collateral, providerRow, proof } = adoptedAiHandoffFixture();
+  for (const rows of [
+    [prior, collateral], [{ ...providerRow, version: 41 }, collateral], [{ ...providerRow, version: 43 }, collateral],
+    [{ ...providerRow, id: '01010101-0202-0303-0404-050505050505' }, collateral],
+    [{ ...providerRow, updated_at: providerRow.updated_at - 1 }, collateral],
+    [{ ...providerRow, updated_at: undefined }, collateral],
+    [{ ...providerRow, ezbr_sha256: '0'.repeat(64) }, collateral],
+    [{ ...providerRow, verify_jwt: true }, collateral],
+    [{ ...providerRow, import_map: true }, collateral],
+    [{ ...providerRow, entrypoint_path: 'other/index.ts' }, collateral],
+    [{ ...providerRow, source_sha256: '0'.repeat(64) }, collateral],
+    [providerRow, { ...collateral, version: collateral.version + 1 }],
+    [providerRow], [providerRow, collateral, collateral],
+  ]) {
+    await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, adoption,
+      readRows: async () => rows, readback: async () => assert.fail('divergent inventory must not reach readback') }),
+    { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+  for (const patch of [{ version: 41 }, { adoptionSha256: '0'.repeat(64) },
+    { evidenceSha256: '0'.repeat(64) }, { sourceSha256: '0'.repeat(64) },
+    { providerPackageSha256: '0'.repeat(64) }]) {
+    await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, adoption,
+      readRows: async () => [providerRow, collateral], readback: async () => ({ ...proof, ...patch }) }),
+    { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+  for (const patch of [{ id: '01010101-0202-0303-0404-050505050505' },
+    { updated_at: providerRow.updated_at + 1 }, { import_map: true },
+    { entrypoint_path: 'other/index.ts' }, { source_sha256: '0'.repeat(64) }]) {
+    let reads = 0;
+    await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, adoption,
+      readRows: async () => [reads++ === 0 ? providerRow : { ...providerRow, ...patch }, collateral],
+      readback: async () => proof }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
   }
 });

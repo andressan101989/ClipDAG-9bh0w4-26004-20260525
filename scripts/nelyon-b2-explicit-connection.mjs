@@ -10,11 +10,13 @@ import { verifyHermeticMigrationWorkspace, verifyHermeticMigrationManifest, veri
 import { canonicalJson, canonicalB2MigrationConnectionDiagnostic, sha256Hex, verifyMigrationDryRun, executeB2ProtectedMutation, verifyB2ProtectedReleaseMutation } from './nelyon-production-release.mjs';
 import {
   beginB2FunctionDeploymentAttempt,
+  B2_AI_HANDOFF_V42_ADOPTION_SHA256,
   b2FunctionManifestSha256,
   createB2FunctionDeploymentNotStarted,
   markB2FunctionDeploymentIntent,
   reconcileB2FunctionDeploymentTransition,
   resumeB2FunctionDeploymentAttempt,
+  verifyB2AiHandoffV42Adoption,
   verifyB2FunctionDeploymentAttempt,
   verifyB2FunctionDeploymentProof,
 } from './nelyon-b2-function-deployment-proof.mjs';
@@ -1122,13 +1124,44 @@ export function planB2FunctionStage({ beforeRows, contract }) {
   return plan;
 }
 
+function matchesAdoptedFunctionTimestamp(value, expected) {
+  const milliseconds = Date.parse(expected);
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value === milliseconds;
+  return typeof value === 'string' && value.length <= 40
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3}0*)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)
+    && Date.parse(value) === milliseconds;
+}
+
+function verifyAdoptedFunctionRow(row, adoption) {
+  if (!row || row.id !== adoption.functionId || !matchesAdoptedFunctionTimestamp(row.updated_at, adoption.updatedAt)
+    || row.slug !== adoption.name || row.status !== 'ACTIVE' || row.version !== adoption.observedVersion
+    || row.verify_jwt !== adoption.verifyJwt || row.ezbr_sha256 !== adoption.providerPackageSha256
+    // The separate detail readback must always verify these metadata fields.
+    // The inventory endpoint may omit them; any supplied value must agree.
+    || (Object.hasOwn(row, 'import_map') && row.import_map !== adoption.importMap)
+    || (Object.hasOwn(row, 'entrypoint_path') && row.entrypoint_path !== adoption.entrypointPath)
+    || (Object.hasOwn(row, 'source_sha256') && row.source_sha256 !== adoption.providerSourceSha256)) {
+    functionDeploymentFail();
+  }
+}
+
 /** Verify one complete inventory transition around the existing canonical
  * source/EZBR readback. An unchanged provider read cannot authorize replay. */
-export async function reconcileB2FunctionStage({ plan, readRows, readback }) {
+export async function reconcileB2FunctionStage({ plan, readRows, readback, adoption }) {
   if (!b2FunctionPlans.has(plan) || [readRows, readback].some(call => typeof call !== 'function' || types.isProxy(call))) {
     functionDeploymentFail();
   }
   const { name, before, beforeInventory, expectedVersion, verifyJwt, sourceSha256, configSha256 } = plan;
+  let approvedAdoption;
+  if (adoption !== undefined) {
+    try {
+      if (types.isProxy(adoption)) functionDeploymentFail();
+      approvedAdoption = verifyB2AiHandoffV42Adoption(adoption);
+    } catch { functionDeploymentFail(); }
+    if (approvedAdoption.projectRef !== PROJECT || name !== approvedAdoption.name
+      || expectedVersion !== approvedAdoption.plannedVersion || before?.version !== expectedVersion - 1
+      || verifyJwt !== approvedAdoption.verifyJwt) functionDeploymentFail();
+  }
   const unrelated = beforeInventory.filter(row => row.slug !== name);
   const same = (left, right) => canonicalJson(left) === canonicalJson(right);
   async function readTarget() {
@@ -1140,19 +1173,26 @@ export async function reconcileB2FunctionStage({ plan, readRows, readback }) {
   }
   const target = await readTarget();
   const after = target?.identity ?? null;
-  if (same(after, before)) return Object.freeze({ state: 'UNCHANGED' });
-  if (!after || after.version !== expectedVersion || after.verify_jwt !== verifyJwt
+  if (same(after, before) && !approvedAdoption) return Object.freeze({ state: 'UNCHANGED' });
+  const observedVersion = approvedAdoption?.observedVersion ?? expectedVersion;
+  if (!after || after.version !== observedVersion || after.verify_jwt !== verifyJwt
     || after.ezbr_sha256 === before?.ezbr_sha256) functionDeploymentFail();
+  if (approvedAdoption) verifyAdoptedFunctionRow(target.inventoryRow, approvedAdoption);
 
-  const observed = await readback({ inventoryRow: target.inventoryRow, expectedVersion });
-  if (!same(observed ?? null, { name, version: expectedVersion, verifyJwt, sourceSha256,
-    providerPackageSha256: after.ezbr_sha256 })) functionDeploymentFail();
+  const adoptionProof = approvedAdoption ? { adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256,
+    evidenceSha256: approvedAdoption.evidenceSha256 } : {};
+  const observed = await readback({ inventoryRow: target.inventoryRow, expectedVersion: observedVersion,
+    ...(approvedAdoption ? { adoption: approvedAdoption } : {}) });
+  if (!same(observed ?? null, { name, version: observedVersion, verifyJwt, sourceSha256,
+    providerPackageSha256: after.ezbr_sha256, ...adoptionProof })) functionDeploymentFail();
   const confirmed = await readTarget();
   if (!confirmed || !same(confirmed.identity, after) || confirmed.inventoryRow.id !== target.inventoryRow.id) {
     functionDeploymentFail();
   }
+  if (approvedAdoption) verifyAdoptedFunctionRow(confirmed.inventoryRow, approvedAdoption);
   return Object.freeze({ state: 'VERIFIED',
-    receipt: Object.freeze({ name, before, after, sourceSha256, configSha256 }) });
+    receipt: Object.freeze({ name, before, after, sourceSha256, configSha256,
+      ...(approvedAdoption ? { plannedVersion: expectedVersion, observedVersion, ...adoptionProof } : {}) }) });
 }
 
 const PROOF_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;

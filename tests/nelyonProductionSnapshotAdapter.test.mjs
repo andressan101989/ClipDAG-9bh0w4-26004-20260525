@@ -7114,3 +7114,119 @@ test('Deno 2 readback reconciles the exact QA and hosted CLI source roots', asyn
     await assert.rejects(read({ rawArchive: divergent }), { code: 'INVALID_EDGE_SOURCE' });
   });
 });
+
+test('Exact ai-handoff v42 adoption verifies the reviewed source and all provider identities before archive proof', async t => {
+  const adapter = await loadAdapter();
+  const { B2_AI_HANDOFF_V42_ADOPTION: adoption, B2_AI_HANDOFF_V42_ADOPTION_SHA256: adoptionSha256 } =
+    await import('../scripts/nelyon-b2-function-deployment-proof.mjs');
+  assert.equal(sha256(canonicalJson(adoption)), adoptionSha256);
+  const { projectRef, name, functionId, observedVersion, providerPackageSha256, providerSourceSha256 } = adoption;
+  const files = adoption.files.map(file => {
+    const bytes = execFileSync('git', ['show', 'HEAD:' + file.path],
+      { cwd: new URL('../', import.meta.url), maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(sha256(bytes), file.sha256);
+    assert.equal(bytes.length, file.size);
+    return [file.name, bytes];
+  });
+  const scope = { entrypoint: 'supabase/functions/ai-handoff/index.ts', import_map: null,
+    source_files: adoption.files.map(({ path, sha256 }) => ({ path, sha256 }))
+      .sort((left, right) => left.path.localeCompare(right.path)) };
+  const contract = { name, verify_jwt: adoption.verifyJwt, ...scope, source_sha256: sha256(canonicalJson(scope)) };
+  const row = { id: functionId, slug: name, status: 'ACTIVE', version: observedVersion, verify_jwt: adoption.verifyJwt,
+    ezbr_sha256: providerPackageSha256, source_sha256: providerSourceSha256, updated_at: Date.parse(adoption.updatedAt),
+    import_map: adoption.importMap, entrypoint_path: adoption.entrypointPath };
+  const metadata = { deployment_id: projectRef + '_' + functionId + '_' + observedVersion,
+    original_size: adoption.originalSize, compressed_size: adoption.compressedSize,
+    module_count: adoption.moduleCount, deno2_entrypoint_path: adoption.bodyEntrypointPath };
+  const marker = new Error('synthetic archive boundary: no genuine provider archive is supplied');
+  const read = ({ approved = adoption, reviewed = contract, inventory = row, detail = inventory,
+    meta = metadata, source = files, version = observedVersion, inspectArchive = () => {}, archive } = {}) =>
+    adapter.captureReviewedB2FunctionReadback({ token: 'synthetic-only', projectRef, contract: reviewed,
+      inventoryRow: inventory, expectedVersion: version, ...(approved === null ? {} : { adoption: approved }),
+      fetchImpl: async (url, options) => {
+        assert.equal(url.origin, 'https://api.supabase.com');
+        assert.equal(options.method, 'GET');
+        const path = '/v1/projects/' + projectRef + '/functions/' + name;
+        if (url.pathname === path + '/body') {
+          assert.equal(options.headers.Accept, 'multipart/form-data');
+          const form = new FormData();
+          if (meta !== null) form.append('metadata', JSON.stringify(meta));
+          for (const [filename, bytes] of source) form.append('file', new Blob([bytes]), filename);
+          return new Response(form);
+        }
+        assert.equal(url.pathname, path);
+        return jsonResponse(detail);
+      }, readArchive: async request => {
+        assert.deepEqual(request, { token: 'synthetic-only', projectRef, name, maximumBytes: adoption.originalSize });
+        inspectArchive();
+        if (archive === undefined) throw marker;
+        return { bytes: Buffer.from(archive), encoding: 'identity' };
+      } });
+  await t.test('exact descriptor maps the three pinned filenames and Git bytes to the archive verification boundary', async () => {
+    let reads = 0;
+    await assert.rejects(read({ inspectArchive: () => { reads += 1; } }), error => error === marker);
+    await assert.rejects(read({ detail: { ...row, updated_at: adoption.updatedAt },
+      inspectArchive: () => { reads += 1; } }), error => error === marker);
+    assert.equal(reads, 2);
+  });
+  await t.test('ordinary version checking and changed authorization or reviewed source cannot enter the adoption path', async () => {
+    const changedFiles = scope.source_files.map((file, index) => index === 0 ? { ...file, sha256: 'f'.repeat(64) } : file);
+    const changedScope = { ...scope, source_files: changedFiles };
+    let reads = 0;
+    for (const changed of [
+      { approved: null }, { approved: { ...adoption, observedVersion: 43 } },
+      { approved: { ...adoption, evidenceSha256: 'a'.repeat(64) } },
+      { approved: { ...adoption, files: adoption.files.map((file, index) =>
+        index === 0 ? { ...file, name: 'index.ts' } : file) } },
+      { version: adoption.plannedVersion },
+      { reviewed: { ...contract, ...changedScope, source_sha256: sha256(canonicalJson(changedScope)) } },
+    ]) await assert.rejects(read({ ...changed, inspectArchive: () => { reads += 1; } }), { code: 'INVALID_EDGE_SOURCE' });
+    assert.equal(reads, 0);
+  });
+  await t.test('every extended provider row identity and body metadata value is bound to the exact adoption', async () => {
+    let reads = 0;
+    for (const changed of [
+      { id: '01010101-0202-0303-0404-050505050505' },
+      { updated_at: row.updated_at + 1 }, { updated_at: adoption.updatedAt.slice(0, -1) + '+00:00' },
+      { version: observedVersion - 1 }, { verify_jwt: !row.verify_jwt },
+      { source_sha256: 'a'.repeat(64) }, { ezbr_sha256: 'b'.repeat(64) },
+      { entrypoint_path: 'supabase/functions/ai-handoff/index.ts' }, { import_map: true },
+      { import_map_path: 'unreviewed.json' }, { source_sha256: undefined },
+    ]) await assert.rejects(read({ detail: { ...row, ...changed }, inspectArchive: () => { reads += 1; } }),
+      { code: 'INVALID_EDGE_SOURCE' });
+    for (const changed of [
+      { deployment_id: metadata.deployment_id.replace(/42$/u, '41') },
+      { deno2_entrypoint_path: 'functions/ai-handoff/index.ts' },
+      { original_size: metadata.original_size + 1 }, { compressed_size: metadata.compressed_size - 1 },
+      { module_count: metadata.module_count + 1 },
+    ]) await assert.rejects(read({ meta: { ...metadata, ...changed }, inspectArchive: () => { reads += 1; } }),
+      { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ meta: null, inspectArchive: () => { reads += 1; } }), { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(read({ inventory: { ...row, updated_at: row.updated_at + 1 }, detail: row,
+      inspectArchive: () => { reads += 1; } }), { code: 'INVALID_EDGE_SOURCE' });
+    assert.equal(reads, 0);
+  });
+  await t.test('unknown paths, duplicates, omissions and byte divergence are rejected before archive proof', async () => {
+    let reads = 0;
+    const [firstName, firstBytes] = files[0];
+    const edited = Buffer.from(firstBytes);
+    edited[edited.length - 1] ^= 1;
+    for (const source of [
+      files.slice(0, -1), [...files, files[0]], [...files, ['other.ts', Buffer.from('export {};')]],
+      [['/' + firstName, firstBytes], ...files.slice(1)],
+      [['functions/ai-handoff/index.ts', firstBytes], ...files.slice(1)],
+      [[firstName, Buffer.concat([firstBytes, Buffer.from(' ')])], ...files.slice(1)],
+      [[firstName, edited], ...files.slice(1)],
+    ]) await assert.rejects(read({ source, inspectArchive: () => { reads += 1; } }), { code: 'INVALID_EDGE_SOURCE' });
+    assert.equal(reads, 0);
+  });
+  await t.test('matching source and metadata can never replace the real provider archive digest', async () => {
+    const divergent = Buffer.alloc(adoption.compressedSize, 0x61);
+    divergent.write('EZBR');
+    assert.notEqual(sha256(divergent), adoption.providerPackageSha256);
+    let reads = 0;
+    await assert.rejects(read({ archive: divergent, inspectArchive: () => { reads += 1; } }),
+      { code: 'INVALID_EDGE_SOURCE' });
+    assert.equal(reads, 1);
+  });
+});

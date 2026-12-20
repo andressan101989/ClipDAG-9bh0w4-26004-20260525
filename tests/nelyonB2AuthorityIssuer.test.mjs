@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import * as issuerModule from '../scripts/nelyon-private-authority-issuer.mjs';
+import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
 
 import {
   B2_AUTHORITY_INTEGRATION_BASE_SHA,
@@ -974,6 +975,76 @@ test('persistent consent requires the exact protected review and remains revocab
     assert.deepEqual(await recovering.verifyRuntimeReadbackSuccessor(original.capability,
       corrected.capability, next.capability, third.capability), thirdProof);
     const afterEdge = thirdStore.state();
+
+    const adoptionMaterial = { ...thirdMaterial, reviewedSourceSha: 'b'.repeat(40),
+      reviewedSourceTreeSha: 'c'.repeat(40), publicContractSha256: 'c'.repeat(64), runtimeClosureSha256: 'a'.repeat(64) };
+    const adoptionReview = { reviewId: '9117', recordedAt: '2026-12-20T07:00:00Z' };
+    const adoption = await reviewCorrected(adoptionMaterial, adoptionReview);
+    const adoptionStore = makeStore(edgeDispatched);
+    const adoptionController = issuerModule.createB2ReleaseConsentControl(adoptionStore.store);
+    const registerAdoption = (control, reviewed = adoption, adoptionSha256 = B2_AI_HANDOFF_V42_ADOPTION_SHA256) =>
+      control.recordRuntimeReadbackSuccessor(original.capability, corrected.capability, next.capability,
+        reviewed.capability, reviewed.bytes, adoptionSha256);
+    const verifyAdoption = (control, adoptionSha256 = B2_AI_HANDOFF_V42_ADOPTION_SHA256) =>
+      control.verifyRuntimeReadbackSuccessor(original.capability, corrected.capability, next.capability,
+        adoption.capability, adoptionSha256);
+    await assert.rejects(registerAdoption(adoptionController, adoption, '0'.repeat(64)));
+    await assert.rejects(registerAdoption(adoptionController, adoption, null));
+    const prematureApproval = await reviewCorrected(adoptionMaterial,
+      { ...adoptionReview, recordedAt: '2026-12-20T06:14:41Z' });
+    await assert.rejects(registerAdoption(adoptionController, prematureApproval));
+    await assert.rejects(registerAdoption(adoptionController, third));
+    const lateDispatch = structuredClone(edgeDispatched);
+    lateDispatch.consents[0].checkpoints.at(-1).dispatchedAt = B2_AI_HANDOFF_V42_ADOPTION.updatedAt;
+    const lateStore = makeStore(lateDispatch);
+    await assert.rejects(registerAdoption(issuerModule.createB2ReleaseConsentControl(lateStore.store)));
+    assert.equal(lateStore.writes(), 0);
+    assert.equal(adoptionStore.writes(), 0);
+    const adoptionProof = await registerAdoption(adoptionController);
+    assert.equal(adoptionProof.functionAdoptionSha256, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+    assert.equal(adoptionProof.functionFence, dispatch.fence);
+    assert.equal(adoptionProof.functionIntentId, dispatch.intentId);
+    assert.equal(adoptionProof.functionExpectedPostStateSha256, dispatch.expectedPostStateSha256);
+    const adopted = adoptionStore.state();
+    const { runtimeReadbackSuccessor: adoptedReference, ...adoptedPrior } = adopted.consents[0];
+    assert.deepEqual(adoptedPrior, edgeDispatched.consents[0]);
+    assert.deepEqual(adoptedReference, adoptionProof);
+    assert.equal(adopted.consents.length, 1);
+    assert.deepEqual(await registerAdoption(adoptionController), adoptionProof);
+    assert.deepEqual(await verifyAdoption(adoptionController), adoptionProof);
+    await assert.rejects(verifyAdoption(adoptionController, '0'.repeat(64)));
+    await assert.rejects(adoptionController.verifyRuntimeReadbackSuccessor(original.capability, corrected.capability,
+      next.capability, adoption.capability));
+    await assert.rejects(adoptionController.recordRuntimeReadbackSuccessor(original.capability, corrected.capability,
+      next.capability, adoption.capability, adoption.bytes));
+    await assert.rejects(thirdController.recordRuntimeReadbackSuccessor(original.capability, corrected.capability,
+      next.capability, third.capability, third.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256));
+    assert.equal(adoptionStore.writes(), 1);
+    const adoptionRecovery = issuerModule.createB2ReleaseConsentControl(adoptionStore.store, {
+      now: () => '2026-12-20T07:01:00.000Z',
+      verifyEffect: async intent => {
+        assert.equal(intent.intentId, dispatch.intentId);
+        assert.equal(intent.fence, dispatch.fence);
+        return { postStateSha256: dispatch.expectedPostStateSha256, providerReceiptSha256: hash('adopted-provider-receipt') };
+      },
+    });
+    const adoptedEffect = await adoptionRecovery.executeFunctionStage(original.capability, {
+      stage: dispatch.stage, runId: '9604', runAttempt: 1, minimumValidityMs: 125_000,
+      expectedPostStateSha256: dispatch.expectedPostStateSha256,
+    }, { current: async () => assert.fail('adoption of stamped stage may not reserve again') },
+    async () => assert.fail('adoption of stamped stage may not invoke deploy'));
+    assert.equal(adoptedEffect.status, 'VERIFIED');
+    assert.deepEqual(await verifyAdoption(adoptionRecovery), adoptionProof);
+    await assert.rejects(adoptionRecovery.record(adoption.capability, adoption.bytes));
+    const revokedAdoption = signAndRestore(revoke, materialInput, runId, 'revoke');
+    const closedAdoption = await adoptionRecovery.record(revokedAdoption.capability, revokedAdoption.bytes);
+    assert.equal(closedAdoption.status, 'REVOKED');
+    assert.deepEqual(closedAdoption.runtimeReadbackSuccessor, adoptionProof);
+    assert.deepEqual(await verifyAdoption(adoptionRecovery), adoptionProof);
+    await assert.rejects(registerAdoption(adoptionRecovery));
+    await assert.rejects(adoptionRecovery.record(adoption.capability, adoption.bytes));
+    assert.equal(adoptionStore.writes(), 3);
+
     const alreadyVerified = structuredClone(afterEdge); delete alreadyVerified.consents[0].runtimeReadbackSuccessor;
     const noLateRegistration = makeStore(alreadyVerified);
     await assert.rejects(registerThird(issuerModule.createB2ReleaseConsentControl(noLateRegistration.store)));
