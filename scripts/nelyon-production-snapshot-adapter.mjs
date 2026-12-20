@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { get as httpsGet } from 'node:https';
+import { spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { publicAuthorityReceipt, assertAuthorityReceiptMatch } from './nelyon-release-authority-context.mjs';
@@ -18,7 +19,8 @@ import {
   matchesB2AiHandoffV42Entrypoint,
 } from './nelyon-b2-function-deployment-proof.mjs';
 import { promisify, types } from 'node:util';
-import { brotliCompress, constants as zlibConstants } from 'node:zlib';
+import { brotliCompress, brotliDecompress, createBrotliCompress, constants as zlibConstants } from 'node:zlib';
+import { Readable } from 'node:stream';
 // Deliberate function-only ESM edge: source provenance is minted solely by the
 // compiler's artifact verifier. Neither module invokes this edge at import time.
 import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2RecoveryPreflight,
@@ -6862,7 +6864,24 @@ export async function readBoundedB2EdgeArchiveTransport({ maximumBytes, request,
   }
   const first = await readEdgeArchiveAttempt({ request, maximumBytes, now,
     variant: { name: 'PRIMARY', accept: '*/*', acceptEncoding: 'br, identity', timeoutMs: GET_TIMEOUT_MS } });
-  if (first.bytes) return first;
+  if (first.bytes) {
+    if (first.encoding === 'identity' && isDecodedEdgeArchive(first.bytes)) {
+      // The original GET returned decoded ESZIP. Allow one explicit archive
+      // representation read, only if exact-byte reconstruction later fails.
+      let used = false;
+      return { ...first, readStoredRepresentation: async () => {
+        if (used) fail('INVALID_EDGE_SOURCE', 'Edge function archive representation already read');
+        used = true;
+        const alternate = await readEdgeArchiveAttempt({ request, maximumBytes, now,
+          variant: { name: 'STORED_REPRESENTATION', accept: 'application/octet-stream', acceptEncoding: 'br',
+            timeoutMs: GET_TIMEOUT_MS } });
+        if (alternate.bytes) return alternate;
+        fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed ' +
+          JSON.stringify({ attempts: [alternate.diagnostic] }), 'EDGE_ARCHIVE_READBACK', alternate.diagnostic.reason);
+      } };
+    }
+    return first;
+  }
   const attempts = [first.diagnostic];
   const alternate = alternateEdgeArchiveRequest(first.diagnostic, maximumBytes);
   if (alternate) {
@@ -6896,8 +6915,131 @@ export async function readB2EdgeArchive({ token, projectRef, name, maximumBytes 
   });
 }
 const compressEdgeArchive = promisify(brotliCompress);
+const decompressStoredEdgeArchive = promisify(brotliDecompress);
+const EDGE_ARCHIVE_RECONSTRUCTION_BUDGET_MS = 45_000;
 
-async function edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) {
+// EZBR is a Brotli stream with a four-byte marker. The Management API can
+// provide the decoded ESZIP, so reproduce only bounded, reviewed encoder
+// profiles and accept exclusively the published length and complete hash.
+// QA proved q2/window22; CLI v2.120.0 deploy.ts uses q6/default window.
+// The official PATCH function example uses Node's default compressor.
+const primaryEdgeArchiveProfiles = [
+  { name: 'QA_Q2_W22', quality: 2, window: 22 },
+  { name: 'CLI_Q6_DEFAULT', quality: 6 },
+];
+const additionalEdgeArchiveProfiles = [
+  // The published Go native bundler writes via io.Copy to a q6 Brotli
+  // stream. Try the equivalent Node stream shape, never assume its bytes.
+  { name: 'STREAM_Q6_W22', quality: 6, window: 22, streaming: true },
+];
+for (const quality of [0, 1, 2, 3, 4, 5, 6]) {
+  for (const window of [22, 20, 21, 23, 24]) {
+    if ((quality === 2 || quality === 6) && window === 22) continue;
+    additionalEdgeArchiveProfiles.push({ name: `Q${quality}_W${window}`, quality, window });
+  }
+}
+const DEFAULT_EDGE_ARCHIVE_TIMEOUT_MS = 180_000;
+// The documented default high-quality encoder took ~105s on a 13 MiB mixed
+// synthetic ESZIP on the pinned Node runtime. Use an independently killable
+// process for this single final profile rather than extending the fast loop.
+// This static program receives only the capped input on stdin, never credentials.
+const defaultEdgeArchiveProgram = `
+import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { brotliCompressSync } from 'node:zlib';
+const originalSize = Number(process.argv[1]);
+const expectedSize = Number(process.argv[2]);
+const limit = 8 * 1024 * 1024;
+let input, compressed;
+try {
+  if (!Number.isSafeInteger(originalSize) || originalSize < 8 || originalSize > 32 * 1024 * 1024
+    || !Number.isSafeInteger(expectedSize) || expectedSize < 5 || expectedSize > limit) {
+    throw new Error('invalid input');
+  }
+  input = Buffer.alloc(originalSize);
+  let offset = 0;
+  for await (const chunk of process.stdin) {
+    try {
+      if (!Buffer.isBuffer(chunk) || chunk.length > originalSize - offset) throw new Error('invalid input');
+      chunk.copy(input, offset);
+      offset += chunk.length;
+    } finally { if (Buffer.isBuffer(chunk)) chunk.fill(0); }
+  }
+  if (offset !== originalSize) throw new Error('invalid input');
+  compressed = brotliCompressSync(input, { maxOutputLength: limit - 4 });
+  const size = compressed.length + 4;
+  process.stdout.write(JSON.stringify({ size, sha256: size === expectedSize
+    ? createHash('sha256').update('EZBR').update(compressed).digest('hex') : null }));
+} catch (error) {
+  process.stdout.write(JSON.stringify({ error: error?.code === 'ERR_BUFFER_TOO_LARGE' ? 'OUTPUT_LIMIT' : 'COMPRESS_FAILED' }));
+} finally {
+  input?.fill(0);
+  compressed?.fill(0);
+}
+`;
+
+function compressDefaultEdgeArchive(bytes, expectedSize) {
+  return new Promise(resolve => {
+    const output = Buffer.alloc(512);
+    let length = 0;
+    let timer;
+    let settled = false;
+    let timedOut = false;
+    let invalidOutput = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      output.fill(0);
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawn(process.execPath, ['--input-type=module', '-e', defaultEdgeArchiveProgram,
+        String(bytes.length), String(expectedSize)], { env: {}, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    } catch {
+      finish({ error: 'PROCESS_START_FAILED' });
+      return;
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, DEFAULT_EDGE_ARCHIVE_TIMEOUT_MS);
+    timer.unref();
+    child.on('error', () => finish({ error: 'PROCESS_START_FAILED' }));
+    child.stdin.on('error', () => { /* Process close reconciles a failed pipe. */ });
+    child.stdout.on('data', chunk => {
+      try {
+        if (chunk.length > output.length - length) {
+          invalidOutput = true;
+          child.kill('SIGKILL');
+          return;
+        }
+        chunk.copy(output, length);
+        length += chunk.length;
+      } finally { chunk.fill(0); }
+    });
+    child.on('close', code => {
+      if (timedOut) return finish({ error: 'TIMEOUT' });
+      if (invalidOutput || code !== 0) return finish({ error: 'PROCESS_FAILED' });
+      try {
+        const result = JSON.parse(output.subarray(0, length).toString('utf8'));
+        if (Object.keys(result).join(',') === 'error' && ['OUTPUT_LIMIT', 'COMPRESS_FAILED'].includes(result.error)) {
+          return finish(result);
+        }
+        if (Object.keys(result).sort().join(',') === 'sha256,size' && Number.isSafeInteger(result.size)
+          && result.size >= 5 && result.size <= MAX_RESPONSE_BYTES
+          && (result.size === expectedSize ? HASH_PATTERN.test(result.sha256 ?? '') : result.sha256 === null)) {
+          return finish(result);
+        }
+      } catch { /* Invalid child output stays blocked. */ }
+      finish({ error: 'OUTPUT_INVALID' });
+    });
+    child.stdin.end(bytes);
+  });
+}
+
+function edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) {
   if (bytes.length < 5 || bytes.length > maximumBytes) reject();
   const digest = createHash('sha256');
   if (encoding === 'br') {
@@ -6909,21 +7051,142 @@ async function edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) {
     if (bytes.length > MAX_RESPONSE_BYTES || (deno2 && bytes.length !== deno2.compressed_size)) reject();
     return digest.update(bytes).digest('hex');
   }
-
-  // Hosted Deno 2 QA returned decoded ESZIP. Rebuild the observed EZBR encoding and require the provider hash.
   if (!deno2 || bytes.length !== deno2.original_size || !isDecodedEdgeArchive(bytes)) reject();
-  const compressed = await compressEdgeArchive(bytes, { params: {
-    [zlibConstants.BROTLI_PARAM_QUALITY]: 2,
-    [zlibConstants.BROTLI_PARAM_LGWIN]: 22,
-  } });
-  try {
-    if (compressed.length + 4 !== deno2.compressed_size) reject();
-    return digest.update('EZBR').update(compressed).digest('hex');
-  } finally {
-    compressed.fill(0);
-  }
+  return null; // Exactly sized, decoded ESZIP still needs the provider's EZBR proof.
 }
 
+async function compressStreamingEdgeArchive(bytes, params) {
+  const compressor = createBrotliCompress({ params });
+  const source = Readable.from((function* () {
+    for (let offset = 0; offset < bytes.length; offset += 32 * 1024) {
+      yield bytes.subarray(offset, offset + 32 * 1024);
+    }
+  })());
+  const output = Buffer.alloc(MAX_RESPONSE_BYTES - 4);
+  let length = 0;
+  let retained = false;
+  try {
+    for await (const chunk of source.pipe(compressor)) {
+      try {
+        if (chunk.length > output.length - length) {
+          const error = new Error('Edge archive output limit');
+          error.code = 'ERR_BUFFER_TOO_LARGE';
+          throw error;
+        }
+        chunk.copy(output, length);
+        length += chunk.length;
+      } finally { chunk.fill(0); }
+    }
+    retained = true;
+    return output.subarray(0, length);
+  } finally {
+    if (!retained) output.fill(0);
+    source.destroy();
+    compressor.destroy();
+  }
+}
+async function reconstructEdgeArchive(bytes, deno2, expectedSha256, profiles, state) {
+  for (const profile of profiles) {
+    if (state.remainingMs <= 0) return false;
+    const started = performance.now();
+    const params = {
+      ...(profile.quality === undefined ? {} : { [zlibConstants.BROTLI_PARAM_QUALITY]: profile.quality }),
+      ...(profile.window === undefined ? {} : { [zlibConstants.BROTLI_PARAM_LGWIN]: profile.window }),
+    };
+    let compressed;
+    try {
+      compressed = profile.streaming
+        ? await compressStreamingEdgeArchive(bytes, params)
+        : await compressEdgeArchive(bytes, { params, maxOutputLength: MAX_RESPONSE_BYTES - 4 });
+      const size = compressed.length + 4;
+      const matched = size === deno2.compressed_size
+        && createHash('sha256').update('EZBR').update(compressed).digest('hex') === expectedSha256;
+      state.attempts.push({ profile: profile.name, size, matched });
+      if (matched) {
+        if (profile.name !== primaryEdgeArchiveProfiles[0].name) {
+          console.warn('Edge function archive reconstruction verified ' + JSON.stringify({ profile: profile.name,
+            originalSize: deno2.original_size, compressedSize: size }));
+        }
+        return true;
+      }
+    } catch (error) {
+      const code = types.isProxy(error) ? null : Object.getOwnPropertyDescriptor(error ?? {}, 'code')?.value;
+      state.attempts.push({ profile: profile.name,
+        error: code === 'ERR_BUFFER_TOO_LARGE' ? 'OUTPUT_LIMIT' : 'COMPRESS_FAILED' });
+    } finally {
+      compressed?.fill(0);
+      state.remainingMs -= performance.now() - started;
+    }
+  }
+  return false;
+}
+
+async function verifyEdgeArchiveReadback(archive, deno2, maximumBytes, expectedSha256, reject) {
+  if (!archive || typeof archive !== 'object' || !Buffer.isBuffer(archive.bytes)) reject();
+  const { bytes, encoding, readStoredRepresentation } = archive;
+  try {
+    const wireDigest = edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject);
+    if (wireDigest !== null) {
+      if (wireDigest !== expectedSha256) reject();
+      return;
+    }
+    const state = { remainingMs: EDGE_ARCHIVE_RECONSTRUCTION_BUDGET_MS, attempts: [] };
+    if (await reconstructEdgeArchive(bytes, deno2, expectedSha256, primaryEdgeArchiveProfiles, state)) return;
+    let representation = 'UNAVAILABLE';
+    if (typeof readStoredRepresentation === 'function' && !types.isProxy(readStoredRepresentation)) {
+      let alternate;
+      try {
+        alternate = await readStoredRepresentation();
+        if (!alternate || typeof alternate !== 'object' || !Buffer.isBuffer(alternate.bytes)) reject();
+      }
+      catch (error) {
+        const diagnostic = readSnapshotDiagnostic(error);
+        if (diagnostic?.phase !== 'EDGE_ARCHIVE_READBACK') throw error;
+        representation = 'TRANSPORT_FAILED';
+      }
+      if (alternate !== undefined) {
+        if (!Buffer.isBuffer(alternate.bytes)) reject();
+        try {
+          const alternateDigest = edgeArchiveSha256(alternate.bytes, alternate.encoding, deno2, maximumBytes, reject);
+          if (alternateDigest !== null) {
+            if (alternateDigest !== expectedSha256) reject();
+            let decoded;
+            try {
+              const compressed = alternate.encoding === 'br' ? alternate.bytes : alternate.bytes.subarray(4);
+              decoded = await decompressStoredEdgeArchive(compressed, { maxOutputLength: deno2.original_size });
+              if (!decoded.equals(bytes)) reject();
+            } catch { reject(); }
+            finally { decoded?.fill(0); }
+            console.warn('Edge function archive stored representation verified ' +
+              JSON.stringify({ encoding: alternate.encoding, originalSize: deno2.original_size,
+                compressedSize: deno2.compressed_size }));
+            return;
+          }
+          if (!bytes.equals(alternate.bytes)) reject();
+          representation = 'SAME_DECODED_ESZIP';
+        } finally { alternate.bytes.fill(0); }
+      }
+    }
+    if (await reconstructEdgeArchive(bytes, deno2, expectedSha256, additionalEdgeArchiveProfiles, state)) return;
+    const defaultResult = await compressDefaultEdgeArchive(bytes, deno2.compressed_size);
+    if (defaultResult.error) state.attempts.push({ profile: 'API_DEFAULT', error: defaultResult.error });
+    else {
+      const matched = defaultResult.size === deno2.compressed_size && defaultResult.sha256 === expectedSha256;
+      state.attempts.push({ profile: 'API_DEFAULT', size: defaultResult.size, matched });
+      if (matched) {
+        console.warn('Edge function archive reconstruction verified ' + JSON.stringify({ profile: 'API_DEFAULT',
+          originalSize: deno2.original_size, compressedSize: defaultResult.size }));
+        return;
+      }
+    }
+    fail('INVALID_EDGE_SOURCE', 'Edge function archive reconstruction failed ' + JSON.stringify({
+      originalSize: deno2.original_size, expectedCompressedSize: deno2.compressed_size, representation,
+      attempts: state.attempts, budgetExhausted: state.remainingMs <= 0,
+    }), 'EDGE_ARCHIVE_RECONSTRUCTION', state.remainingMs <= 0 ? 'BUDGET_EXHAUSTED' : 'EXACT_PACKAGE_MISMATCH');
+  } finally {
+    bytes.fill(0);
+  }
+}
 /** Read a candidate recovery effect without invoking a function or returning its source. */
 export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow,
   projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive, adoption }) {
@@ -7043,14 +7306,9 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     // Bound the decoded archive to the exact sizes of the already verified
     // Deno 2 metadata. The other response transports keep their 8 MiB limit.
     const maximumBytes = deno2 ? Math.max(deno2.original_size, deno2.compressed_size) : MAX_RESPONSE_BYTES;
-    const { bytes, encoding } = await readArchive({ token, projectRef, name,
+    const archive = await readArchive({ token, projectRef, name,
       ...(maximumBytes > MAX_RESPONSE_BYTES ? { maximumBytes } : {}) });
-    if (!Buffer.isBuffer(bytes)) reject();
-    try {
-      if (await edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject) !== inventory.ezbr_sha256) reject();
-    } finally {
-      bytes.fill(0);
-    }
+    await verifyEdgeArchiveReadback(archive, deno2, maximumBytes, inventory.ezbr_sha256, reject);
   }
   if (checkedMetadata((await read('')).body).id !== before.id) reject();
   return Object.freeze({ name, version: inventory.version, verifyJwt: verify_jwt, sourceSha256: source_sha256,

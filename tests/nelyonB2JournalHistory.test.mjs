@@ -332,6 +332,38 @@ test('a verified migration permits one append-only authenticated runtime success
   }
   const archiveRevoked = revoke(archiveRepaired);
   blocked(archiveRevoked, state(archiveRevoked.revision + 1, [...archiveRevoked.consents, row('6')]));
+
+  const encoding = { ...archiveRepair, materialSha256: '7'.repeat(64), reviewedSourceSha: 'c'.repeat(40),
+    reviewedSourceTreeSha: '8'.repeat(40), runtimeClosureSha256: '1'.repeat(64), approvalSha256: '4'.repeat(64),
+    approvalReference: { ...ref('115'), evidence: 'dg==' }, predecessorMaterialSha256: archiveRepair.materialSha256,
+    predecessorReviewedSourceSha: archiveRepair.reviewedSourceSha };
+  const addEncoding = previous => advance(previous, release => { release.runtimeArchiveEncodingRepair = clone(encoding); });
+  const encodingRepaired = addEncoding(archiveRepaired);
+  assert.equal(check(archiveRepaired, encodingRepaired), true);
+  assert.equal(check(encodingRepaired, verifyEdge(encodingRepaired)), true);
+  assert.equal(check(encodingRepaired, revoke(encodingRepaired)), true);
+  blocked(repaired, addEncoding(repaired));
+  blocked(verifyEdge(archiveRepaired), addEncoding(verifyEdge(archiveRepaired)));
+  blocked(archiveRevoked, addEncoding(archiveRevoked));
+  for (const [key, value] of [
+    ['materialSha256', archiveRepair.materialSha256], ['reviewedSourceSha', repair.reviewedSourceSha],
+    ['predecessorMaterialSha256', repair.materialSha256], ['predecessorReviewedSourceSha', readback.reviewedSourceSha],
+    ['approvalReference', archiveRepair.approvalReference], ['functionAdoptionSha256', '0'.repeat(64)],
+    ['functionFence', edge.fence + 1], ['functionIntentId', 'f'.repeat(64)],
+    ['functionExpectedPostStateSha256', 'd'.repeat(64)], ['functionDispatchedAt', at(12)],
+    ['functionStage', 'function:cleanup-stale-media-uploads'],
+  ]) blocked(archiveRepaired, advance(archiveRepaired, release => {
+    release.runtimeArchiveEncodingRepair = { ...encoding, [key]: value };
+  }));
+  blocked(archiveRepaired, advance(archiveRepaired, release => {
+    release.runtimeArchiveEncodingRepair = { ...encoding }; delete release.runtimeArchiveEncodingRepair.functionAdoptionSha256;
+  }));
+  for (const key of ['runtimeCorrection', 'runtimeSuccessor', 'runtimeReadbackSuccessor', 'runtimeReadbackRepair',
+    'runtimeArchiveTransportRepair', 'runtimeArchiveEncodingRepair']) {
+    blocked(encodingRepaired, advance(encodingRepaired, value => { delete value[key]; }));
+  }
+  const encodingRevoked = revoke(encodingRepaired);
+  blocked(encodingRevoked, state(encodingRevoked.revision + 1, [...encodingRevoked.consents, row('7')]));
 });
 
 test('completion is permitted only by verifying the final dispatched checkpoint', () => {

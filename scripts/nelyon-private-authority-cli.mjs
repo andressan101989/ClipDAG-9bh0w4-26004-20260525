@@ -2077,7 +2077,7 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     || approvedSha === correctionSha) throw new Error('blocked');
   const revisions = [];
   let ancestor = correctionSha;
-  while (ancestor !== approvedSha && revisions.length < 6) {
+  while (ancestor !== approvedSha && revisions.length < 7) {
     revisions.unshift(ancestor);
     ancestor = git('show', '-s', '--format=%P', ancestor);
     if (!shaPattern.test(ancestor)) throw new Error('blocked');
@@ -2093,8 +2093,10 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     || revisions[2] !== '4ae3bb30b4819ae80b0a4a6c3121e2f0b7ecdb00')) throw new Error('blocked');
   const repair = revisions.length >= 5;
   if (repair && revisions[3] !== 'e7b55474cbb9960fb1d9e84939c654b73d903720') throw new Error('blocked');
-  const archiveTransport = revisions.length === 6;
+  const archiveTransport = revisions.length >= 6;
   if (archiveTransport && revisions[4] !== 'a4e72ebc64acb73f9eb8d8e895cf8bef4ab3183c') throw new Error('blocked');
+  const archiveEncoding = revisions.length === 7;
+  if (archiveEncoding && revisions[5] !== 'bb4058d0188f7f114ca2633791018ebb3f5ab1b7') throw new Error('blocked');
   const allowed = new Set([
     '.github/workflows/nelyon-production-release.yml',
     'scripts/nelyon-private-authority-cli.mjs',
@@ -2178,7 +2180,7 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     'tests/nelyonProductionSnapshotAdapter.test.mjs',
     'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
   ]);
-  const allowedLinks = [allowed, successorAllowed, readbackAllowed, adoptionAllowed, repairAllowed, archiveTransportAllowed];
+  const allowedLinks = [allowed, successorAllowed, readbackAllowed, adoptionAllowed, repairAllowed, archiveTransportAllowed, archiveTransportAllowed];
   const lineage = [approvedSha, ...revisions];
   for (const [index, revision] of revisions.entries()) verifyChangedPaths(lineage[index], revision, allowedLinks[index]);
   const prepare = source => prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: source,
@@ -2202,6 +2204,7 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     ...(adoption ? { adoption, functionAdoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256 } : {}),
     ...(repair ? { thirdCorrectedMaterial: reviewedMaterials[3] } : {}),
     ...(archiveTransport ? { fourthCorrectedMaterial: reviewedMaterials[4] } : {}),
+    ...(archiveEncoding ? { fifthCorrectedMaterial: reviewedMaterials[5] } : {}),
     correctedMaterial });
 }
 
@@ -2314,6 +2317,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
   const readbackSuccessorReference = await control.readRuntimeReadbackSuccessorReference(approval);
   const readbackRepairReference = await control.readRuntimeReadbackRepairReference(approval);
   const archiveTransportRepairReference = await control.readRuntimeArchiveTransportRepairReference(approval);
+  const archiveEncodingRepairReference = await control.readRuntimeArchiveEncodingRepairReference(approval);
   function authenticateTechnicalReview(reviewedMaterial, recordedReference) {
     const scope = reviewedMaterial.scope;
     if (!recordedReference || recordedReference.reviewedSourceSha !== scope.reviewedSourceSha
@@ -2346,16 +2350,23 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
           await control.verifyRuntimeReadbackRepair(approval, firstApproval, successorApproval, readbackApproval, repairApproval,
             correction.functionAdoptionSha256);
           if (correction.fourthCorrectedMaterial) {
-            const transportApproval = authenticateTechnicalReview(correction.correctedMaterial, archiveTransportRepairReference);
+            const transportApproval = authenticateTechnicalReview(correction.fifthCorrectedMaterial ?? correction.correctedMaterial, archiveTransportRepairReference);
             await control.verifyRuntimeArchiveTransportRepair(approval, firstApproval, successorApproval, readbackApproval, repairApproval, transportApproval,
               correction.functionAdoptionSha256);
-          } else if (archiveTransportRepairReference !== null) throw new Error('blocked');
-        } else if (readbackRepairReference !== null || archiveTransportRepairReference !== null) throw new Error('blocked');
-      } else if (readbackSuccessorReference !== null || readbackRepairReference !== null || archiveTransportRepairReference !== null) throw new Error('blocked');
+            if (correction.fifthCorrectedMaterial) {
+              const encodingApproval = authenticateTechnicalReview(correction.correctedMaterial, archiveEncodingRepairReference);
+              await control.verifyRuntimeArchiveEncodingRepair(approval, firstApproval, successorApproval, readbackApproval,
+                repairApproval, transportApproval, encodingApproval, correction.functionAdoptionSha256);
+            } else if (archiveEncodingRepairReference !== null) throw new Error('blocked');
+          } else if (archiveTransportRepairReference !== null || archiveEncodingRepairReference !== null) throw new Error('blocked');
+        } else if (readbackRepairReference !== null || archiveTransportRepairReference !== null
+          || archiveEncodingRepairReference !== null) throw new Error('blocked');
+      } else if (readbackSuccessorReference !== null || readbackRepairReference !== null
+        || archiveTransportRepairReference !== null || archiveEncodingRepairReference !== null) throw new Error('blocked');
     } else if (successorReference !== null || readbackSuccessorReference !== null || readbackRepairReference !== null
-      || archiveTransportRepairReference !== null) throw new Error('blocked');
+      || archiveTransportRepairReference !== null || archiveEncodingRepairReference !== null) throw new Error('blocked');
   } else if (correctionReference !== null || successorReference !== null || readbackSuccessorReference !== null
-    || readbackRepairReference !== null || archiveTransportRepairReference !== null) throw new Error('blocked');
+    || readbackRepairReference !== null || archiveTransportRepairReference !== null || archiveEncodingRepairReference !== null) throw new Error('blocked');
   const renewal = createB2ReleaseEvidenceRenewal({ releaseId, approvedSha: sha, approvedTreeSha: material.scope.reviewedSourceTreeSha,
     token, fetchImpl, repository, backupPolicy: policy.supabase.backup });
   const archive = createR2B2CheckpointArchive(r2Config);
