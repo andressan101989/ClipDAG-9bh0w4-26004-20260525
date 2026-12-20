@@ -3096,10 +3096,13 @@ test('V2 B2 migration capture uses the complete new catalog scope and rejects mi
   const afterCron={...cron,count:1,items:[{jobid:'57',jobname:contract.jobname,schedule:contract.schedule,
     database:contract.database,username:contract.username,active:true,nodename:'localhost',nodeport:5432,
     command_sha256:sha256(contract.command),legacy_normalized_command_sha256:contract.normalized_command_sha256}]};
+  const inheritedLints = [{ name: 'synthetic_existing_policy', level: 'INFO', facing: 'EXTERNAL',
+    categories: ['SECURITY'], metadata: { name: 'synthetic_relation', type: 'table', schema: 'private' } }];
+  const inherited = adapter.normalizeSecurityAdvisors({ lints: inheritedLints });
   const baseline={migration_count:1,latest_migration:'20261107053930_web_control_centers_b1_qa_c3_draft_list_recovery',
     evidence_digests:{migrations:sha256(canonicalJson(['20261107053930_web_control_centers_b1_qa_c3_draft_list_recovery'])),
-      cron_security:sha256(canonicalJson({complete:true,cron:[],security_findings:[]}))}};
-  const predecessor={ledgerSha256:sha256(canonicalJson(beforeRows)),cron,historicalAdvisorItems:[]};
+      cron_security:sha256(canonicalJson({complete:true,cron:[],security_findings:inherited.items}))}};
+  const predecessor={ledgerSha256:sha256(canonicalJson(beforeRows)),cron,historicalAdvisorItems:inherited.items};
   const databaseRecords=successorCatalog.records.filter(row=>row.kind!=='function_inventory');
   const hostedKeys=new Set(hostedSharedCatalog.map(row=>row.kind+'\0'+row.value.identity));
   const catalog=[...databaseRecords.filter(row=>!['function_acl','relation_acl'].includes(row.kind)
@@ -3131,19 +3134,79 @@ test('V2 B2 migration capture uses the complete new catalog scope and rejects mi
       }
       if(query===adapter.RPC_SECURITY_ATTESTATION_SQL) {
         assert.deepEqual(JSON.parse(parameters[0]),adapter.reviewedB2DatabaseFunctionRequestsV2());
-        return jsonResponse(matrix.rows,201);
+        const rows=structuredClone(matrix.rows);
+        const rpc=rows.find(row=>row.name==='schedule_my_publication_draft_v1');
+        if(mode==='functionGrants')rpc.execute.anon=true;
+        if(mode==='wrongNamedArgument')rpc.identity_arguments=rpc.identity_arguments.replace('p_draft_id','p_other_id');
+        return jsonResponse(rows,201);
       }
       assert.equal(query,adapter.B2_RELATION_ACL_SQL_V2);
       const rows=structuredClone(relationRows);
       if(mode==='grants')rows.find(row=>row.identity==='private.publication_scheduler_ticks_b2').access.authenticated=true;
+      if(mode==='forceRls')rows.find(row=>row.identity==='private.publication_scheduler_ticks_b2').forceRls=false;
       return jsonResponse(rows,201);
     }});
   const result=await capture();
   assert.equal(result.state,'VERIFIED');assert.equal(result.catalog.count,115);
   assert.equal(result.catalog.sha256,sha256(canonicalJson(databaseRecords)));
+  const schedulerTables = [
+    'publication_schedule_attempts', 'publication_schedule_commands', 'publication_schedule_materializations',
+    'publication_schedule_policy', 'publication_scheduler_ticks_b2', 'publication_schedules',
+  ];
+  const schedulerRpcs = new Set([
+    'cancel_my_publication_schedule_v1', 'list_my_publication_schedules_v1', 'reschedule_my_publication_v1',
+    'retry_my_publication_schedule_v1', 'schedule_my_publication_draft_v1',
+  ]);
+  const introduced = [
+    ...schedulerTables.map(name => ({ name: 'rls_enabled_no_policy', level: 'INFO', facing: 'EXTERNAL',
+      categories: ['SECURITY'], metadata: { name, type: 'table', schema: 'private' } })),
+    ...matrix.rows.filter(row => schedulerRpcs.has(row.name)).map(row => ({
+      name: 'authenticated_security_definer_function_executable', level: 'WARN', facing: 'EXTERNAL',
+      categories: ['SECURITY'], metadata: { name: row.name, schema: 'public', language: 'plpgsql',
+        arguments: row.identity_arguments, security_definer: true },
+    })),
+  ];
+  assert.equal(introduced.length, 11);
+  const authority = { successorCatalog, migrationPrestate: predecessor,
+    securityAdvisor: { baselineItems: inherited.items, baselineSha256: inherited.sha256 } };
+  const live = { lints: [...inheritedLints, ...introduced] };
+  const advisorInput = { authority, database: result, advisorBody: live,
+    attestedRpcIdentities: new Set(), effectiveExceptions: [], removedFindings: null };
+  assert.throws(() => adapter.validateB2PostReleaseAdvisorDelta(inherited.items, adapter.normalizeSecurityAdvisors(live).items),
+    { code: 'REMOTE_POSTCHECK_FAILED' });
+  const projected = adapter.projectB2ReleaseAdvisorBaseline(advisorInput);
+  const newException = adapter.normalizeSecurityAdvisors({ lints: [introduced[0]] }).items[0];
+  assert.throws(() => adapter.projectB2ReleaseAdvisorBaseline({ ...advisorInput, effectiveExceptions: [
+    { advisor_fingerprint: newException.fingerprint },
+  ] }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  assert.deepEqual(projected.security_findings, adapter.normalizeSecurityAdvisors(live).items,
+    'the successor baseline must retain all verified new findings');
+  for (const invalid of [
+    { lints: introduced },
+    { lints: live.lints.slice(0, -1) },
+    { lints: [...live.lints, structuredClone(introduced[0])] },
+    { lints: [...live.lints, { ...introduced[0],
+      metadata: { ...introduced[0].metadata, name: 'unreviewed_relation' } }] },
+    { lints: [...inheritedLints, ...introduced.map(lint => lint.metadata.name === 'schedule_my_publication_draft_v1'
+      ? { ...lint, metadata: { ...lint.metadata, arguments: 'p_draft_id uuid' } } : lint)] },
+    { lints: [...inheritedLints, ...introduced.map(lint => lint.metadata.name === 'publication_schedule_policy'
+      ? { ...lint, metadata: { ...lint.metadata, type: 'view' } } : lint)] },
+    { lints: [...inheritedLints, ...introduced.map(lint => lint.metadata.name === 'retry_my_publication_schedule_v1'
+      ? { ...lint, metadata: { ...lint.metadata, security_definer: false } } : lint)] },
+  ]) assert.throws(() => adapter.projectB2ReleaseAdvisorBaseline({ ...advisorInput, advisorBody: invalid }));
+  assert.throws(() => adapter.projectB2ReleaseAdvisorBaseline({ ...advisorInput, database: structuredClone(result) }),
+    { code: 'REMOTE_POSTCHECK_FAILED' });
+  assert.throws(() => adapter.projectB2ReleaseAdvisorBaseline({ ...advisorInput, authority: {
+    ...authority, migrationPrestate: { ...predecessor, historicalAdvisorItems: [] },
+  } }), { code: 'REMOTE_BASELINE_MISMATCH' });
+  const altered = structuredClone(authority);
+  altered.successorCatalog.records.find(row => row.kind === 'relation_acl'
+    && row.identity === 'private.publication_scheduler_ticks_b2').expectedCanonicalJson = '{}';
+  assert.throws(() => adapter.projectB2ReleaseAdvisorBaseline({ ...advisorInput, authority: altered }),
+    { code: 'REMOTE_POSTCHECK_FAILED' });
   assert.equal(queries.includes(adapter.B2_CATALOG_SQL),false);
   assert.equal(queries.includes(adapter.B2_RELATION_ACL_SQL),false);
-  for(mode of ['missing','grants','missingInherited','changedInherited','changedShared','changedPolicy','duplicateInherited','unknownInherited'])await assert.rejects(capture(),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
+  for(mode of ['missing','grants','forceRls','functionGrants','wrongNamedArgument','missingInherited','changedInherited','changedShared','changedPolicy','duplicateInherited','unknownInherited'])await assert.rejects(capture(),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
   mode='exact';
   await assert.rejects(capture({...successorCatalog,schemaVersion:1}),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
   await assert.rejects(capture({...successorCatalog,records:successorCatalog.records.filter(row=>

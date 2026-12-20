@@ -72,7 +72,7 @@ test('reviewed material resolves before an observation and matches the material 
   }
 });
 
-test('runtime correction Git boundary accepts one infrastructure-only child and rejects productive or unrelated drift', () => {
+test('runtime correction Git boundary accepts two reviewed infrastructure-only links and rejects productive or unrelated drift', () => {
   const repo = createCandidateRepositoryFixture({ isolated: true });
   try {
     const root = repo.repositoryRoot;
@@ -97,8 +97,29 @@ test('runtime correction Git boundary accepts one infrastructure-only child and 
     assert.equal(correctedMaterial.scope.manifestSha256, material.scope.manifestSha256);
     assert.equal(correctedMaterial.scope.policySha256, material.scope.policySha256);
     assert.notEqual(correctedMaterial.scope.runtimeClosureSha256, material.scope.runtimeClosureSha256);
-    const indirect = commit(infrastructure, '// Another synthetic child.\n');
-    assert.throws(() => check(indirect));
+    const indirect = commit('scripts/nelyon-b2-explicit-connection.mjs', '\n// Synthetic inventory correction.\n');
+    const linked = check(indirect);
+    assert.equal(linked.material.scope.reviewedSourceSha, repo.approvedSha);
+    assert.equal(linked.firstCorrectedMaterial.scope.reviewedSourceSha, direct);
+    assert.deepEqual(linked.firstCorrectedMaterial.manifest, material.manifest);
+    assert.equal(linked.correctedMaterial.scope.reviewedSourceSha, indirect);
+    assert.deepEqual(linked.correctedMaterial.manifest, material.manifest);
+    assert.notEqual(linked.correctedMaterial.scope.runtimeClosureSha256, correctedMaterial.scope.runtimeClosureSha256);
+    assert.throws(() => check(commit(infrastructure, '// Third, unauthorized correction.\n')));
+    git('switch', '--detach', direct);
+    for (const [file, suffix] of [
+      [material.manifest.migration.path, '\n-- Synthetic SQL drift.\n'],
+      ['.github/nelyon-production-release-policy.json', '\n'],
+      ['README.md', '\nSynthetic unrelated drift.\n'],
+    ]) {
+      git('switch', '--detach', direct);
+      assert.throws(() => check(commit(file, suffix)));
+    }
+    git('switch', '--detach', repo.approvedSha);
+    const side = commit(infrastructure, '\n// Competing lineage.\n');
+    git('switch', '--detach', direct);
+    git('merge', '--no-ff', '--strategy=ours', '-m', 'synthetic merge boundary', side);
+    assert.throws(() => check(git('rev-parse', 'HEAD')));
     for (const [file, suffix] of [
       [material.manifest.migration.path, '\n-- Synthetic SQL drift.\n'],
       ['.github/nelyon-production-release-policy.json', '\n'],
@@ -772,19 +793,80 @@ test('persistent consent requires the exact protected review and remains revocab
     assert.throws(() => issuerModule.validateB2JournalTransition(pending, combined));
     const verified = structuredClone(successor); verified.revision++;
     verified.consents[0].checkpoints.at(-1).status = 'VERIFIED';
-    verified.consents[0].checkpoints.at(-1).verifiedAt = at;
+    verified.consents[0].checkpoints.at(-1).verifiedAt = '2026-11-24T12:00:00.000Z';
     assert.equal(issuerModule.validateB2JournalTransition(successor, verified), true);
     const resumed = makeStore(verified);
     const resumedController = issuerModule.createB2ReleaseConsentControl(resumed.store);
     assert.deepEqual(await resumedController.recordRuntimeCorrection(original.capability, corrected.capability, corrected.bytes), proof);
     assert.equal(resumed.writes(), 0);
+    const nextMaterial = { ...correctedMaterial, reviewedSourceSha: 'd'.repeat(40),
+      reviewedSourceTreeSha: 'e'.repeat(40), publicContractSha256: 'd'.repeat(64), runtimeClosureSha256: 'e'.repeat(64) };
+    const nextReview = { reviewId: '9113', recordedAt: '2026-11-25T11:32:00Z' };
+    const next = await reviewCorrected(nextMaterial, nextReview);
+    const nextIdentity = issuerModule.computeB2ReleaseMaterialScope(nextMaterial);
+    const registerNext = (control, prior = corrected, reviewed = next, evidence = reviewed.bytes) =>
+      control.recordRuntimeSuccessor(original.capability, prior.capability, reviewed.capability, evidence);
+    assert.equal(await resumedController.readRuntimeSuccessorReference(original.capability), null);
+    await assert.rejects(resumedController.verifyRuntimeSuccessor(original.capability, corrected.capability, next.capability));
+    await assert.rejects(registerNext(controller), 'second succession requires verified migration');
+    await assert.rejects(registerNext(resumedController, other));
+    await assert.rejects(registerNext(resumedController, corrected, next, corrected.bytes));
+    for (const invalid of [
+      corrected,
+      await reviewCorrected({ ...nextMaterial, reviewedSourceSha: SHA }, nextReview),
+      await reviewCorrected({ ...nextMaterial, reviewedSourceSha: correctedMaterial.reviewedSourceSha }, nextReview),
+      await reviewCorrected({ ...nextMaterial, reviewedSourceTreeSha: correctedMaterial.reviewedSourceTreeSha }, nextReview),
+      await reviewCorrected({ ...nextMaterial, runtimeClosureSha256: correctedMaterial.runtimeClosureSha256 }, nextReview),
+      await reviewCorrected({ ...nextMaterial, manifestSha256: 'c'.repeat(64) }, nextReview),
+      await reviewCorrected({ ...nextMaterial, policySha256: 'c'.repeat(64) }, nextReview),
+      await reviewCorrected({ ...nextMaterial, baselineSha: 'c'.repeat(40) }, nextReview),
+      await reviewCorrected(nextMaterial, { ...nextReview, reviewId: '9110' }),
+      await reviewCorrected(nextMaterial, { ...nextReview, recordedAt: '2026-11-24T11:59:00Z' }),
+      await reviewCorrected(nextMaterial, { ...nextReview, actorId: 914 }),
+      await reviewCorrected(nextMaterial, { ...nextReview, environmentId: 714 }),
+      await reviewCorrected(nextMaterial, { ...nextReview, keyPair: generateKeyPairSync('ed25519') }),
+    ]) await assert.rejects(registerNext(resumedController, corrected, invalid));
+    assert.equal(resumed.writes(), 0);
+    const edgeReserved = structuredClone(verified); edgeReserved.revision++;
+    edgeReserved.consents[0].checkpoints.push({ ...checkpoints.at(-1),
+      stage: 'function:ai-handoff', status: 'PENDING', runId: '9600', fence: edgeReserved.revision,
+      enteredAt: '2026-11-24T12:01:00.000Z', dispatchedAt: null, verifiedAt: null,
+      intentId: hash('edge-intent'), expectedPostStateSha256: hash('edge-state') });
+    const reserved = makeStore(edgeReserved);
+    await assert.rejects(registerNext(issuerModule.createB2ReleaseConsentControl(reserved.store)));
+    assert.equal(reserved.writes(), 0);
+    const nextProof = await registerNext(resumedController);
+    assert.equal(nextProof.materialSha256, nextIdentity.sha256);
+    assert.equal(nextProof.predecessorMaterialSha256, proof.materialSha256);
+    assert.equal(nextProof.predecessorReviewedSourceSha, proof.reviewedSourceSha);
+    assert.equal(nextProof.migrationIntentId, proof.migrationIntentId);
+    assert.equal(nextProof.migrationFence, proof.migrationFence);
+    assert.equal(nextProof.migrationExpectedPostStateSha256, proof.migrationExpectedPostStateSha256);
+    assert.equal(nextProof.migrationVerifiedAt, verified.consents[0].checkpoints.at(-1).verifiedAt);
+    assert.equal(nextProof.approvalReference.evidence, next.bytes.toString('base64'));
+    assert.equal(resumed.writes(), 1);
+    const both = resumed.state();
+    const { runtimeSuccessor, ...prior } = both.consents[0];
+    assert.deepEqual(prior, verified.consents[0]);
+    assert.deepEqual(runtimeSuccessor, nextProof);
+    assert.equal(both.consents.length, 1);
+    assert.deepEqual(await registerNext(resumedController), nextProof);
+    assert.deepEqual(await resumedController.readRuntimeSuccessorReference(original.capability), nextProof);
+    assert.deepEqual(await resumedController.verifyRuntimeSuccessor(original.capability, corrected.capability, next.capability), nextProof);
+    assert.deepEqual(await resumedController.verifyRuntimeCorrection(original.capability, corrected.capability), proof);
+    await assert.rejects(resumedController.verifyRuntimeSuccessor(original.capability, other.capability, next.capability));
+    await assert.rejects(registerNext(resumedController, corrected, await reviewCorrected(
+      { ...nextMaterial, reviewedSourceSha: 'f'.repeat(40) }, { ...nextReview, reviewId: '9114' })));
+    await assert.rejects(resumedController.record(next.capability, next.bytes));
+    assert.equal(resumed.writes(), 1);
     const revocation = signAndRestore(revoke, materialInput, runId, 'revoke');
-    for (const initial of [successor, verified]) {
+    for (const initial of [successor, verified, both]) {
       const isolated = makeStore(initial);
       const closedController = issuerModule.createB2ReleaseConsentControl(isolated.store);
       const revoked = await closedController.record(revocation.capability, revocation.bytes);
       assert.equal(revoked.status, 'REVOKED');
       assert.deepEqual(revoked.runtimeCorrection, proof);
+      assert.deepEqual(revoked.runtimeSuccessor, initial.consents[0].runtimeSuccessor);
       assert.deepEqual(revoked.checkpoints, initial.consents[0].checkpoints);
       assert.equal(isolated.writes(), 1);
       await assert.rejects(closedController.readActive(original.capability));
@@ -792,6 +874,12 @@ test('persistent consent requires the exact protected review and remains revocab
       await assert.rejects(closedController.record(corrected.capability, corrected.bytes));
       assert.deepEqual(await closedController.verifyRuntimeCorrection(original.capability, corrected.capability), proof,
         'revocation preserves authenticated runtime evidence for read-only reconciliation');
+      await assert.rejects(registerNext(closedController));
+      if (initial.consents[0].runtimeSuccessor) {
+        await assert.rejects(closedController.record(next.capability, next.bytes));
+        assert.deepEqual(await closedController.verifyRuntimeSuccessor(original.capability, corrected.capability, next.capability),
+          nextProof);
+      }
     }
   });
   const genesis = Buffer.from('{"consents":[],"revision":0,"schemaVersion":2}\n');

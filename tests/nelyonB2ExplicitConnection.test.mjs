@@ -898,7 +898,8 @@ test('B2 single-function launch calls the existing closed CLI exactly once', asy
     args: ['functions', 'deploy', 'ai-handoff', '--project-ref', ref, '--use-api'],
     env: { SUPABASE_ACCESS_TOKEN: token }, shell: false, timeoutMs: 120_000, maxBuffer: 1_048_576 }]);
   await assert.rejects(launch, { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
-  for (const invalid of [{ name: '../ai-handoff' }, { projectRef: 'q'.repeat(20) }, { binaryPath: 'untrusted-cli' }]) {
+  for (const invalid of [{ name: '../ai-handoff' }, { name: 'process_dag_reward' },
+    { projectRef: 'q'.repeat(20) }, { binaryPath: 'untrusted-cli' }]) {
     assert.throws(() => explicitConnection.prepareB2FunctionLaunch({ ...request, ...invalid }),
       { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
   }
@@ -909,7 +910,7 @@ function individualFunctionFixture() {
   const name = 'ai-handoff';
   const contract = { name, verify_jwt: false, source_sha256: 'a'.repeat(64), config_sha256: 'b'.repeat(64) };
   const before = { slug: name, status: 'ACTIVE', verify_jwt: false, version: 4, ezbr_sha256: '1'.repeat(64) };
-  const collateral = { slug: 'another-reviewed-function', status: 'ACTIVE', verify_jwt: true,
+  const collateral = { slug: 'process_dag_reward', status: 'ACTIVE', verify_jwt: true,
     version: 9, ezbr_sha256: '2'.repeat(64) };
   const after = { ...before, version: 5, ezbr_sha256: '3'.repeat(64) };
   const providerRow = { ...after, id: '01010101-0202-0303-0404-050505050505' };
@@ -922,6 +923,7 @@ function individualFunctionFixture() {
 test('B2 per-function recovery reads the exact provider version and package before issuing a receipt', async () => {
   const { plan, contract, before, collateral, after, providerRow, proof } = individualFunctionFixture();
   assert.equal(plan.expectedVersion, 5);
+  assert.deepEqual(plan.beforeInventory, [before, collateral]);
   let fetches = 0;
   let readbacks = 0;
   const result = await explicitConnection.reconcileB2FunctionStage({ plan, readRows: async () => {
@@ -948,7 +950,8 @@ test('B2 per-function recovery keeps an unchanged provider state unresolved', as
 
 test('B2 per-function recovery rejects collateral drift and unreviewed target changes', async () => {
   const { plan, before, collateral, after, proof } = individualFunctionFixture();
-  for (const rows of [[after], [after, { ...collateral, verify_jwt: false }], [after, collateral, collateral],
+  for (const rows of [[after], [after, { ...collateral, verify_jwt: false }],
+    [after, { ...collateral, ezbr_sha256: '9'.repeat(64) }], [after, collateral, collateral],
     [after, collateral, { ...collateral, slug: 'undeclared-function' }],
     [{ ...after, version: 6 }, collateral], [{ ...after, ezbr_sha256: before.ezbr_sha256 }, collateral]]) {
     await assert.rejects(explicitConnection.reconcileB2FunctionStage({ plan, readRows: async () => rows,
@@ -975,4 +978,17 @@ test('B2 per-function plan permits one initial worker deployment and rejects any
     { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
   assert.throws(() => explicitConnection.planB2FunctionStage({ beforeRows: [before, before], contract }),
     { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  assert.throws(() => explicitConnection.planB2FunctionStage({ beforeRows: [before, collateral],
+    contract: { ...contract, name: collateral.slug, verify_jwt: collateral.verify_jwt } }),
+    { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+});
+
+test('B2 per-function inventory rejects malformed provider slugs without widening deployment scope', () => {
+  const { before, collateral, contract } = individualFunctionFixture();
+  for (const slug of ['', '_leading', '-leading', 'Process_dag_reward', 'process/dag_reward',
+    'process dag reward', 'process_dag_reward..', 'é', 'a'.repeat(64)]) {
+    assert.throws(() => explicitConnection.planB2FunctionStage({
+      beforeRows: [before, { ...collateral, slug }], contract,
+    }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
 });
