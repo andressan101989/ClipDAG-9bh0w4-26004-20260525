@@ -7453,3 +7453,144 @@ test('Bounded native Edge archive transport accepts byte-safe fragmentation and 
     assert.equal(transport.warnings.length, 0);
   });
 });
+
+test('Decoded ESZIP reconstruction accepts only exact EZBR across reviewed profiles and one stored representation read', async t => {
+  const adapter = await loadAdapter();
+  const { brotliCompressSync, createBrotliCompress, constants } = await import('node:zlib');
+  const { Readable } = await import('node:stream');
+  const projectRef = 'x'.repeat(20), name = 'ai-handoff';
+  const entrypoint = 'supabase/functions/ai-handoff/index.ts';
+  const source = 'export const fixture = 1;\n';
+  const scope = { entrypoint, import_map: null, source_files: [{ path: entrypoint, sha256: sha256(source) }] };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha256(canonicalJson(scope)) };
+  // Mixed, nontrivial source-like payload, rather than a repeated-byte archive
+  // whose encoded streams can coincide across compression profiles.
+  const decoded = Buffer.concat([Buffer.from('ESZIP2.3'), Buffer.from(Array.from({ length: 16000 }, (_, index) =>
+    'export const module_' + index + ' = { id: ' + (index * 104729 % 10000019) +
+    ', route: "/publications/' + (index % 89) + '", fixture: "' +
+    (index % 7 === 0 ? 'extra content ' + (index * 7919 % 999983) : 'shared source text') + '" };\n'
+  ).join(''))]);
+  assert.ok(decoded.length > 1024 * 1024);
+  function encode(bytes, quality, window) {
+    const params = { ...(quality === undefined ? {} : { [constants.BROTLI_PARAM_QUALITY]: quality }),
+      ...(window === undefined ? {} : { [constants.BROTLI_PARAM_LGWIN]: window }) };
+    return Buffer.concat([Buffer.from('EZBR'), brotliCompressSync(bytes, { params })]);
+  }
+  const q2 = encode(decoded, 2, 22);
+  const q6 = encode(decoded, 6);
+  const q4 = encode(decoded, 4, 21);
+  assert.notEqual(sha256(q2), sha256(q6));
+  assert.notEqual(sha256(q2), sha256(q4));
+  assert.notEqual(sha256(q6), sha256(q4));
+  const chunks = [];
+  const compressor = createBrotliCompress({ params: {
+    [constants.BROTLI_PARAM_QUALITY]: 6, [constants.BROTLI_PARAM_LGWIN]: 22,
+  } });
+  const pieces = [];
+  for (let offset = 0; offset < decoded.length; offset += 32768) pieces.push(decoded.subarray(offset, offset + 32768));
+  for await (const chunk of Readable.from(pieces).pipe(compressor)) chunks.push(chunk);
+  const streamedQ6 = Buffer.concat([Buffer.from('EZBR'), ...chunks]);
+  assert.notEqual(sha256(streamedQ6), sha256(q6));
+
+  function fixture({ original = decoded, returned = original, archive = q4, expectedHash = sha256(archive),
+    representations, missingArchive = false } = {}) {
+    const row = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE', version: 1,
+      verify_jwt: false, import_map: false, ezbr_sha256: expectedHash };
+    const deploymentId = projectRef + '_' + row.id + '_' + row.version;
+    row.entrypoint_path = '/tmp/user_fn_' + deploymentId + '/source/' + entrypoint;
+    const requests = [];
+    let archiveReads = 0;
+    const read = () => adapter.captureReviewedB2FunctionReadback({ token: 'synthetic-only', projectRef, contract,
+      inventoryRow: row, expectedVersion: 1, fetchImpl: async url => {
+        if (!url.pathname.endsWith('/body')) return jsonResponse(row);
+        const form = new FormData();
+        form.append('metadata', JSON.stringify({ deployment_id: deploymentId, original_size: original.length,
+          compressed_size: archive.length, module_count: 1, deno2_entrypoint_path: 'ai-handoff/index.ts' }));
+        form.append('file', new Blob([source]), 'ai-handoff/index.ts');
+        return new Response(form);
+      }, readArchive: async () => {
+        archiveReads += 1;
+        if (missingArchive) return undefined;
+        if (!representations) return { bytes: Buffer.from(returned), encoding: 'identity' };
+        return adapter.readBoundedB2EdgeArchiveTransport({ maximumBytes: Math.max(original.length, archive.length),
+          request: async ({ accept, acceptEncoding, timeoutMs }) => {
+            requests.push({ accept, acceptEncoding, timeoutMs });
+            const next = representations[requests.length - 1];
+            assert.ok(next, 'unexpected additional archive GET');
+            if (next.status !== undefined) {
+              return Object.assign(Readable.from([]), { statusCode: next.status, headers: {}, complete: true });
+            }
+            return Object.assign(Readable.from([Buffer.from(next.bytes)]), { statusCode: 200,
+              headers: { 'content-encoding': next.encoding }, complete: true });
+          }, warn: () => {},
+        });
+      } });
+    return { read, requests, getArchiveReads: () => archiveReads };
+  }
+  const primary = { accept: '*/*', acceptEncoding: 'br, identity', timeoutMs: 15000 };
+  const stored = { accept: 'application/octet-stream', acceptEncoding: 'br', timeoutMs: 15000 };
+  await t.test('official CLI q6 and bounded q4/window21 succeed only on exact package identity', async () => {
+    for (const archive of [q6, q4, streamedQ6]) {
+      const scenario = fixture({ archive });
+      const result = await scenario.read();
+      assert.equal(result.providerPackageSha256, sha256(archive));
+      assert.equal(scenario.getArchiveReads(), 1);
+    }
+  });
+  await t.test('official default q11 is verified using the isolated child on a varied fixture', async () => {
+    const original = Buffer.from(decoded.subarray(0, 256 * 1024));
+    const archive = encode(original);
+    assert.notEqual(sha256(archive), sha256(encode(original, 2, 22)));
+    assert.notEqual(sha256(archive), sha256(encode(original, 6)));
+    const scenario = fixture({ original, archive });
+    assert.equal((await scenario.read()).providerPackageSha256, sha256(archive));
+    assert.equal(scenario.getArchiveReads(), 1);
+  });
+  await t.test('one explicit stored BR GET verifies both exact hash and consistency with the initial decoded bytes', async () => {
+    const scenario = fixture({ archive: q4, representations: [
+      { bytes: decoded, encoding: 'identity' }, { bytes: q4.subarray(4), encoding: 'br' },
+    ] });
+    assert.equal((await scenario.read()).providerPackageSha256, sha256(q4));
+    assert.deepEqual(scenario.requests, [primary, stored]);
+    assert.equal(scenario.getArchiveReads(), 1);
+  });
+  await t.test('an unchanged decoded alternate or unavailable representation continues only the remaining local profiles', async () => {
+    for (const alternate of [{ bytes: decoded, encoding: 'identity' }, { status: 406 }]) {
+      const scenario = fixture({ archive: q4, representations: [{ bytes: decoded, encoding: 'identity' }, alternate] });
+      assert.equal((await scenario.read()).providerPackageSha256, sha256(q4));
+      assert.deepEqual(scenario.requests, [primary, stored]);
+    }
+  });
+  await t.test('exact raw hash with inconsistent decoded bytes, raw hash divergence and divergent second decoded bytes are terminal', async () => {
+    const editedDecoded = Buffer.from(decoded);
+    editedDecoded[editedDecoded.length - 1] ^= 1;
+    const editedRaw = Buffer.from(q4);
+    editedRaw[editedRaw.length - 1] ^= 1;
+    for (const representations of [
+      [{ bytes: editedDecoded, encoding: 'identity' }, { bytes: q4.subarray(4), encoding: 'br' }],
+      [{ bytes: decoded, encoding: 'identity' }, { bytes: editedRaw, encoding: 'identity' }],
+      [{ bytes: decoded, encoding: 'identity' }, { bytes: editedDecoded, encoding: 'identity' }],
+    ]) {
+      const scenario = fixture({ archive: q4, representations });
+      await assert.rejects(scenario.read(), { code: 'INVALID_EDGE_SOURCE' });
+      assert.deepEqual(scenario.requests, [primary, stored], 'do not retry a divergent representation');
+    }
+  });
+  await t.test('all profile lengths without the exact SHA, wrong declared length and missing archive remain blocked', async () => {
+    const original = Buffer.from(decoded.subarray(0, 128 * 1024));
+    const archive = encode(original, 2, 22);
+    await assert.rejects(fixture({ original, archive, expectedHash: 'a'.repeat(64) }).read(), error => {
+      assert.equal(error.code, 'INVALID_EDGE_SOURCE');
+      assert.deepEqual(adapter.readSnapshotDiagnostic(error), { phase: 'EDGE_ARCHIVE_RECONSTRUCTION', category: 'EXACT_PACKAGE_MISMATCH' });
+      const diagnostic = JSON.parse(error.message.slice(error.message.indexOf('{')));
+      assert.equal(diagnostic.expectedCompressedSize, archive.length);
+      assert.ok(diagnostic.attempts.length > 2);
+      assert.ok(diagnostic.attempts.every(attempt => attempt.matched !== true));
+      assert.doesNotMatch(error.message, /synthetic-only|a{64}|export const module_/u);
+      return true;
+    });
+    await assert.rejects(fixture({ original, archive: Buffer.concat([archive, Buffer.from('x')]),
+      expectedHash: sha256(archive) }).read(), { code: 'INVALID_EDGE_SOURCE' });
+    await assert.rejects(fixture({ missingArchive: true }).read(), { code: 'INVALID_EDGE_SOURCE' });
+  });
+});
