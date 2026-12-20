@@ -200,6 +200,109 @@ function verifyReviewedB2Catalog(catalog, expected) {
   }
 }
 
+// These canonical projections are verified independently from the exact
+// inherited migration DDL in the disposable PostgreSQL 17 proof. The V2
+// archive predates this hosted-shared-table reconciliation and its original
+// 115-record digest remains immutable.
+export const B2_SHARED_MEDIA_CATALOG_V2 = Object.freeze([
+  ['index', 'public.chat_message_asset_unique',
+    '5afc84425619bdff7651df7b0c1f29c6616f1c21267ad9be05f1364ebfdb1007'],
+  ['index', 'public.chat_message_content_unique',
+    'e6f6304cbc9668b30e23d1ecb79c47b0180c984002f5a7fd998171ad521bea65'],
+  ['index', 'public.creator_premium_media_asset_uidx',
+    'fb4a7cd7266a2d7b09443baed8f904cc39fdf0fd719597e78f29bf7ffb21c56e'],
+  ['index', 'public.creator_premium_media_content_slot_uidx',
+    'da16a8995a4cc9a950bc8621fbd7efdccc5e1180daef808055d09730e8ad9830'],
+  ['index', 'public.marketplace_dispute_evidence_position_unique',
+    'ebb5281d94b89fc019654406e0fd1c3420f80e1b7e33a3ceec3b6b52cf0e47a4'],
+  ['index', 'public.marketplace_dispute_seller_evidence_position_unique',
+    'b50b1122c5d535d3f61660790f5cc87917791151e8037066004ddfa7763fb01a'],
+  ['index', 'public.marketplace_product_one_cover_uidx',
+    '26b43f242e5a78e37d98bd83acfdce7305f2b0899be8b8c0bc9567b09f7f1235'],
+  ['index', 'public.marketplace_return_label_link_unique',
+    '16f5cd5bff82d49e459640ff114b3210b8ce91f2757005a9c59b6e912afcbd09'],
+  ['index', 'public.media_assets_c1_cleanup_due_idx',
+    '56b68d93011a35d8252881d034ab8f6664ce3ae2e89fd565ff0b5d10951b718a'],
+  ['index', 'public.media_assets_cleanup_idx',
+    '84e2600b883bcc971d1fb33bf1e25ff3b25f4d93b4f7e65d6870424cc13af2f1'],
+  ['index', 'public.media_assets_owner_created_idx',
+    '69475c19ea515582a2ee82406255d8e78f1d0c1ff1fff34ea4530549c3e2ba16'],
+  ['index', 'public.media_assets_stale_idx',
+    'be05e46ae1c56feeceb127119bec729ff945a449e6d0299dc301f0a3ac728ddf'],
+  ['index', 'public.story_media_slot_position_unique',
+    '78528bf0665c4778f5c0c64ae9d586959e254b51bd093d75ca5e7ab451ce2c26'],
+  ['policy', 'public.media_asset_links.media_asset_links_story_visible_read',
+    'b1d34188bacc2ac4491078a817c239513b1d7303a3e4c5e4ff7975e1b27c2de8'],
+  ['policy', 'public.media_assets.media_assets_owner_read',
+    '2b5d40a5e85053d2e86c86dd220977bf83ba368ccab6dc4075db7df271dd9713'],
+  ['relation', 'public.media_asset_links',
+    '1cd939577e03b1219d97603f80dc8870ff9721e0edfd8ca1152505562ca216d4'],
+  ['relation', 'public.media_assets',
+    'cccca9743f9e7727f7b8987f67ea71de7fda28a64b435d015906917253723664'],
+  ['trigger', 'public.media_asset_links.media_asset_links_guard_creator_premium',
+    '26cd5c616523b868ca983e1387364eceeb9beca0722f830bde66921fc1438ce7'],
+].map(([kind, identity, sha256]) => Object.freeze({ kind, identity, sha256 })));
+
+const B2_SHARED_MEDIA_FIXTURE_FIELDS_V2 = new Map([
+  ['relation\0public.media_assets', 'definitionSha256'],
+  ['relation\0public.media_asset_links', 'definitionSha256'],
+  ['policy\0public.media_assets.media_assets_owner_read', 'usingSha256'],
+]);
+
+/** Prove the complete known inherited rows against source-generated catalog
+ * digests. Names alone are never sufficient to exclude an inherited row. */
+export function verifyB2ProductionSharedCatalogV2(catalog) {
+  if (!Array.isArray(catalog) || types.isProxy(catalog)) b2SnapshotReject();
+  const descriptors = Object.getOwnPropertyDescriptors(catalog);
+  if (Reflect.ownKeys(descriptors).length !== catalog.length + 1) b2SnapshotReject();
+  const rows = new Map();
+  for (let index = 0; index < catalog.length; index++) {
+    const descriptor = descriptors[index];
+    if (!descriptor || !Object.hasOwn(descriptor, 'value') || !descriptor.enumerable) b2SnapshotReject();
+    const row = descriptor.value;
+    b2Exact(row, ['kind', 'value']);
+    b2Data(row.value);
+    const key = row.kind + '\0' + row.value.identity;
+    if (rows.has(key)) b2SnapshotReject();
+    rows.set(key, row.value);
+  }
+  for (const { kind, identity, sha256: expected } of B2_SHARED_MEDIA_CATALOG_V2) {
+    const value = rows.get(kind + '\0' + identity);
+    if (!value || sha256(canonicalJson(value).trimEnd()) !== expected) b2SnapshotReject();
+  }
+  return true;
+}
+
+/** Preserve the exact admitted V2 proof and its receipt identity. Only three
+ * fields were approximated in its disposable predecessor fixture. Their
+ * complete hosted values must first match the reviewed source proof. All
+ * other B2 rows, ACLs and fixture projections remain an exact comparison. */
+export function verifyReviewedB2MigrationCatalogV2(catalog, expected) {
+  verifyB2ProductionSharedCatalogV2(catalog);
+  const expectedByKey = new Map(expected.map(record => [record.kind + '\0' + record.identity, record]));
+  const knownHistorical = new Set(B2_SHARED_MEDIA_CATALOG_V2.map(record => record.kind + '\0' + record.identity));
+  const projected = [];
+  for (const actual of catalog) {
+    b2Exact(actual, ['kind', 'value']);
+    b2Data(actual.value);
+    const key = actual.kind + '\0' + actual.value.identity;
+    const fixtureField = B2_SHARED_MEDIA_FIXTURE_FIELDS_V2.get(key);
+    if (fixtureField) {
+      const record = expectedByKey.get(key);
+      if (!record) b2SnapshotReject();
+      const fixtureValue = JSON.parse(record.expectedCanonicalJson);
+      if (!HASH_PATTERN.test(fixtureValue[fixtureField] ?? '')) b2SnapshotReject();
+      projected.push({ kind: actual.kind, value: { ...actual.value, [fixtureField]: fixtureValue[fixtureField] } });
+    } else if (knownHistorical.has(key)) {
+      if (expectedByKey.has(key)) b2SnapshotReject();
+    } else {
+      projected.push(actual);
+    }
+  }
+  verifyReviewedB2Catalog(projected, expected);
+  return true;
+}
+
 // Pure private projection comparison. Capture separately verifies protected
 // source parity, full ACLs, Finance and canonical evidence before retaining it.
 export function verifyB2PrivateObservations({ authorityContext, manifest, stage, requestedAt,
@@ -7189,7 +7292,9 @@ async function captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCa
       const value = relationsByIdentity.get(row.identity);
       if (!value || value.owner !== row.owner || value.rls !== row.rls || value.forceRls !== row.forceRls) b2SnapshotReject();
     }
-    verifyReviewedB2Catalog([...catalog, ...normalized.items.map(b2FunctionAclRecord), ...relations.map(b2RelationAclRecord)], expected);
+    const completeCatalog = [...catalog, ...normalized.items.map(b2FunctionAclRecord), ...relations.map(b2RelationAclRecord)];
+    if (version === 2) verifyReviewedB2MigrationCatalogV2(completeCatalog, expected);
+    else verifyReviewedB2Catalog(completeCatalog, expected);
     return Object.freeze({ count: expected.length, sha256: sha256(canonicalJson(expected)) });
   } catch (error) { b2SnapshotReject(error); }
 }

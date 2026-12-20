@@ -8392,6 +8392,15 @@ function assertV2MaterialForBaseline(material, code) {
   }
 }
 
+// The caller must obtain this separate runtime anchor from the authenticated
+// journal correction. The original approved material remains immutable.
+function v2RuntimeAnchor(scope, runtimeAnchorSha, code) {
+  if (runtimeAnchorSha === undefined) return scope.reviewedSourceSha;
+  if (typeof runtimeAnchorSha !== 'string' || !SHA_PATTERN.test(runtimeAnchorSha)
+    || runtimeAnchorSha === scope.reviewedSourceSha) deny(code, 'V2 corrected runtime anchor is invalid');
+  return runtimeAnchorSha;
+}
+
 function assertV2NoChangePlan(plan, { releaseId, approvedSha, baselineSha, currentSha }, code) {
   const resources = plan?.resources;
   if (plan?.schema_version !== 1 || plan.result !== 'NO PRODUCTIVE CHANGES'
@@ -8463,11 +8472,12 @@ export function verifyV2CronOperation(tick, { cron, after } = {}) {
  * below; snapshot adds the existing owner-baseline metadata. Neither workflow
  * completion nor a V1 receipt is accepted as a substitute for that poststate. */
 export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postcheck,
-  postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline }) {
+  postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline, runtimeAnchorSha }) {
   const code = 'INVALID_V2_BASELINE';
   try {
     assertV2MaterialForBaseline(material, code);
     const scope = material.scope;
+    v2RuntimeAnchor(scope, runtimeAnchorSha, code);
     if (owner !== policy.owner || owner !== 'andressan101989' || source !== 'owner-control-plane'
       || policy.baseline_authority?.owner !== owner || policy.baseline_authority.source !== source
       || policy.baseline_authority.workflow_may_promote !== false
@@ -8533,7 +8543,7 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
       }
     }
     assertV2NoChangePlan(postcheck.plan, { releaseId: material.releaseId,
-      approvedSha: scope.reviewedSourceSha, baselineSha: scope.reviewedSourceSha }, code);
+      approvedSha: scope.reviewedSourceSha, baselineSha: scope.reviewedSourceSha, currentSha: runtimeAnchorSha }, code);
     const priorRelease = { kind: 'post-release', release_id: material.releaseId,
       manifest_sha256: scope.manifestSha256, postcheck_evidence_sha256: postcheckReceiptSha256 };
     if (snapshot.candidate_sha !== scope.reviewedSourceSha || snapshot.project_ref !== scope.projectRef
@@ -8608,11 +8618,12 @@ export function verifyV2BaselineSuccessor(options) {
   // exact installed successor. This also reconstructs an interrupted receipt
   // without another policy write; any third baseline remains a hard conflict.
   const proposal = proposeV2VerifiedBaseline({ ...options, currentBaseline: options.policy?.baseline });
-  const { commit, material, successorPolicyBytes, postcheckReceiptSha256 } = options;
+  const { commit, material, successorPolicyBytes, postcheckReceiptSha256, runtimeAnchorSha } = options;
+  const parentSha = v2RuntimeAnchor(material.scope, runtimeAnchorSha, code);
   if (!commit || commit.source !== 'owner-control-plane' || commit.verified !== true
-    || commit.protectedBranch !== 'main' || commit.parentSha !== material.scope.reviewedSourceSha
+    || commit.protectedBranch !== 'main' || commit.parentSha !== parentSha
     || !SHA_PATTERN.test(commit.sha ?? '') || !SHA_PATTERN.test(commit.treeSha ?? '')
-    || commit.sha === material.scope.reviewedSourceSha
+    || commit.sha === parentSha || commit.sha === material.scope.reviewedSourceSha
     || canonicalJson(commit.changedPaths) !== canonicalJson([V2_POLICY_PATH])
     || canonicalJson(options.currentBaseline) !== canonicalJson(proposal.policy.baseline)
     || !(typeof successorPolicyBytes === 'string' || successorPolicyBytes instanceof Uint8Array)
@@ -8624,16 +8635,18 @@ export function verifyV2BaselineSuccessor(options) {
     approvedTreeSha: material.scope.reviewedSourceTreeSha, baselineSha: proposal.policy.baseline.sha,
     predecessorBaselineSha: material.scope.baselineSha, predecessorPolicySha256: material.scope.policySha256,
     policySha256: proposal.digest, commitSha: commit.sha, treeSha: commit.treeSha,
-    postcheckReceiptSha256, baselineEvidenceSha256: proposal.evidence.evidence_sha256 };
+    postcheckReceiptSha256, baselineEvidenceSha256: proposal.evidence.evidence_sha256,
+    ...(runtimeAnchorSha === undefined ? {} : { runtimeAnchorSha }) };
 }
 
 /** The caller must pin baselineReceipt to the verified current journal and
  * compile plan from fresh provider/Git observations; this pure check does not
  * turn a retained receipt into present owner consent or mutation authority. */
 export function verifyV2FinalPlan({ material, postcheckReceiptSha256, baselineReceipt, plan,
-  policySha256, currentSha, currentTreeSha }) {
+  policySha256, currentSha, currentTreeSha, runtimeAnchorSha }) {
   const code = 'INVALID_V2_FINAL_PLAN';
   assertV2MaterialForBaseline(material, code);
+  const parentSha = v2RuntimeAnchor(material.scope, runtimeAnchorSha, code);
   if (baselineReceipt?.schemaVersion !== 1 || baselineReceipt.result !== 'BASELINE_VERIFIED'
     || baselineReceipt.releaseId !== material.releaseId || baselineReceipt.materialSha256 !== material.sha256
     || baselineReceipt.approvedSha !== material.scope.reviewedSourceSha
@@ -8641,11 +8654,14 @@ export function verifyV2FinalPlan({ material, postcheckReceiptSha256, baselineRe
     || baselineReceipt.baselineSha !== material.scope.reviewedSourceSha
     || baselineReceipt.predecessorBaselineSha !== material.scope.baselineSha
     || baselineReceipt.predecessorPolicySha256 !== material.scope.policySha256
+    || baselineReceipt.runtimeAnchorSha !== runtimeAnchorSha
+    || Object.hasOwn(baselineReceipt, 'runtimeAnchorSha') !== (runtimeAnchorSha !== undefined)
     || !B2_HEX64.test(postcheckReceiptSha256 ?? '')
     || baselineReceipt.postcheckReceiptSha256 !== postcheckReceiptSha256
     || !B2_HEX64.test(policySha256 ?? '') || baselineReceipt.policySha256 !== policySha256
     || !B2_HEX64.test(baselineReceipt.baselineEvidenceSha256 ?? '')
-    || !SHA_PATTERN.test(currentSha ?? '') || baselineReceipt.commitSha !== currentSha
+    || !SHA_PATTERN.test(currentSha ?? '') || currentSha === parentSha
+    || currentSha === material.scope.reviewedSourceSha || baselineReceipt.commitSha !== currentSha
     || !SHA_PATTERN.test(currentTreeSha ?? '') || baselineReceipt.treeSha !== currentTreeSha) {
     deny(code, 'final plan does not match the exact verified baseline successor and postcheck');
   }
@@ -8654,7 +8670,8 @@ export function verifyV2FinalPlan({ material, postcheckReceiptSha256, baselineRe
   return { schemaVersion: 1, result: 'FINAL_PLAN_VERIFIED', releaseId: material.releaseId,
     materialSha256: material.sha256, currentSha, currentTreeSha, policySha256,
     baselineSha: baselineReceipt.baselineSha, postcheckReceiptSha256,
-    baselineReceiptSha256: sha256Hex(canonicalJson(baselineReceipt)), planSha256: sha256Hex(canonicalJson(plan)) };
+    baselineReceiptSha256: sha256Hex(canonicalJson(baselineReceipt)), planSha256: sha256Hex(canonicalJson(plan)),
+    ...(runtimeAnchorSha === undefined ? {} : { runtimeAnchorSha }) };
 }
 
 const FINANCE_STATUSES = new Set(['pending', 'processing', 'completed', 'failed', 'reversed']);

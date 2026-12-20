@@ -27,6 +27,8 @@ import {
   B2_DATABASE_RELATION_SCOPE_V2,
   B2_RELATION_ACL_SQL as relationAclSqlV1,
   B2_RELATION_ACL_SQL_V2,
+  B2_SHARED_MEDIA_CATALOG_V2,
+  verifyB2ProductionSharedCatalogV2,
   reviewedB2DatabaseFunctionRequests,
   reviewedB2DatabaseFunctionRequestsV2,
   RPC_SECURITY_ATTESTATION_SQL,
@@ -389,6 +391,107 @@ const schedule = (draft, cmd = command(), local = due, zone = 'UTC', offset = 'n
   `select public.schedule_my_publication_draft_v1('${draft}',${revision},'${cmd}',${local},'${zone}',${offset})`;
 const createDraft = (asset = privateAssets[0], kind = 'photo', actor = owner) => JSON.parse(userScalar(
   `select public.create_my_publication_draft_v1('${command()}','${kind}','schedule test','Sin musica','{}',array[${(Array.isArray(asset) ? asset : [asset]).map(id => `'${id}'::uuid`).join(',')}])`, actor));
+// In the same disposable PostgreSQL cluster, materialize the exact inherited
+// shared-media DDL in an empty database. This proof compares catalog metadata
+// only; the two non-B2 dependency stubs provide signatures for PostgreSQL's
+// expression/trigger deparser and do not claim behavioral coverage.
+function runB2ProductionSharedCatalogProof() {
+  const historicalDigests = Object.freeze({
+    '20260726090000_media_asset_foundation.sql': 'f198bc3b0b18c37add242959b22e77fde97185608ff048bd694942a8baa63fe7',
+    '20260726105000_media_public_urls_and_safe_links.sql': '04bc9e56c405726182e82d78b91fe1123b1726703c54a783f2a2e721e2f27913',
+    '20260808110000_marketplace_product_publishing_v2.sql': 'a46df0583b741910eba960e74e93e7100ef6c5cbf81cabf9e013110dda801f18',
+    '20260821010000_marketplace_buyer_dispute_evidence_r1a.sql': '4286cdf7c57c8ab0f9e6075213e523fd45b047b713bf891b0f1221f6f177861b',
+    '20260821020000_marketplace_seller_dispute_defense_r1b.sql': 'bac9c2d28077b8838dd2c76295986e44cf12d0d5971693d52477946cf999a327',
+    '20260823042737_marketplace_return_label_and_keep_item_refund_r2b3.sql': 'ef22d080ca8187a82033a3eb0185eb3b86d938269f3d972996dd34d698a8e19d',
+    '20260907012906_chat_v2_c_private_media_one_time.sql': 'b32e5ffbefb6c2ae2a4416de98fbffcd1d75a1fa2e004abd890bb5cb44dfbca2',
+    '20260909003332_stories_v2_c_private_media_lifecycle.sql': 'a3ab7e91d7a1a2b283ffa479944207380d7ab09c3016abcc020a33c4f5ef65a2',
+    '20261007135515_creator_premium_b2_private_image_media.sql': '80345ae9a5d0893b53b1b2dbe2de41afdd4807e81424398527891b128b1cdd30',
+    '20261023141630_creator_premium_media_lifecycle_c1.sql': 'ac105f4c693662d04dbef86ff1c6913658ed69ee855b109504de9eb96955a40b',
+    '20261027042552_stories_v2_interactive_b1.sql': 'c152091e602efeec21ad89f94ce20301def0a76d3a3e9383f8b10dd4f45f709d',
+  });
+  const historical = new Map(Object.entries(historicalDigests).map(([name, digest]) => {
+    const source = read('supabase/migrations/' + name).replace(/\r\n/gu, '\n');
+    assert.equal(sha256(source), digest, 'historical shared DDL bytes: ' + name);
+    return [name, source];
+  }));
+  const source = name => historical.get(name);
+  const ddl = (sqlSource, pattern) => {
+    const matches = [...sqlSource.matchAll(new RegExp('(?:^|\\n)\\s*(' + pattern.source + '[\\s\\S]*?;)', 'gimu'))];
+    assert.equal(matches.length, 1, 'exact shared DDL statement: ' + pattern.source);
+    return matches[0][1];
+  };
+  const foundation = source('20260726090000_media_asset_foundation.sql');
+  const urls = source('20260726105000_media_public_urls_and_safe_links.sql');
+  const marketplace = source('20260808110000_marketplace_product_publishing_v2.sql');
+  const buyer = source('20260821010000_marketplace_buyer_dispute_evidence_r1a.sql');
+  const seller = source('20260821020000_marketplace_seller_dispute_defense_r1b.sql');
+  const returns = source('20260823042737_marketplace_return_label_and_keep_item_refund_r2b3.sql');
+  const chat = source('20260907012906_chat_v2_c_private_media_one_time.sql');
+  const story = source('20260909003332_stories_v2_c_private_media_lifecycle.sql');
+  const premium = source('20261007135515_creator_premium_b2_private_image_media.sql');
+  const lifecycle = source('20261023141630_creator_premium_media_lifecycle_c1.sql');
+  const storyB1 = source('20261027042552_stories_v2_interactive_b1.sql');
+  const statements = [
+    ddl(foundation, /create table if not exists public\.media_assets\s*\(/u),
+    ddl(foundation, /create table if not exists public\.media_asset_links\s*\(/u),
+    ddl(foundation, /alter table public\.media_assets enable row level security/u),
+    ddl(foundation, /alter table public\.media_asset_links enable row level security/u),
+    ddl(foundation, /create index if not exists media_assets_owner_created_idx\b/u),
+    ddl(foundation, /create index if not exists media_assets_stale_idx\b/u),
+    ddl(foundation, /create index if not exists media_assets_cleanup_idx\b/u),
+    ddl(urls, /alter table public\.media_assets\s+add column if not exists public_url\b/u),
+    ddl(urls, /alter table public\.media_assets\s+add constraint media_assets_ready_public_url_check\b/u),
+    ddl(marketplace, /alter table public\.media_asset_links\s+add column if not exists is_cover\b/u),
+    ddl(marketplace, /create unique index if not exists marketplace_product_one_cover_uidx\b/u),
+    ddl(buyer, /create unique index marketplace_dispute_evidence_position_unique\b/u),
+    ddl(seller, /create unique index marketplace_dispute_seller_evidence_position_unique\b/u),
+    ddl(returns, /create unique index marketplace_return_label_link_unique\b/u),
+    ddl(chat, /create unique index chat_message_asset_unique\b/u),
+    ddl(chat, /create unique index chat_message_content_unique\b/u),
+    ddl(story, /alter table public\.media_asset_links\s+add constraint media_asset_links_story_shape_check\b/u),
+    ddl(story, /create unique index story_media_slot_position_unique\b/u),
+    ddl(premium, /alter table public\.media_asset_links\s+add constraint media_asset_links_creator_premium_shape_check\b/u),
+    ddl(premium, /alter table public\.media_assets\s+add constraint media_assets_creator_premium_teaser_contract_check\b/u),
+    ddl(premium, /alter table public\.media_assets\s+add constraint media_assets_creator_premium_original_contract_check\b/u),
+    ddl(premium, /create unique index creator_premium_media_content_slot_uidx\b/u),
+    ddl(premium, /create unique index creator_premium_media_asset_uidx\b/u),
+    ddl(premium, /create trigger media_asset_links_guard_creator_premium\b/u),
+    ddl(premium, /create policy media_assets_owner_read\b/u),
+    ddl(lifecycle, /alter table public\.media_assets\s+add column upload_authorization_expires_at\b/u),
+    ddl(lifecycle, /alter table public\.media_assets\s+add constraint media_assets_lifecycle_contract_version_check\b/u),
+    ddl(lifecycle, /create index media_assets_c1_cleanup_due_idx\b/u),
+    ddl(storyB1, /create policy media_asset_links_story_visible_read\b/u),
+    ddl(b2Migration, /alter table public\.media_asset_links drop constraint media_asset_links_entity_type_check\b/u),
+    ddl(b2Migration, /alter table public\.media_asset_links add constraint media_asset_links_entity_type_check\b/u),
+  ];
+  const database = 'b2sharedcatalog';
+  const endpoint = dockerMode ? ['-h', dockerSocket] : ['-h', '127.0.0.1', '-p', String(port)];
+  invoke('createdb', [...endpoint, '-U', 'postgres', database]);
+  const sharedConnection = connection.map(value => value === 'b2concurrency' ? database : value);
+  const shared = statement => invoke('psql', sharedConnection, statement).stdout.trim();
+  shared(`create schema auth; create table auth.users(id uuid primary key);
+    create function auth.uid() returns uuid language sql stable as $stub$ select null::uuid $stub$;
+    create schema private;
+    create function private.story_can_access(uuid,boolean) returns boolean language sql stable as $stub$ select false $stub$;
+    create function private.guard_creator_premium_media_link_v1() returns trigger language plpgsql as $stub$ begin return NEW; end $stub$;
+    create schema cron;
+    create table cron.job(jobname text,schedule text,command text,database text,username text,active boolean);
+    ${statements.join('\n')}`);
+  const catalog = JSON.parse(shared(`select coalesce(jsonb_agg(to_jsonb(row_value)
+    order by row_value.kind,row_value.value->>'identity'),'[]'::jsonb)
+    from (${B2_CATALOG_SQL_V2}) row_value;`));
+  const observed = new Map(catalog.map(row => [row.kind + '\0' + row.value.identity, sha256(canonicalJson(row.value))]));
+  for (const record of B2_SHARED_MEDIA_CATALOG_V2) {
+    const actual = observed.get(record.kind + '\0' + record.identity);
+    assert.equal(actual, record.sha256, 'historical source catalog digest: ' + record.identity);
+  }
+  assert.equal(verifyB2ProductionSharedCatalogV2(catalog), true);
+  console.log('B2_SHARED_MEDIA_CATALOG_PROOF_PASS ' + JSON.stringify({
+    records: B2_SHARED_MEDIA_CATALOG_V2.length, historicalMigrations: historical.size,
+    structuralCatalogOnly: true, productionAccess: false,
+  }));
+}
+
 const sessions = new Set();
 class Session {
   constructor(name) {
@@ -896,6 +999,7 @@ try {
   } else {
     sql(b2Migration);
   }
+  if (catalogVersion === 2) runB2ProductionSharedCatalogProof();
   runB2PostgresQueryProof();
   if (!process.argv.includes('--source-parity-proof')) {
   const service=source=>sql(`begin;set local role service_role;${source};commit;`);

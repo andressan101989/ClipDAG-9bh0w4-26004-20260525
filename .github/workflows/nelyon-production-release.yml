@@ -112,6 +112,7 @@ jobs:
         env:
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           INPUT_MODE: ${{ inputs.mode }}
+          INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
           INPUT_PREFLIGHT_ONLY: ${{ toJSON(inputs.preflight_only) }}
           INPUT_RECOVERY_RUN: ${{ inputs.recovery_source_run_id }}
           INPUT_OBSERVATION_RUN: ${{ inputs.authority_observation_run_id }}
@@ -123,9 +124,24 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
           [[ "$INPUT_APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           if [[ "$INPUT_APPROVED_SHA" != "$GITHUB_SHA" ]]; then
-            [[ "$INPUT_MODE" == release_v2_baseline || "$INPUT_MODE" == release_v2_final_plan ]]
-            [[ "$(git show -s --format=%P "$GITHUB_SHA")" == "$INPUT_APPROVED_SHA" ]]
-            [[ "$(git diff --name-only "$INPUT_APPROVED_SHA" "$GITHUB_SHA")" == .github/nelyon-production-release-policy.json ]]
+            parent="$(git show -s --format=%P "$GITHUB_SHA")"
+            [[ "$parent" =~ ^[0-9a-f]{40}$ ]]
+            case "$INPUT_MODE" in
+              release_v2_record)
+                [[ "$INPUT_CONFIRMATION" == RELEASE_V2_RECORD_RUNTIME_CORRECTION && "$parent" == "$INPUT_APPROVED_SHA" ]] ;;
+              release_v2_migrations|release_v2_functions|release_v2_postcheck)
+                [[ "$parent" == "$INPUT_APPROVED_SHA" ]] ;;
+              release_v2_baseline|release_v2_final_plan)
+                if [[ "$parent" == "$INPUT_APPROVED_SHA" ]]; then
+                  if [[ "$INPUT_MODE" == release_v2_final_plan ]]; then
+                    [[ "$(git diff --name-only "$INPUT_APPROVED_SHA" "$GITHUB_SHA")" == .github/nelyon-production-release-policy.json ]]
+                  fi
+                else
+                  [[ "$(git show -s --format=%P "$parent")" == "$INPUT_APPROVED_SHA" ]]
+                  [[ "$(git diff --name-only "$parent" "$GITHUB_SHA")" == .github/nelyon-production-release-policy.json ]]
+                fi ;;
+              *) exit 2 ;;
+            esac
           fi
           [[ "$INPUT_PREFLIGHT_ONLY" == false && -z "$INPUT_RECOVERY_RUN$INPUT_OBSERVATION_RUN$INPUT_OBSERVATION_SHA$INPUT_INTEGRATION_BASE" ]]
           node --input-type=module <<'NODE'
@@ -173,6 +189,7 @@ jobs:
         if: ${{ inputs.mode == 'release_v2_record' }}
         shell: bash
         env:
+          INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
           INPUT_REVIEW_RUN: ${{ inputs.consent_review_run_id }}
           INPUT_MATERIAL_SHA: ${{ inputs.consent_material_sha }}
@@ -195,11 +212,12 @@ jobs:
           import { B2_AUTHORITY_INTEGRATION_BASE_SHA, createB2ReleaseConsentControl,
             authenticateArchivedB2PersistentOwnerDecision, createB2AuthorityIssuanceGithubObserver,
             prepareB2ReleaseMaterialScope, signB2PersistentOwnerDecision } from './scripts/nelyon-private-authority-issuer.mjs';
-          import { createProtectedB2JournalStore } from './scripts/nelyon-private-authority-cli.mjs';
+          import { createProtectedB2JournalStore, prepareProtectedB2RuntimeCorrection } from './scripts/nelyon-private-authority-cli.mjs';
           const env = { ...process.env };
           delete process.env.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER;
-          const decision = new Map([['RELEASE_V2_RECORD_APPROVAL', 'approve'], ['RELEASE_V2_RECORD_REVOCATION', 'revoke']])
-            .get(env.INPUT_CONFIRMATION);
+          const correction = env.INPUT_CONFIRMATION === 'RELEASE_V2_RECORD_RUNTIME_CORRECTION';
+          const decision = new Map([['RELEASE_V2_RECORD_APPROVAL', 'approve'], ['RELEASE_V2_RECORD_REVOCATION', 'revoke'],
+            ['RELEASE_V2_RECORD_RUNTIME_CORRECTION', 'approve']]).get(env.INPUT_CONFIRMATION);
           const approvedSha = env.INPUT_MATERIAL_SHA;
           const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
           if (!decision || !/^[a-f0-9]{40}$/.test(approvedSha ?? '') || !/^[1-9][0-9]*$/.test(env.INPUT_REVIEW_RUN ?? '')
@@ -208,10 +226,13 @@ jobs:
             throw new Error('B2 owner review registration inputs are invalid');
           }
           git('merge-base', '--is-ancestor', approvedSha, env.GITHUB_SHA);
-          const material = prepareB2ReleaseMaterialScope({ repositoryRoot: process.cwd(), approvedSha,
-            approvedTreeSha: git('rev-parse', `${approvedSha}^{tree}`), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
-          if (material.releaseId !== env.INPUT_RELEASE_ID) throw new Error('B2 owner review material differs');
-          const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
+          const scopeInput = ({ schemaVersion, kind, owner, branch, operations, ...input }) => input;
+          const corrected = correction ? prepareProtectedB2RuntimeCorrection({ repositoryRoot: process.cwd(),
+            approvedSha: env.INPUT_APPROVED_SHA, correctionSha: approvedSha }) : null;
+          const material = corrected?.correctedMaterial ?? prepareB2ReleaseMaterialScope({ repositoryRoot: process.cwd(), approvedSha,
+            approvedTreeSha: git('rev-parse', approvedSha + '^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+          if ((corrected?.material ?? material).releaseId !== env.INPUT_RELEASE_ID) throw new Error('B2 owner review material differs');
+          const materialInput = scopeInput(material.scope);
           const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl: fetch, githubToken: env.GITHUB_TOKEN,
             repository: env.GITHUB_REPOSITORY, workflowPath: material.scope.workflowPath, apiOrigin: 'https://api.github.com' });
           const reviewInput = { materialInput,
@@ -222,8 +243,24 @@ jobs:
           const attested = authenticateArchivedB2PersistentOwnerDecision({ ...reviewInput, bytes: evidence,
             publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
           const control = createB2ReleaseConsentControl(createProtectedB2JournalStore({ environment: env }));
-          const row = await control.record(attested, evidence);
-          console.log(JSON.stringify({ releaseId: row.releaseId, status: row.status }));
+          if (corrected) {
+            const oldInput = scopeInput(corrected.material.scope);
+            const reference = await control.readApprovalReference(oldInput);
+            if (reference.environmentId !== env.OWNER_CONSENT_ENVIRONMENT_ID || typeof reference.evidence !== 'string') {
+              throw new Error('B2 original consent differs');
+            }
+            const { evidence: originalEvidence, ...originalReview } = reference;
+            const originalApproval = authenticateArchivedB2PersistentOwnerDecision({ materialInput: oldInput,
+              ...originalReview, bytes: Buffer.from(originalEvidence, 'base64'),
+              dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID,
+              publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
+            const runtime = await control.recordRuntimeCorrection(originalApproval, attested, evidence);
+            console.log(JSON.stringify({ releaseId: corrected.material.releaseId, status: 'OPEN',
+              runtimeCorrectionSha: runtime.reviewedSourceSha }));
+          } else {
+            const row = await control.record(attested, evidence);
+            console.log(JSON.stringify({ releaseId: row.releaseId, status: row.status }));
+          }
           NODE
 
       - name: Set up pinned Supabase CLI for B2 V2 mutations
