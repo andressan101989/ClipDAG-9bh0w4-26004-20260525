@@ -1676,13 +1676,13 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   assert.ok(calls.some(call => call.method === 'GET'));
 });
 
-test('exact B2 archive encoding correction accepts only the pinned seventh Git link', async t => {
-  const temp = mkdtempSync(join(tmpdir(), 'nelyon-b2-encoding-lineage-'));
+test('exact B2 provider archive proof accepts only the pinned eighth Git link', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'nelyon-b2-provider-proof-lineage-'));
   try {
     const root = join(temp, 'repository');
     const original = 'e84a10c6502e4b02a599bc70735a2174ac3f2662';
-    const previous = 'bb4058d0188f7f114ca2633791018ebb3f5ab1b7';
-    const beforePrevious = 'a4e72ebc64acb73f9eb8d8e895cf8bef4ab3183c';
+    const previous = 'c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7';
+    const beforePrevious = 'bb4058d0188f7f114ca2633791018ebb3f5ab1b7';
     execFileSync('git', ['clone', '--shared', '--no-checkout', '--quiet', ROOT, root], { stdio: 'ignore' });
     const git = (args, input) => execFileSync('git', ['-C', root, '-c', 'user.name=B2 fixture',
       '-c', 'user.email=b2-fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
@@ -1701,18 +1701,20 @@ test('exact B2 archive encoding correction accepts only the pinned seventh Git l
         approvedSha: original, correctionSha: candidate });
     };
     const infrastructure = 'scripts/nelyon-production-snapshot-adapter.mjs';
-    const candidate = synthetic(previous, infrastructure, '// Synthetic bounded encoding change.');
+    const candidate = synthetic(previous, infrastructure, '// Synthetic provider archive proof change.');
     const correction = validate(candidate);
     assert.equal(correction.material.scope.reviewedSourceSha, original);
-    assert.equal(correction.fifthCorrectedMaterial.scope.reviewedSourceSha, previous);
+    assert.equal(correction.fifthCorrectedMaterial.scope.reviewedSourceSha, beforePrevious);
+    assert.equal(correction.sixthCorrectedMaterial.scope.reviewedSourceSha, previous);
+    assert.equal(correction.providerArchiveProof, true);
     assert.equal(correction.correctedMaterial.scope.reviewedSourceSha, candidate);
     assert.equal(correction.functionAdoptionSha256, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
     assert.deepEqual(correction.correctedMaterial.manifest, correction.material.manifest);
     assert.equal(correction.correctedMaterial.scope.policySha256, correction.material.scope.policySha256);
-    const divergentPrevious = synthetic(beforePrevious, infrastructure, '// Different transport predecessor.');
-    assert.throws(() => validate(synthetic(divergentPrevious, infrastructure, '// Unregistered encoding change.')));
+    const divergentPrevious = synthetic(beforePrevious, infrastructure, '// Different encoding predecessor.');
+    assert.throws(() => validate(synthetic(divergentPrevious, infrastructure, '// Unregistered provider proof change.')));
     assert.throws(() => validate(synthetic(previous, correction.material.manifest.migration.path, '-- SQL drift.')));
-    assert.throws(() => validate(synthetic(candidate, infrastructure, '// Unapproved eighth link.')));
+    assert.throws(() => validate(synthetic(candidate, infrastructure, '// Unapproved ninth link.')));
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -1847,6 +1849,10 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     let thirdRuntimeApproval;
     let fourthRuntimeApproval;
     let fifthRuntimeApproval;
+    let sixthRuntimeApproval;
+    let providerNativeArchiveProof = false;
+    let registerProviderArchiveProof;
+    let verifyProviderArchiveProof;
     let registerAdoption;
     let registerRepair;
     let verifyRepair;
@@ -1922,15 +1928,29 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
         return reference;
       };
       registerEncodingRepair = async () => {
-        const sixth = await reviewRuntime('9919', '3', '4', '6');
+        sixthRuntimeApproval = await reviewRuntime('9919', '3', '4', '6');
         const reference = await control.recordRuntimeArchiveEncodingRepair(fixtureApproval,
           firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
-          fourthRuntimeApproval.capability, fifthRuntimeApproval.capability, sixth.capability,
-          sixth.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+          fourthRuntimeApproval.capability, fifthRuntimeApproval.capability, sixthRuntimeApproval.capability,
+          sixthRuntimeApproval.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
         verifyEncodingRepair = () => control.verifyRuntimeArchiveEncodingRepair(fixtureApproval,
           firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
-          fourthRuntimeApproval.capability, fifthRuntimeApproval.capability, sixth.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+          fourthRuntimeApproval.capability, fifthRuntimeApproval.capability, sixthRuntimeApproval.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
         assert.deepEqual(await verifyEncodingRepair(), reference);
+        return reference;
+      };
+      registerProviderArchiveProof = async () => {
+        const seventh = await reviewRuntime('9921', '5', '3', '9');
+        const reference = await control.recordRuntimeProviderArchiveProof(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
+          fourthRuntimeApproval.capability, fifthRuntimeApproval.capability, sixthRuntimeApproval.capability,
+          seventh.capability, seventh.bytes, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+        verifyProviderArchiveProof = () => control.verifyRuntimeProviderArchiveProof(fixtureApproval,
+          firstRuntimeApproval.capability, secondRuntimeApproval.capability, thirdRuntimeApproval.capability,
+          fourthRuntimeApproval.capability, fifthRuntimeApproval.capability, sixthRuntimeApproval.capability,
+          seventh.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+        assert.deepEqual(await verifyProviderArchiveProof(), reference);
+        providerNativeArchiveProof = true;
         return reference;
       };
       await control.record(fixtureApproval, original.bytes);
@@ -1981,6 +2001,7 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     function options(runId = '9931') {
       const execution = { runId, runAttempt: 1 };
       return { ...common, execution, verifyExecution: async () => ({ ...execution, releaseId }),
+        ...(providerNativeArchiveProof ? { providerNativeArchiveProof } : {}),
         verifyPrerequisites: async ({ authority, migrations }) => {
           assert.deepEqual(authority.functionPrestate, functionPrestate);
           assert.equal(migrations.stage, 'migrations');
@@ -1997,7 +2018,11 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
           return { name: contract.name, version: expectedVersion, verifyJwt: contract.verify_jwt,
             sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256,
             ...(adoption ? { adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256,
-              evidenceSha256: adoption.evidenceSha256 } : {}) };
+              evidenceSha256: adoption.evidenceSha256 } : {}),
+            ...(providerNativeArchiveProof ? { archiveReadback: { schemaVersion: 1, representation: 'PROVIDER_DECODED_ESZIP',
+              decodedSha256: sha256('decoded:' + inventoryRow.slug), decodedSize: adoption?.originalSize ?? 1024,
+              providerDeclaredEzbrSha256: inventoryRow.ezbr_sha256, providerDeclaredEzbrSize: adoption?.compressedSize ?? 512,
+              deploymentId: 'aewwdlvbwpczqyvkwvvj_' + inventoryRow.id + '_' + expectedVersion } } : {}) };
         },
         prepareLaunch: ({ name, verify_jwt }) => {
           assert.ok(functions.some(item => item.name === name));
@@ -2006,7 +2031,8 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
             if (!unresolved) {
               const current = rows.find(row => row.slug === name);
               const next = { slug: name, version: (current?.version ?? 0) + 1, verify_jwt,
-                status: 'ACTIVE', ezbr_sha256: sha256('deployed:' + name) };
+                status: 'ACTIVE', ezbr_sha256: sha256('deployed:' + name),
+                ...(providerNativeArchiveProof ? { id: '01010101-0202-0303-0404-050505050505' } : {}) };
               rows = [...rows.filter(row => row.slug !== name), next];
             }
             if ((loseAck && launches.length === 1) || unresolved) throw new Error('lost Edge acknowledgement');
@@ -2019,6 +2045,7 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       revoke: () => control.record(revoke), registerAdoption, registerRepair, verifyRepair: () => verifyRepair(),
       registerArchiveRepair, verifyArchiveRepair: () => verifyArchiveRepair(),
       registerEncodingRepair, verifyEncodingRepair: () => verifyEncodingRepair(),
+      registerProviderArchiveProof, verifyProviderArchiveProof: () => verifyProviderArchiveProof(),
       observeVersion42: () => {
         assert.equal(rows.find(row => row.slug === 'ai-handoff')?.version, 41);
         const adoption = B2_AI_HANDOFF_V42_ADOPTION;
@@ -2352,10 +2379,26 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       'functionExpectedPostStateSha256', 'functionAdoptionSha256']) assert.equal(encodingRepair[field], archiveRepair[field]);
     assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
     assert.deepEqual(ready.launches, ['ai-handoff']);
+    await assert.rejects(recover({ providerNativeArchiveProof: true }), 'native proof requires authenticated successor');
+    assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
+    t.mock.timers.tick(1000);
+    const nativeProof = await ready.registerProviderArchiveProof();
+    assert.deepEqual(ready.consent().runtimeArchiveEncodingRepair, encodingRepair);
+    assert.equal(nativeProof.predecessorMaterialSha256, encodingRepair.materialSha256);
+    assert.equal(nativeProof.predecessorReviewedSourceSha, encodingRepair.reviewedSourceSha);
+    assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
+    await assert.rejects(recover({ providerNativeArchiveProof: false }));
+    await assert.rejects(recover({ readback: async input => {
+      const { archiveReadback, ...missing } = await ready.options().readback(input);
+      assert.ok(archiveReadback);
+      return missing;
+    } }));
+    assert.deepEqual(ready.consent().checkpoints, original.checkpoints);
     const recovered = await recover();
     assert.deepEqual(await ready.verifyRepair(), repair);
     assert.deepEqual(await ready.verifyArchiveRepair(), archiveRepair);
     assert.deepEqual(await ready.verifyEncodingRepair(), encodingRepair);
+    assert.deepEqual(await ready.verifyProviderArchiveProof(), nativeProof);
     assert.equal(recovered.checkpoint.status, 'VERIFIED');
     assert.equal(recovered.checkpoint.intentId, pending.intentId);
     assert.equal(recovered.checkpoint.fence, pending.fence);
@@ -2371,6 +2414,10 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     assert.equal(receipt.adoptionSha256, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
     assert.equal(receipt.evidenceSha256, adoption.evidenceSha256);
     assert.equal(receipt.after.ezbr_sha256, adoption.providerPackageSha256);
+    assert.deepEqual(receipt.archiveReadback, { schemaVersion: 1, representation: 'PROVIDER_DECODED_ESZIP',
+      decodedSha256: sha256('decoded:ai-handoff'), decodedSize: adoption.originalSize,
+      providerDeclaredEzbrSha256: adoption.providerPackageSha256, providerDeclaredEzbrSize: adoption.compressedSize,
+      deploymentId: 'aewwdlvbwpczqyvkwvvj_' + adoption.functionId + '_42' });
     assert.deepEqual(ready.launches, ['ai-handoff']);
     ready.archives.set(key, Buffer.from('{}'));
     await assert.rejects(execute({ ...ready.options('9992'), adoption }));
@@ -2382,7 +2429,17 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
       return proof;
     } }));
     assert.deepEqual(ready.launches, ['ai-handoff']);
-    const next = await execute({ ...ready.options('9994'), adoption });
+    await assert.rejects(execute({ ...ready.options('9994'), adoption, readback: async input => {
+      const proof = await ready.options().readback(input);
+      return input.inventoryRow.slug === 'ai-handoff' ? { ...proof,
+        archiveReadback: { ...proof.archiveReadback, decodedSha256: '0'.repeat(64) } } : proof;
+    } }));
+    assert.deepEqual(ready.launches, ['ai-handoff']);
+    const next = await execute({ ...ready.options('9995'), adoption, readback: async input => {
+      const proof = await ready.options().readback(input);
+      return input.inventoryRow.slug === 'ai-handoff' ? { ...proof,
+        archiveReadback: { ...proof.archiveReadback, representation: 'EXACT_EZBR_AND_DECODED' } } : proof;
+    } });
     assert.equal(next.checkpoint.stage, 'function:cleanup-stale-media-uploads');
     assert.equal(next.checkpoint.status, 'VERIFIED');
     assert.deepEqual(ready.launches, ['ai-handoff', 'cleanup-stale-media-uploads']);
@@ -2394,5 +2451,6 @@ test('persistent Edge executor recovers the ordered reviewed function under the 
     assert.deepEqual(await ready.verifyRepair(), repair);
     assert.deepEqual(await ready.verifyArchiveRepair(), archiveRepair);
     assert.deepEqual(await ready.verifyEncodingRepair(), encodingRepair);
+    assert.deepEqual(await ready.verifyProviderArchiveProof(), nativeProof);
   });
 });

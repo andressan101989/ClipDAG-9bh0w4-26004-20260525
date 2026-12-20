@@ -6856,8 +6856,9 @@ function alternateEdgeArchiveRequest(diagnostic, maximumBytes) {
 // The request seam is restricted to these known variants and supplies no URL or
 // credential. The production caller below always uses the same Management API GET.
 export async function readBoundedB2EdgeArchiveTransport({ maximumBytes, request, now = () => performance.now(),
-  warn = message => console.warn(message) }) {
-  if (typeof request !== 'function' || types.isProxy(request) || typeof now !== 'function' || types.isProxy(now)
+  warn = message => console.warn(message), providerNativeArchiveProof = false }) {
+  if (typeof providerNativeArchiveProof !== 'boolean' || typeof request !== 'function' || types.isProxy(request)
+    || typeof now !== 'function' || types.isProxy(now)
     || typeof warn !== 'function' || types.isProxy(warn)
     || !Number.isSafeInteger(maximumBytes) || maximumBytes < 5 || maximumBytes > MAX_DECODED_EDGE_ARCHIVE_BYTES) {
     fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed (INPUT)', 'EDGE_ARCHIVE_READBACK', 'INPUT');
@@ -6865,9 +6866,9 @@ export async function readBoundedB2EdgeArchiveTransport({ maximumBytes, request,
   const first = await readEdgeArchiveAttempt({ request, maximumBytes, now,
     variant: { name: 'PRIMARY', accept: '*/*', acceptEncoding: 'br, identity', timeoutMs: GET_TIMEOUT_MS } });
   if (first.bytes) {
-    if (first.encoding === 'identity' && isDecodedEdgeArchive(first.bytes)) {
-      // The original GET returned decoded ESZIP. Allow one explicit archive
-      // representation read, only if exact-byte reconstruction later fails.
+    if (providerNativeArchiveProof || (first.encoding === 'identity' && isDecodedEdgeArchive(first.bytes))) {
+      // V2 native proof requires a second independent complete GET. For the
+      // strict legacy proof, a decoded response permits one stored representation read.
       let used = false;
       return { ...first, readStoredRepresentation: async () => {
         if (used) fail('INVALID_EDGE_SOURCE', 'Edge function archive representation already read');
@@ -6883,7 +6884,7 @@ export async function readBoundedB2EdgeArchiveTransport({ maximumBytes, request,
     return first;
   }
   const attempts = [first.diagnostic];
-  const alternate = alternateEdgeArchiveRequest(first.diagnostic, maximumBytes);
+  const alternate = providerNativeArchiveProof ? null : alternateEdgeArchiveRequest(first.diagnostic, maximumBytes);
   if (alternate) {
     const second = await readEdgeArchiveAttempt({ request, maximumBytes, now, variant: alternate });
     if (second.bytes) {
@@ -6901,13 +6902,14 @@ export async function readBoundedB2EdgeArchiveTransport({ maximumBytes, request,
 }
 
 /** Keep the exact management API bytes, including any Brotli content encoding. */
-export async function readB2EdgeArchive({ token, projectRef, name, maximumBytes = MAX_RESPONSE_BYTES }) {
+export async function readB2EdgeArchive({ token, projectRef, name, maximumBytes = MAX_RESPONSE_BYTES,
+  providerNativeArchiveProof = false }) {
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
     || !/^[a-z0-9]{20}$/u.test(projectRef ?? '') || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '')) {
     fail('INVALID_EDGE_SOURCE', 'Edge function archive readback failed (INPUT)', 'EDGE_ARCHIVE_READBACK', 'INPUT');
   }
   const url = new URL(`/v1/projects/${projectRef}/functions/${name}/body`, API_ORIGIN);
-  return readBoundedB2EdgeArchiveTransport({ maximumBytes, request: ({ accept, acceptEncoding, signal }) =>
+  return readBoundedB2EdgeArchiveTransport({ maximumBytes, providerNativeArchiveProof, request: ({ accept, acceptEncoding, signal }) =>
     new Promise((resolve, rejectRequest) => {
       httpsGet(url, { signal, headers: { accept, 'accept-encoding': acceptEncoding,
         authorization: `Bearer ${token}` } }, resolve).once('error', rejectRequest);
@@ -7187,14 +7189,69 @@ async function verifyEdgeArchiveReadback(archive, deno2, maximumBytes, expectedS
     bytes.fill(0);
   }
 }
+async function decodeNativeEdgeArchive(archive, deno2, maximumBytes, expectedSha256, reject) {
+  if (!archive || typeof archive !== 'object' || !Buffer.isBuffer(archive.bytes)) reject();
+  const { bytes, encoding } = archive;
+  if (encoding === 'identity' && isDecodedEdgeArchive(bytes)) {
+    if (bytes.length > maximumBytes || (deno2 && bytes.length !== deno2.original_size)) reject();
+    return { decoded: bytes, exactEzbr: false };
+  }
+  const wireDigest = edgeArchiveSha256(bytes, encoding, deno2, maximumBytes, reject);
+  if (wireDigest !== expectedSha256) reject();
+  let decoded;
+  try {
+    const compressed = encoding === 'br' ? bytes : bytes.subarray(4);
+    decoded = await decompressStoredEdgeArchive(compressed, {
+      maxOutputLength: deno2?.original_size ?? MAX_RESPONSE_BYTES,
+    });
+    if (!isDecodedEdgeArchive(decoded) || (deno2 && decoded.length !== deno2.original_size)) reject();
+    return { decoded, exactEzbr: true };
+  } catch {
+    decoded?.fill(0);
+    reject();
+  }
+}
+
+async function verifyProviderNativeEdgeArchive(archive, deno2, maximumBytes, expectedSha256, deploymentId, reject) {
+  let first, second, alternate;
+  try {
+    first = await decodeNativeEdgeArchive(archive, deno2, maximumBytes, expectedSha256, reject);
+    const { readStoredRepresentation } = archive;
+    if (typeof readStoredRepresentation !== 'function' || types.isProxy(readStoredRepresentation)) reject();
+    alternate = await readStoredRepresentation();
+    second = await decodeNativeEdgeArchive(alternate, deno2, maximumBytes, expectedSha256, reject);
+    if (!first.decoded.equals(second.decoded)) reject();
+    const exactEzbr = first.exactEzbr || second.exactEzbr;
+    if (!deno2 && !exactEzbr) reject();
+    // The provider-declared compressed hash is a separate observation. Two
+    // decoded reads do not establish compressed-byte identity.
+    return Object.freeze({
+      schemaVersion: 1,
+      representation: exactEzbr ? 'EXACT_EZBR_AND_DECODED' : 'PROVIDER_DECODED_ESZIP',
+      decodedSha256: sha256(first.decoded),
+      decodedSize: first.decoded.length,
+      providerDeclaredEzbrSha256: expectedSha256,
+      providerDeclaredEzbrSize: deno2?.compressed_size ?? null,
+      deploymentId,
+    });
+  } finally {
+    first?.decoded.fill(0);
+    second?.decoded.fill(0);
+    if (Buffer.isBuffer(archive?.bytes)) archive.bytes.fill(0);
+    if (Buffer.isBuffer(alternate?.bytes)) alternate.bytes.fill(0);
+  }
+}
+
 /** Read a candidate recovery effect without invoking a function or returning its source. */
 export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow,
-  projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive, adoption }) {
+  projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive, adoption, providerNativeArchiveProof = false }) {
   const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function readback differs from the reviewed deployment');
   const { name, entrypoint, import_map, source_files, source_sha256, verify_jwt } = contract;
   if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function'
     || !/^[a-z0-9]{20}$/u.test(projectRef ?? '')
     || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(name ?? '') || typeof verify_jwt !== 'boolean'
+    || typeof providerNativeArchiveProof !== 'boolean'
+    || (providerNativeArchiveProof && expectedVersion === undefined)
     || (expectedVersion === undefined ? readArchive !== undefined
       : (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1 || typeof readArchive !== 'function'))
     || !Array.isArray(source_files) || source_files.length < 1 || source_files.length > 256
@@ -7256,7 +7313,12 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     if (adopted) checkAdoptionMetadata(row, true);
     else if (sourcePath(row.entrypoint_path) !== entrypoint || row.import_map !== (import_map !== null)
       || (import_map === null ? (row.import_map_path ?? null) !== null : sourcePath(row.import_map_path) !== import_map)) reject();
-    return { id: row.id, deploymentId, sourcePath };
+    const identitySha256 = providerNativeArchiveProof ? sha256(canonicalJson(Object.fromEntries(
+      ['id', 'slug', 'status', 'version', 'verify_jwt', 'ezbr_sha256', 'updated_at',
+        'source_sha256', 'entrypoint_path', 'import_map', 'import_map_path']
+        .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]]),
+    ))) : undefined;
+    return { id: row.id, deploymentId, sourcePath, identitySha256 };
   }
 
   const before = checkedMetadata((await read('')).body);
@@ -7300,6 +7362,7 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     }
   }
   if (expected.size !== 0) reject();
+  let archiveReadback;
   if (readArchive) {
     if (deno2 && (deno2.original_size > MAX_DECODED_EDGE_ARCHIVE_BYTES
       || deno2.compressed_size > MAX_RESPONSE_BYTES)) reject();
@@ -7307,12 +7370,20 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
     // Deno 2 metadata. The other response transports keep their 8 MiB limit.
     const maximumBytes = deno2 ? Math.max(deno2.original_size, deno2.compressed_size) : MAX_RESPONSE_BYTES;
     const archive = await readArchive({ token, projectRef, name,
-      ...(maximumBytes > MAX_RESPONSE_BYTES ? { maximumBytes } : {}) });
-    await verifyEdgeArchiveReadback(archive, deno2, maximumBytes, inventory.ezbr_sha256, reject);
+      ...(providerNativeArchiveProof || maximumBytes > MAX_RESPONSE_BYTES ? { maximumBytes } : {}),
+      ...(providerNativeArchiveProof ? { providerNativeArchiveProof: true } : {}) });
+    if (providerNativeArchiveProof) {
+      archiveReadback = await verifyProviderNativeEdgeArchive(archive, deno2, maximumBytes, inventory.ezbr_sha256,
+        before.deploymentId, reject);
+    } else {
+      await verifyEdgeArchiveReadback(archive, deno2, maximumBytes, inventory.ezbr_sha256, reject);
+    }
   }
-  if (checkedMetadata((await read('')).body).id !== before.id) reject();
+  const after = checkedMetadata((await read('')).body);
+  if (after.id !== before.id || after.identitySha256 !== before.identitySha256) reject();
   return Object.freeze({ name, version: inventory.version, verifyJwt: verify_jwt, sourceSha256: source_sha256,
     providerPackageSha256: inventory.ezbr_sha256,
+    ...(archiveReadback ? { archiveReadback } : {}),
     ...(adopted ? { adoptionSha256: B2_AI_HANDOFF_V42_ADOPTION_SHA256, evidenceSha256: adopted.evidenceSha256 } : {}) });
 }
 

@@ -942,6 +942,39 @@ test('B2 per-function recovery reads the exact provider version and package befo
   assert.equal(fetches, 2);
 });
 
+test('Native Edge proof persists exact decoded identity and rejects invalid or missing evidence', async () => {
+  const { plan, collateral, providerRow, proof } = individualFunctionFixture();
+  const archiveReadback = { schemaVersion: 1, representation: 'PROVIDER_DECODED_ESZIP',
+    decodedSha256: '4'.repeat(64), decodedSize: 1024, providerDeclaredEzbrSha256: proof.providerPackageSha256,
+    providerDeclaredEzbrSize: 512, deploymentId: 'aewwdlvbwpczqyvkwvvj_' + providerRow.id + '_5' };
+  const request = { plan, providerNativeArchiveProof: true, readRows: async () => [providerRow, collateral] };
+  const result = await explicitConnection.reconcileB2FunctionStage({ ...request,
+    readback: async () => ({ ...proof, archiveReadback }) });
+  assert.deepEqual(result.receipt.archiveReadback, archiveReadback);
+  const context = { providerPackageSha256: proof.providerPackageSha256, version: 5, functionId: providerRow.id };
+  const exact = explicitConnection.verifyB2FunctionArchiveReadback({ ...archiveReadback,
+    representation: 'EXACT_EZBR_AND_DECODED' }, context);
+  assert.deepEqual(explicitConnection.verifyB2FunctionArchiveReadbackMatch(exact, archiveReadback), exact);
+  assert.deepEqual(explicitConnection.verifyB2FunctionArchiveReadbackMatch(archiveReadback, exact), archiveReadback);
+  assert.throws(() => explicitConnection.verifyB2FunctionArchiveReadbackMatch(archiveReadback,
+    { ...exact, decodedSha256: '0'.repeat(64) }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  const legacyExact = { ...exact, providerDeclaredEzbrSize: null };
+  assert.deepEqual(explicitConnection.verifyB2FunctionArchiveReadback(legacyExact, context), legacyExact);
+  for (const changed of [undefined, { ...archiveReadback, representation: 'EXACT_EZBR' },
+    { ...archiveReadback, schemaVersion: 2 }, { ...archiveReadback, decodedSha256: '' },
+    { ...archiveReadback, decodedSize: 32 * 1024 * 1024 + 1 }, { ...archiveReadback, providerDeclaredEzbrSize: null },
+    { ...archiveReadback, providerDeclaredEzbrSize: 8 * 1024 * 1024 + 1 },
+    { ...archiveReadback, providerDeclaredEzbrSha256: 'a'.repeat(64) },
+    { ...archiveReadback, deploymentId: 'aewwdlvbwpczqyvkwvvj_' + providerRow.id + '_6' },
+    { ...archiveReadback, deploymentId: 'aewwdlvbwpczqyvkwvvj_11111111-1111-1111-1111-111111111111_5' },
+    { ...archiveReadback, extra: true }]) {
+    await assert.rejects(explicitConnection.reconcileB2FunctionStage({ ...request,
+      readback: async () => ({ ...proof, archiveReadback: changed }) }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+  }
+  await assert.rejects(explicitConnection.reconcileB2FunctionStage({ ...request, providerNativeArchiveProof: false,
+    readback: async () => ({ ...proof, archiveReadback }) }), { code: 'B2_FUNCTION_DEPLOYMENT_FAILED' });
+});
+
 test('B2 per-function recovery keeps an unchanged provider state unresolved', async () => {
   const { plan, before, collateral } = individualFunctionFixture();
   const result = await explicitConnection.reconcileB2FunctionStage({ plan, readRows: async () => [before, collateral],

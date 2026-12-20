@@ -7140,9 +7140,11 @@ test('Exact ai-handoff v42 adoption verifies the reviewed source and all provide
     module_count: adoption.moduleCount, deno2_entrypoint_path: adoption.bodyEntrypointPath };
   const marker = new Error('synthetic archive boundary: no genuine provider archive is supplied');
   const read = ({ approved = adoption, reviewed = contract, inventory = row, detail = inventory,
-    meta = metadata, source = files, version = observedVersion, inspectArchive = () => {}, archive } = {}) =>
+    meta = metadata, source = files, version = observedVersion, inspectArchive = () => {}, archive,
+    native = false, secondArchive } = {}) =>
     adapter.captureReviewedB2FunctionReadback({ token: 'synthetic-only', projectRef, contract: reviewed,
       inventoryRow: inventory, expectedVersion: version, ...(approved === null ? {} : { adoption: approved }),
+      ...(native ? { providerNativeArchiveProof: true } : {}),
       fetchImpl: async (url, options) => {
         assert.equal(url.origin, 'https://api.supabase.com');
         assert.equal(options.method, 'GET');
@@ -7157,10 +7159,12 @@ test('Exact ai-handoff v42 adoption verifies the reviewed source and all provide
         assert.equal(url.pathname, path);
         return jsonResponse(detail);
       }, readArchive: async request => {
-        assert.deepEqual(request, { token: 'synthetic-only', projectRef, name, maximumBytes: adoption.originalSize });
+        assert.deepEqual(request, { token: 'synthetic-only', projectRef, name, maximumBytes: adoption.originalSize,
+          ...(native ? { providerNativeArchiveProof: true } : {}) });
         inspectArchive();
         if (archive === undefined) throw marker;
-        return { bytes: Buffer.from(archive), encoding: 'identity' };
+        return { bytes: Buffer.from(archive), encoding: 'identity',
+          ...(native ? { readStoredRepresentation: async () => ({ bytes: Buffer.from(secondArchive), encoding: 'identity' }) } : {}) };
       } });
   await t.test('exact descriptor maps the three pinned filenames and Git bytes to the archive verification boundary', async () => {
     let reads = 0;
@@ -7244,6 +7248,18 @@ test('Exact ai-handoff v42 adoption verifies the reviewed source and all provide
       [[firstName, edited], ...files.slice(1)],
     ]) await assert.rejects(read({ source, inspectArchive: () => { reads += 1; } }), { code: 'INVALID_EDGE_SOURCE' });
     assert.equal(reads, 0);
+  });
+  await t.test('the production-shaped adoption uses the authorized native proof on synthetic decoded bytes', async () => {
+    const decoded = Buffer.alloc(adoption.originalSize, 0x61);
+    decoded.write('ESZIP2.3');
+    const result = await read({ native: true, archive: decoded, secondArchive: decoded,
+      inventory: { ...row, entrypoint_path: 'file://' + adoption.entrypointPath }, detail: row });
+    assert.equal(result.adoptionSha256, adoptionSha256);
+    assert.equal(result.evidenceSha256, adoption.evidenceSha256);
+    assert.deepEqual(result.archiveReadback, { schemaVersion: 1, representation: 'PROVIDER_DECODED_ESZIP',
+      decodedSha256: sha256(decoded), decodedSize: adoption.originalSize,
+      providerDeclaredEzbrSha256: adoption.providerPackageSha256,
+      providerDeclaredEzbrSize: adoption.compressedSize, deploymentId: metadata.deployment_id });
   });
   await t.test('matching source and metadata can never replace the real provider archive digest', async () => {
     const divergent = Buffer.alloc(adoption.compressedSize, 0x61);
@@ -7592,5 +7608,164 @@ test('Decoded ESZIP reconstruction accepts only exact EZBR across reviewed profi
     await assert.rejects(fixture({ original, archive: Buffer.concat([archive, Buffer.from('x')]),
       expectedHash: sha256(archive) }).read(), { code: 'INVALID_EDGE_SOURCE' });
     await assert.rejects(fixture({ missingArchive: true }).read(), { code: 'INVALID_EDGE_SOURCE' });
+  });
+});
+
+
+test('Provider-native V2 archive proof binds two complete decoded observations and preserves exact raw identity', async t => {
+  const adapter = await loadAdapter();
+  const { brotliCompressSync } = await import('node:zlib');
+  const { Readable } = await import('node:stream');
+  const name = 'ai-handoff', projectRef = 'x'.repeat(20);
+  const entrypoint = 'supabase/functions/ai-handoff/index.ts';
+  const source = 'export const fixture = 1;' + '\n';
+  const scope = { entrypoint, import_map: null, source_files: [{ path: entrypoint, sha256: sha256(source) }] };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha256(canonicalJson(scope)) };
+  const decoded = Buffer.concat([Buffer.from('ESZIP2.3'), Buffer.from('signed synthetic source fixture'.repeat(100))]);
+  const raw = Buffer.concat([Buffer.from('EZBR'), brotliCompressSync(decoded)]);
+  const changed = Buffer.from(decoded);
+  changed[changed.length - 1] ^= 1;
+  const divergentRaw = Buffer.from(raw);
+  divergentRaw[divergentRaw.length - 1] ^= 1;
+  const declared = 'a'.repeat(64);
+  const primary = { accept: '*/*', acceptEncoding: 'br, identity', timeoutMs: 15000 };
+  const stored = { accept: 'application/octet-stream', acceptEncoding: 'br', timeoutMs: 15000 };
+  const plain = { bytes: decoded, encoding: 'identity' };
+  const wire = { bytes: raw, encoding: 'identity' };
+  const brotliWire = { bytes: raw.subarray(4), encoding: 'br' };
+
+  function fixture({ representations = [plain, plain], expectedHash = declared, deno2 = true,
+    native = true, metadataChanges = {}, sourceBytes = source, afterChanges = {} } = {}) {
+    const row = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE',
+      version: 42, verify_jwt: false, import_map: false, ezbr_sha256: expectedHash,
+      source_sha256: 'a'.repeat(64), updated_at: 1700000000000 };
+    const deploymentId = projectRef + '_' + row.id + '_' + row.version;
+    const deploymentPrefix = '/tmp/user_fn_' + deploymentId + '/';
+    row.entrypoint_path = deploymentPrefix + 'source/' + entrypoint;
+    const metadata = { deployment_id: deploymentId, original_size: decoded.length,
+      compressed_size: raw.length, module_count: 1, deno2_entrypoint_path: 'functions/ai-handoff/index.ts',
+      ...metadataChanges };
+    const requests = [];
+    const buffers = [];
+    let details = 0;
+    const read = () => adapter.captureReviewedB2FunctionReadback({ token: 'synthetic-only', projectRef, contract,
+      inventoryRow: row, expectedVersion: 42, ...(native ? { providerNativeArchiveProof: true } : {}),
+      fetchImpl: async url => {
+        if (!url.pathname.endsWith('/body')) {
+          details += 1;
+          return jsonResponse(details === 1 ? row : { ...row, ...afterChanges });
+        }
+        const form = new FormData();
+        if (deno2) form.append('metadata', JSON.stringify(metadata));
+        form.append('file', new Blob([sourceBytes]), deno2 ? 'functions/ai-handoff/index.ts' :
+          deploymentPrefix + 'source/' + entrypoint);
+        return new Response(form);
+      },
+      readArchive: async options => {
+        assert.equal(options.providerNativeArchiveProof, native ? true : undefined);
+        const result = await adapter.readBoundedB2EdgeArchiveTransport({
+          maximumBytes: options.maximumBytes ?? 8 * 1024 * 1024,
+          providerNativeArchiveProof: native,
+          request: async ({ accept, acceptEncoding, timeoutMs }) => {
+            requests.push({ accept, acceptEncoding, timeoutMs });
+            const next = representations[requests.length - 1];
+            assert.ok(next, 'unexpected additional native archive read');
+            return Object.assign(Readable.from(next.bytes ? [Buffer.from(next.bytes)] : []),
+              { statusCode: next.status ?? 200, headers: { 'content-encoding': next.encoding ?? 'identity' },
+                complete: next.complete ?? true });
+          }, warn: () => assert.fail('native proof may not retry failed reads'),
+        });
+        buffers.push(result.bytes);
+        if (result.readStoredRepresentation) {
+          const readStored = result.readStoredRepresentation;
+          result.readStoredRepresentation = async () => {
+            const alternate = await readStored();
+            buffers.push(alternate.bytes);
+            return alternate;
+          };
+        }
+        return result;
+      },
+    });
+    return { read, requests, buffers, getDetails: () => details, deploymentId };
+  }
+
+  await t.test('matching decoded GETs attest decoded SHA separately from the provider-declared compressed pin', async () => {
+    const scenario = fixture();
+    const result = await scenario.read();
+    assert.equal(result.providerPackageSha256, declared);
+    assert.deepEqual(result.archiveReadback, { schemaVersion: 1, representation: 'PROVIDER_DECODED_ESZIP',
+      decodedSha256: sha256(decoded), decodedSize: decoded.length, providerDeclaredEzbrSha256: declared,
+      providerDeclaredEzbrSize: raw.length, deploymentId: scenario.deploymentId });
+    assert.deepEqual(scenario.requests, [primary, stored]);
+    assert.equal(scenario.getDetails(), 2);
+    assert.ok(scenario.buffers.every(buffer => buffer.every(byte => byte === 0)));
+  });
+
+  await t.test('exact wire digest from either authenticated GET still proves the compressed pin and decoded result', async () => {
+    for (const representations of [[plain, brotliWire], [wire, plain], [wire, brotliWire]]) {
+      const scenario = fixture({ representations, expectedHash: sha256(raw) });
+      const result = await scenario.read();
+      assert.deepEqual(result.archiveReadback, { schemaVersion: 1, representation: 'EXACT_EZBR_AND_DECODED',
+        decodedSha256: sha256(decoded), decodedSize: decoded.length, providerDeclaredEzbrSha256: sha256(raw),
+        providerDeclaredEzbrSize: raw.length, deploymentId: scenario.deploymentId });
+      assert.deepEqual(scenario.requests, [primary, stored]);
+      assert.ok(scenario.buffers.every(buffer => buffer.every(byte => byte === 0)));
+    }
+  });
+
+  await t.test('legacy raw can prove compressed and decoded bytes with explicitly absent provider size, but decoded-only cannot', async () => {
+    const scenario = fixture({ deno2: false, representations: [wire, plain], expectedHash: sha256(raw) });
+    const result = await scenario.read();
+    assert.equal(result.archiveReadback.representation, 'EXACT_EZBR_AND_DECODED');
+    assert.equal(result.archiveReadback.providerDeclaredEzbrSize, null);
+    assert.equal(result.archiveReadback.decodedSha256, sha256(decoded));
+    const noRaw = fixture({ deno2: false });
+    await assert.rejects(noRaw.read(), { code: 'INVALID_EDGE_SOURCE' });
+    assert.deepEqual(noRaw.requests, [primary, stored]);
+  });
+
+  await t.test('different decoded bytes, wrong raw hash, wrong decoded size or magic never pass', async () => {
+    for (const [representations, expectedHash, expectedReads] of [
+      [[plain, { bytes: changed, encoding: 'identity' }], declared, [primary, stored]],
+      [[{ bytes: changed, encoding: 'identity' }, wire], sha256(raw), [primary, stored]],
+      [[{ bytes: divergentRaw, encoding: 'identity' }, plain], sha256(raw), [primary]],
+      [[plain, { bytes: divergentRaw, encoding: 'identity' }], sha256(raw), [primary, stored]],
+      [[{ bytes: decoded.subarray(0, -1), encoding: 'identity' }, plain], declared, [primary]],
+      [[{ bytes: Buffer.alloc(decoded.length), encoding: 'identity' }, plain], declared, [primary]],
+    ]) {
+      const scenario = fixture({ representations, expectedHash });
+      await assert.rejects(scenario.read(), { code: 'INVALID_EDGE_SOURCE' });
+      assert.deepEqual(scenario.requests, expectedReads);
+      assert.ok(scenario.buffers.every(buffer => buffer.every(byte => byte === 0)));
+    }
+    const wrongLength = fixture({ metadataChanges: { original_size: decoded.length + 1 } });
+    await assert.rejects(wrongLength.read(), { code: 'INVALID_EDGE_SOURCE' });
+    assert.deepEqual(wrongLength.requests, [primary]);
+  });
+
+  await t.test('transport failures never trigger a third request or a substitute decoded proof', async () => {
+    for (const failure of [{ status: 406 }, { status: 403 }, { ...plain, complete: false }]) {
+      for (const representations of [[failure, plain], [plain, failure]]) {
+        const scenario = fixture({ representations });
+        await assert.rejects(scenario.read(), { code: 'INVALID_EDGE_SOURCE' });
+        assert.deepEqual(scenario.requests, representations[0] === failure ? [primary] : [primary, stored]);
+      }
+    }
+  });
+
+  await t.test('source, deployment identity and provider-declared metadata still gate the native proof', async () => {
+    const changedSource = fixture({ sourceBytes: source + 'changed' });
+    await assert.rejects(changedSource.read(), { code: 'INVALID_EDGE_SOURCE' });
+    assert.deepEqual(changedSource.requests, []);
+    const wrongDeployment = fixture({ metadataChanges: { deployment_id: 'different' } });
+    await assert.rejects(wrongDeployment.read(), { code: 'INVALID_EDGE_SOURCE' });
+    assert.deepEqual(wrongDeployment.requests, []);
+    for (const afterChanges of [{ updated_at: 1700000000001 }, { source_sha256: 'b'.repeat(64) },
+      { ezbr_sha256: 'b'.repeat(64) }, { version: 43 }]) {
+      const scenario = fixture({ afterChanges });
+      await assert.rejects(scenario.read(), { code: 'INVALID_EDGE_SOURCE' });
+      assert.deepEqual(scenario.requests, [primary, stored]);
+    }
   });
 });

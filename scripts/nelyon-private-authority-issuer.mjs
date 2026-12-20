@@ -1076,6 +1076,7 @@ function validateConsentState(state) {
     if (Object.hasOwn(row, 'runtimeReadbackRepair')) keys.push('runtimeReadbackRepair');
     if (Object.hasOwn(row, 'runtimeArchiveTransportRepair')) keys.push('runtimeArchiveTransportRepair');
     if (Object.hasOwn(row, 'runtimeArchiveEncodingRepair')) keys.push('runtimeArchiveEncodingRepair');
+    if (Object.hasOwn(row, 'runtimeProviderArchiveProof')) keys.push('runtimeProviderArchiveProof');
     exact(row, keys);
     if (typeof row.releaseId !== 'string' || typeof row.materialSha256 !== 'string'
       || !MATERIAL_RELEASE_ID.test(row.releaseId) || row.releaseId !== `nelyon-b2-v2-${row.materialSha256}`
@@ -1127,6 +1128,13 @@ function validateConsentState(state) {
         [row.runtimeCorrection, row.runtimeSuccessor, row.runtimeReadbackSuccessor, row.runtimeReadbackRepair], true);
       if (corrections.has(row.runtimeArchiveEncodingRepair.materialSha256)) reject();
       corrections.add(row.runtimeArchiveEncodingRepair.materialSha256);
+    }
+    if (keys.includes('runtimeProviderArchiveProof')) {
+      validateRuntimeReadbackReference(row, row.runtimeProviderArchiveProof, row.runtimeArchiveEncodingRepair,
+        [row.runtimeCorrection, row.runtimeSuccessor, row.runtimeReadbackSuccessor, row.runtimeReadbackRepair,
+          row.runtimeArchiveTransportRepair], true);
+      if (corrections.has(row.runtimeProviderArchiveProof.materialSha256)) reject();
+      corrections.add(row.runtimeProviderArchiveProof.materialSha256);
     }
     if (row.checkpoints.at(-1)?.status === 'PENDING') {
       if (pending !== null) reject();
@@ -1193,7 +1201,7 @@ export function validateB2JournalTransition(previous, next) {
       if (Object.hasOwn(current, 'runtimeCorrection') || Object.hasOwn(current, 'runtimeSuccessor')
         || Object.hasOwn(current, 'runtimeReadbackSuccessor') || Object.hasOwn(current, 'runtimeReadbackRepair')
         || Object.hasOwn(current, 'runtimeArchiveTransportRepair') || Object.hasOwn(current, 'runtimeArchiveEncodingRepair')
-        || current.checkpoints.length !== 0 || !['OPEN', 'REVOKED'].includes(current.status)
+        || Object.hasOwn(current, 'runtimeProviderArchiveProof') || current.checkpoints.length !== 0 || !['OPEN', 'REVOKED'].includes(current.status)
         || (current.status === 'REVOKED' && current.approvalSha256 !== null)) reject();
       return true;
     }
@@ -1235,6 +1243,13 @@ export function validateB2JournalTransition(previous, next) {
       if (prior.status !== 'OPEN' || prior.runtimeArchiveTransportRepair?.functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
         || checkpoint?.stage !== B2_READBACK_SUCCESSOR_STAGE || checkpoint.status !== 'PENDING'
         || checkpoint.dispatchedAt === null || !same(prior, except(current, ['runtimeArchiveEncodingRepair']))) reject();
+      return true;
+    }
+    if (!Object.hasOwn(prior, 'runtimeProviderArchiveProof') && Object.hasOwn(current, 'runtimeProviderArchiveProof')) {
+      const checkpoint = prior.checkpoints.at(-1);
+      if (prior.status !== 'OPEN' || prior.runtimeArchiveEncodingRepair?.functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
+        || checkpoint?.stage !== B2_READBACK_SUCCESSOR_STAGE || checkpoint.status !== 'PENDING'
+        || checkpoint.dispatchedAt === null || !same(prior, except(current, ['runtimeProviderArchiveProof']))) reject();
       return true;
     }
     if (!same(except(prior, ['status', 'revocationSha256', 'revocationReference', 'checkpoints']),
@@ -1445,6 +1460,26 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       functionExpectedPostStateSha256: fifth.functionExpectedPostStateSha256, functionDispatchedAt: fifth.functionDispatchedAt,
       functionAdoptionSha256 });
   }
+  function runtimeProviderArchiveProofFor(row, oldCapability, firstCapability, secondCapability, thirdCapability,
+    fourthCapability, fifthCapability, sixthCapability, seventhCapability, evidence, functionAdoptionSha256) {
+    const sixth = row.runtimeArchiveEncodingRepair;
+    if (!sixth || functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
+      || sixth.functionAdoptionSha256 !== functionAdoptionSha256
+      || canonicalJson(runtimeArchiveEncodingRepairFor(row, oldCapability, firstCapability, secondCapability, thirdCapability,
+        fourthCapability, fifthCapability, sixthCapability, Buffer.from(sixth.approvalReference.evidence, 'base64'),
+        functionAdoptionSha256)) !== canonicalJson(sixth)) reject();
+    const next = runtimeCorrectionFor(row, oldCapability, seventhCapability, evidence);
+    const sixthDecision = capabilityState(persistentDecisionCapabilities, sixthCapability).decision;
+    const seventhDecision = capabilityState(persistentDecisionCapabilities, seventhCapability).decision;
+    if (seventhDecision.recordedAt <= sixthDecision.recordedAt
+      || [row.runtimeCorrection, row.runtimeSuccessor, row.runtimeReadbackSuccessor, row.runtimeReadbackRepair,
+        row.runtimeArchiveTransportRepair, sixth].some(previous => runtimeReferencesOverlap(next, previous))) reject();
+    return Object.freeze({ ...next, predecessorMaterialSha256: sixth.materialSha256,
+      predecessorReviewedSourceSha: sixth.reviewedSourceSha, migrationVerifiedAt: sixth.migrationVerifiedAt,
+      functionStage: sixth.functionStage, functionIntentId: sixth.functionIntentId, functionFence: sixth.functionFence,
+      functionExpectedPostStateSha256: sixth.functionExpectedPostStateSha256, functionDispatchedAt: sixth.functionDispatchedAt,
+      functionAdoptionSha256 });
+  }
   async function readReference(materialInput, predicate) {
     const { releaseId } = computeB2ReleaseMaterialScope(materialInput);
     const state = consentHeadState(await readHead());
@@ -1604,7 +1639,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeReadbackSuccessor?.materialSha256 === correction.materialSha256
           || item.runtimeReadbackRepair?.materialSha256 === correction.materialSha256
           || item.runtimeArchiveTransportRepair?.materialSha256 === correction.materialSha256
-          || item.runtimeArchiveEncodingRepair?.materialSha256 === correction.materialSha256)) reject();
+          || item.runtimeArchiveEncodingRepair?.materialSha256 === correction.materialSha256
+          || item.runtimeProviderArchiveProof?.materialSha256 === correction.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeCorrection: correction });
       return correction;
     },
@@ -1634,7 +1670,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeReadbackSuccessor?.materialSha256 === successor.materialSha256
           || item.runtimeReadbackRepair?.materialSha256 === successor.materialSha256
           || item.runtimeArchiveTransportRepair?.materialSha256 === successor.materialSha256
-          || item.runtimeArchiveEncodingRepair?.materialSha256 === successor.materialSha256)) reject();
+          || item.runtimeArchiveEncodingRepair?.materialSha256 === successor.materialSha256
+          || item.runtimeProviderArchiveProof?.materialSha256 === successor.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeSuccessor: successor });
       return successor;
     },
@@ -1665,7 +1702,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeReadbackSuccessor?.materialSha256 === successor.materialSha256
           || item.runtimeReadbackRepair?.materialSha256 === successor.materialSha256
           || item.runtimeArchiveTransportRepair?.materialSha256 === successor.materialSha256
-          || item.runtimeArchiveEncodingRepair?.materialSha256 === successor.materialSha256)) reject();
+          || item.runtimeArchiveEncodingRepair?.materialSha256 === successor.materialSha256
+          || item.runtimeProviderArchiveProof?.materialSha256 === successor.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeReadbackSuccessor: successor });
       return successor;
     },
@@ -1696,7 +1734,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeReadbackSuccessor?.materialSha256 === repair.materialSha256
           || item.runtimeReadbackRepair?.materialSha256 === repair.materialSha256
           || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
-          || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256)) reject();
+          || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
+          || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeReadbackRepair: repair });
       return repair;
     },
@@ -1730,7 +1769,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeReadbackSuccessor?.materialSha256 === repair.materialSha256
           || item.runtimeReadbackRepair?.materialSha256 === repair.materialSha256
           || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
-          || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256)) reject();
+          || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
+          || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeArchiveTransportRepair: repair });
       return repair;
     },
@@ -1764,9 +1804,45 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeReadbackSuccessor?.materialSha256 === repair.materialSha256
           || item.runtimeReadbackRepair?.materialSha256 === repair.materialSha256
           || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
-          || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256)) reject();
+          || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
+          || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeArchiveEncodingRepair: repair });
       return repair;
+    },
+    async readRuntimeProviderArchiveProofReference(capability) {
+      const { row } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
+      return row.runtimeProviderArchiveProof ? Object.freeze(row.runtimeProviderArchiveProof) : null;
+    },
+    async verifyRuntimeProviderArchiveProof(oldApproval, firstApproval, secondApproval, thirdApproval, fourthApproval,
+      fifthApproval, sixthApproval, seventhApproval, functionAdoptionSha256) {
+      const { row } = await readApproval(oldApproval, ['OPEN', 'REVOKED', 'COMPLETED']);
+      const proof = row.runtimeProviderArchiveProof;
+      if (!proof || canonicalJson(runtimeProviderArchiveProofFor(row, oldApproval, firstApproval, secondApproval, thirdApproval,
+        fourthApproval, fifthApproval, sixthApproval, seventhApproval, Buffer.from(proof.approvalReference.evidence, 'base64'),
+        functionAdoptionSha256)) !== canonicalJson(proof)) reject();
+      return Object.freeze(proof);
+    },
+    async recordRuntimeProviderArchiveProof(oldApproval, firstApproval, secondApproval, thirdApproval, fourthApproval,
+      fifthApproval, sixthApproval, seventhApproval, evidence, functionAdoptionSha256) {
+      const { current, state, row } = await readApproval(oldApproval, ['OPEN']);
+      const proof = runtimeProviderArchiveProofFor(row, oldApproval, firstApproval, secondApproval, thirdApproval,
+        fourthApproval, fifthApproval, sixthApproval, seventhApproval, evidence, functionAdoptionSha256);
+      if (row.runtimeProviderArchiveProof) {
+        if (canonicalJson(row.runtimeProviderArchiveProof) !== canonicalJson(proof)) reject();
+        return Object.freeze(row.runtimeProviderArchiveProof);
+      }
+      const checkpoint = row.checkpoints.at(-1);
+      if (checkpoint?.stage !== B2_READBACK_SUCCESSOR_STAGE || checkpoint.status !== 'PENDING' || checkpoint.dispatchedAt === null
+        || state.consents.some(item => item.materialSha256 === proof.materialSha256
+          || item.runtimeCorrection?.materialSha256 === proof.materialSha256
+          || item.runtimeSuccessor?.materialSha256 === proof.materialSha256
+          || item.runtimeReadbackSuccessor?.materialSha256 === proof.materialSha256
+          || item.runtimeReadbackRepair?.materialSha256 === proof.materialSha256
+          || item.runtimeArchiveTransportRepair?.materialSha256 === proof.materialSha256
+          || item.runtimeArchiveEncodingRepair?.materialSha256 === proof.materialSha256
+          || item.runtimeProviderArchiveProof?.materialSha256 === proof.materialSha256)) reject();
+      await writeRow(current, state, { ...row, runtimeProviderArchiveProof: proof });
+      return proof;
     },
     async admit(capability, input) {
       exact(input, ['stage', 'runId', 'runAttempt', 'minimumValidityMs', 'expectedPostStateSha256', 'evidence']);
@@ -1893,7 +1969,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         || row.runtimeReadbackSuccessor?.materialSha256 === decision.materialSha256
         || row.runtimeReadbackRepair?.materialSha256 === decision.materialSha256
         || row.runtimeArchiveTransportRepair?.materialSha256 === decision.materialSha256
-        || row.runtimeArchiveEncodingRepair?.materialSha256 === decision.materialSha256))) reject();
+        || row.runtimeArchiveEncodingRepair?.materialSha256 === decision.materialSha256
+        || row.runtimeProviderArchiveProof?.materialSha256 === decision.materialSha256))) reject();
       const row = { releaseId: decision.releaseId, materialSha256: decision.materialSha256,
         status: approval ? 'OPEN' : 'REVOKED', reviewerId: decision.reviewer.id,
         approvalSha256: approval ? decisionSha256 : previous?.approvalSha256 ?? null,
@@ -1905,7 +1982,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         ...(previous?.runtimeReadbackSuccessor ? { runtimeReadbackSuccessor: previous.runtimeReadbackSuccessor } : {}),
         ...(previous?.runtimeReadbackRepair ? { runtimeReadbackRepair: previous.runtimeReadbackRepair } : {}),
         ...(previous?.runtimeArchiveTransportRepair ? { runtimeArchiveTransportRepair: previous.runtimeArchiveTransportRepair } : {}),
-        ...(previous?.runtimeArchiveEncodingRepair ? { runtimeArchiveEncodingRepair: previous.runtimeArchiveEncodingRepair } : {}) };
+        ...(previous?.runtimeArchiveEncodingRepair ? { runtimeArchiveEncodingRepair: previous.runtimeArchiveEncodingRepair } : {}),
+        ...(previous?.runtimeProviderArchiveProof ? { runtimeProviderArchiveProof: previous.runtimeProviderArchiveProof } : {}) };
       const recorded = await writeRow(current, state, row);
       if (approval || !hasUnstampedReadiness(recorded)) return recorded;
 
