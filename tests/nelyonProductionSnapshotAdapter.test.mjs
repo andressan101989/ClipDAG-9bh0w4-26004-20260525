@@ -3040,7 +3040,56 @@ test('V2 B2 database requests include scheduler receipt RPCs while historical re
 
 test('V2 B2 migration capture uses the complete new catalog scope and rejects missing tick authority or grants drift', async () => {
   const adapter=await loadAdapter(),matrix=b2DatabaseFunctionMatrix({schemaVersion:2});
-  const successorCatalog=b2SyntheticCompleteSuccessorCatalog({schemaVersion:2});
+  const successorCatalog=structuredClone(b2SyntheticCompleteSuccessorCatalog({schemaVersion:2}));
+  // Canonical records derived independently from the historical DDL proof.
+  const hostedIndexes=[
+    ['public.chat_message_asset_unique', 'public.media_asset_links', true,
+      '5b891da596dc8399679110966ed70bb15f332903850613f5771a1031cc2741eb'],
+    ['public.chat_message_content_unique', 'public.media_asset_links', true,
+      'cbbca94db2150c8ed6b73e9006c9b385bc8c92855d16310a9595420068b8222c'],
+    ['public.creator_premium_media_asset_uidx', 'public.media_asset_links', true,
+      'cfc3ec392ce4f9169bdf24bd323f275cde6df6148bacb25e56445359e5ce013e'],
+    ['public.creator_premium_media_content_slot_uidx', 'public.media_asset_links', true,
+      'c882a9f632e9f272bea9eb7c512be7353bd8002842dfb984446b34849f927325'],
+    ['public.marketplace_dispute_evidence_position_unique', 'public.media_asset_links', true,
+      'a34edc4325b34477e56a4ce377b1f80f1fa81584716c261a47e1a77aa9c7479d'],
+    ['public.marketplace_dispute_seller_evidence_position_unique', 'public.media_asset_links', true,
+      '873537370200d60955d21be8d8749099bd0e6968b09a6a3004e9222b82895e78'],
+    ['public.marketplace_product_one_cover_uidx', 'public.media_asset_links', true,
+      '97bf8fdb0d390a6c005c11b35a86f37f75352e630ff6d9f306ae4637d6e82737'],
+    ['public.marketplace_return_label_link_unique', 'public.media_asset_links', true,
+      '35ae6531c843f44f4785f76c5474edd5a76cf0e77dacc1828c9f1ab5e57458f8'],
+    ['public.media_assets_c1_cleanup_due_idx', 'public.media_assets', false,
+      '02fd06ae930a869fdcfdacfc66dfef3bbc6ce979f5e864249bd051d3a4a15b80'],
+    ['public.media_assets_cleanup_idx', 'public.media_assets', false,
+      '69127c577ae97be442b80545a9f9e3b45aa72abbfb24d0b61005e74f92d27fe4'],
+    ['public.media_assets_owner_created_idx', 'public.media_assets', false,
+      'c3e5e699562d81aa9af3c4c3ff5f80106d2cb5f879fb9b5ec5951cc0c00bb8aa'],
+    ['public.media_assets_stale_idx', 'public.media_assets', false,
+      'f8893c2ff5b7bda79fa5d2e861acd59a2f1163c54d2f6780ca0cde431a15267a'],
+    ['public.story_media_slot_position_unique', 'public.media_asset_links', true,
+      'cfd0f8ed09566feaab81253f784fcc776b6a4ab62c99cb0b39c63b815ec2c9a0'],
+  ].map(([identity,relation,unique,definitionSha256])=>({kind:'index',
+    value:{identity,relation,valid:true,ready:true,unique,definitionSha256}}));
+  const hostedSharedCatalog=[...hostedIndexes,
+    {"kind":"policy","value":{"roles":["authenticated"],"command":"SELECT","identity":"public.media_asset_links.media_asset_links_story_visible_read","relation":"public.media_asset_links","checkSha256":null,"usingSha256":"cc5dac5ed550c4e12947c7eb771a80908177c10c1e14bdbb62f7e9857f37c183"}},
+    {"kind":"policy","value":{"roles":["authenticated"],"command":"SELECT","identity":"public.media_assets.media_assets_owner_read","relation":"public.media_assets","checkSha256":null,"usingSha256":"c20417591d2bd94a0c24091c1b9f4dd358427cd0583d5c04ffb75dad022e0c64"}},
+    {"kind":"relation","value":{"rls":true,"owner":"postgres","forceRls":false,"identity":"public.media_asset_links","definitionSha256":"07ab792d222f6cca6477577ecc36c7e3409a2f7a7d4ecb8340869d092cddb67a"}},
+    {"kind":"relation","value":{"rls":true,"owner":"postgres","forceRls":false,"identity":"public.media_assets","definitionSha256":"cadfef6b2118bc543b891bd44622afd94c26b44268fc088aad31ced998704afc"}},
+    {"kind":"trigger","value":{"enabled":"O","identity":"public.media_asset_links.media_asset_links_guard_creator_premium","relation":"public.media_asset_links","definitionSha256":"a12774d22db34a4ed5d669302adaa9b25e840270109f893ec2d320f33ead503a","functionIdentity":"private.guard_creator_premium_media_link_v1()"}},
+  ];
+  const fixtureFields=new Map([
+    ['public.media_assets','definitionSha256'],['public.media_asset_links','definitionSha256'],
+    ['public.media_assets.media_assets_owner_read','usingSha256'],
+  ]);
+  for(const row of hostedSharedCatalog) {
+    const field=fixtureFields.get(row.value.identity);
+    if(!field)continue;
+    const record=successorCatalog.records.find(item=>item.kind===row.kind&&item.identity===row.value.identity);
+    const prior=JSON.parse(record.expectedCanonicalJson);
+    record.expectedCanonicalJson=canonicalJson({...row.value,[field]:prior[field]}).trimEnd();
+    record.expectedSha256=sha256(record.expectedCanonicalJson);
+  }
   const beforeRows=[{version:'20261107053930',name:'web_control_centers_b1_qa_c3_draft_list_recovery'}];
   const postRows=[...beforeRows,{version:'20261108061946',name:'web_control_centers_b2_scheduled_publishing'}];
   const cron=cronSnapshot(),contract=adapter.B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job;
@@ -3052,10 +3101,15 @@ test('V2 B2 migration capture uses the complete new catalog scope and rejects mi
       cron_security:sha256(canonicalJson({complete:true,cron:[],security_findings:[]}))}};
   const predecessor={ledgerSha256:sha256(canonicalJson(beforeRows)),cron,historicalAdvisorItems:[]};
   const databaseRecords=successorCatalog.records.filter(row=>row.kind!=='function_inventory');
-  const catalog=databaseRecords.filter(row=>!['function_acl','relation_acl'].includes(row.kind))
-    .map(row=>({kind:row.kind,value:JSON.parse(row.expectedCanonicalJson)}));
-  const relationRows=databaseRecords.filter(row=>row.kind==='relation_acl').map(row=>({
-    ...JSON.parse(row.expectedCanonicalJson),owner:'postgres',rls:true,forceRls:true}));
+  const hostedKeys=new Set(hostedSharedCatalog.map(row=>row.kind+'\0'+row.value.identity));
+  const catalog=[...databaseRecords.filter(row=>!['function_acl','relation_acl'].includes(row.kind)
+    && !hostedKeys.has(row.kind+'\0'+row.identity))
+    .map(row=>({kind:row.kind,value:JSON.parse(row.expectedCanonicalJson)})),...hostedSharedCatalog];
+  const relationRows=databaseRecords.filter(row=>row.kind==='relation_acl').map(row=>{
+    const {owner,rls,forceRls}=JSON.parse(databaseRecords.find(record=>record.kind==='relation'
+      &&record.identity===row.identity).expectedCanonicalJson);
+    return {...JSON.parse(row.expectedCanonicalJson),owner,rls,forceRls};
+  });
   let mode='exact';const queries=[];
   const capture=selected=>adapter.captureB2ReleaseMigrationProgress({policy:{baseline},predecessor,
     successorCatalog:selected??successorCatalog,token:'synthetic-catalog-only',fetchImpl:async(url,options)=>{
@@ -3063,8 +3117,18 @@ test('V2 B2 migration capture uses the complete new catalog scope and rejects mi
       assert.equal(url.pathname,'/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
       const {query,parameters}=JSON.parse(options.body);queries.push(query);
       if(query===adapter.CRON_SNAPSHOT_SQL)return jsonResponse([{snapshot:afterCron}],201);
-      if(query===adapter.B2_CATALOG_SQL_V2) return jsonResponse(mode==='missing'
-        ?catalog.filter(row=>row.value.identity!=='private.publication_scheduler_ticks_b2'):catalog,201);
+      if(query===adapter.B2_CATALOG_SQL_V2) {
+        let rows=structuredClone(catalog);
+        if(mode==='missing')rows=rows.filter(row=>row.value.identity!=='private.publication_scheduler_ticks_b2');
+        if(mode==='missingInherited')rows=rows.filter(row=>row.value.identity!=='public.chat_message_asset_unique');
+        if(mode==='changedInherited')rows.find(row=>row.value.identity==='public.chat_message_asset_unique').value.definitionSha256='0'.repeat(64);
+        if(mode==='changedShared')rows.find(row=>row.value.identity==='public.media_assets').value.definitionSha256='0'.repeat(64);
+        if(mode==='changedPolicy')rows.find(row=>row.value.identity==='public.media_assets.media_assets_owner_read').value.usingSha256='0'.repeat(64);
+        if(mode==='duplicateInherited')rows.push(structuredClone(rows.find(row=>row.value.identity==='public.chat_message_asset_unique')));
+        if(mode==='unknownInherited')rows.push({...structuredClone(rows.find(row=>row.value.identity==='public.chat_message_asset_unique')),
+          value:{...rows.find(row=>row.value.identity==='public.chat_message_asset_unique').value,identity:'public.unreviewed_idx'}});
+        return jsonResponse(rows,201);
+      }
       if(query===adapter.RPC_SECURITY_ATTESTATION_SQL) {
         assert.deepEqual(JSON.parse(parameters[0]),adapter.reviewedB2DatabaseFunctionRequestsV2());
         return jsonResponse(matrix.rows,201);
@@ -3079,7 +3143,7 @@ test('V2 B2 migration capture uses the complete new catalog scope and rejects mi
   assert.equal(result.catalog.sha256,sha256(canonicalJson(databaseRecords)));
   assert.equal(queries.includes(adapter.B2_CATALOG_SQL),false);
   assert.equal(queries.includes(adapter.B2_RELATION_ACL_SQL),false);
-  for(mode of ['missing','grants'])await assert.rejects(capture(),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
+  for(mode of ['missing','grants','missingInherited','changedInherited','changedShared','changedPolicy','duplicateInherited','unknownInherited'])await assert.rejects(capture(),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
   mode='exact';
   await assert.rejects(capture({...successorCatalog,schemaVersion:1}),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
   await assert.rejects(capture({...successorCatalog,records:successorCatalog.records.filter(row=>
