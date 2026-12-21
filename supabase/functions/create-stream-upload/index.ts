@@ -2,6 +2,7 @@ import { businessActorHasAdvertiserOwnerMediaAccess,businessActorHasAnyCapabilit
 import { authenticatedClient,authenticatedUser,admin,corsHeaders,json } from '../_shared/mediaAuth.ts';
 import {
   CREATOR_PREMIUM_STREAM_PURPOSE,
+  PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE,
   STORY_STREAM_PURPOSE,
   isPrivateStreamPurpose,
   privateStreamMaxDurationSeconds,
@@ -20,6 +21,16 @@ import {
 } from '../_shared/stream.ts';
 
 const CREATOR_PREMIUM_STREAM_MAX_DURATION_SECONDS=180;
+
+const privateNoStoreJson=(body:unknown,status=200)=>new Response(JSON.stringify(body),{
+  status,
+  headers:{
+    ...corsHeaders,
+    'Content-Type':'application/json',
+    'Cache-Control':'private, no-store',
+    'Pragma':'no-cache',
+  },
+});
 
 function encodeTusMetadata(value:string):string {
   const bytes=new TextEncoder().encode(value);
@@ -61,6 +72,7 @@ async function createPrivateTusUpload(input:{
   ownerId:string;
   purpose:PrivateStreamPurpose;
   premiumContentId?:string;
+  draftId?:string;
   maxDurationSeconds:number;
   fileName:string;
   sizeBytes:number;
@@ -77,6 +89,7 @@ async function createPrivateTusUpload(input:{
     environment:input.environment,
   };
   if(input.premiumContentId) metadata.premium_content_id=input.premiumContentId;
+  if(input.draftId) metadata.draft_id=input.draftId;
   let response:Response|null=null;
   for(let attempt=1;attempt<=4;attempt+=1) {
     try {
@@ -147,13 +160,41 @@ Deno.serve(async(req)=>{
   if(req.method==='OPTIONS') return new Response('ok',{headers:corsHeaders});
   if(req.method!=='POST') return json({error:'method_not_allowed'},405);
   const user=await authenticatedUser(req); if(!user) return json({error:'unauthorized'},401);
-  const body=await req.json().catch(()=>({})) as Record<string,unknown>;
+  const requestBody:unknown=await req.json().catch(()=>({}));
+  if(!requestBody||typeof requestBody!=='object'||Array.isArray(requestBody)) {
+    return json({error:'invalid_request'},400);
+  }
+  const body=requestBody as Record<string,unknown>;
   const purpose=String(body.purpose??'');
+  if(Object.hasOwn(body,'capability_only')) {
+    if(Object.keys(body).length!==2||body.purpose!==PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE||body.capability_only!==true) {
+      return privateNoStoreJson({error:'invalid_publication_draft_video_capability'},400);
+    }
+    const uploadEnabled=Deno.env.get('PUBLICATION_DRAFT_VIDEO_UPLOADS_ENABLED')==='true';
+    let scheduleEnabled=false;
+    if(uploadEnabled) {
+      // The canonical DB policy remains authoritative. A missing or failing RPC
+      // is unavailable, never an inferred capability.
+      const caller=authenticatedClient(req);
+      if(caller) {
+        try {
+          const result=await caller.rpc('get_my_publication_reel_schedule_capability_v1');
+          scheduleEnabled=!result.error&&result.data===true;
+        } catch { /* Fail closed during partial rollout or unavailable DB. */ }
+      }
+    }
+    return privateNoStoreJson({success:true,data:{uploadEnabled,scheduleEnabled}});
+  }
   const requestedBusinessOwner=body.business_owner_id;
   const premiumContentId=body.premium_content_id;
+  const draftId=body.draft_id;
   const isPremium=purpose===CREATOR_PREMIUM_STREAM_PURPOSE;
   const isStory=purpose===STORY_STREAM_PURPOSE;
+  const isPublicationDraftVideo=purpose===PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE;
   const isPrivate=isPrivateStreamPurpose(purpose);
+  if(isPublicationDraftVideo&&Deno.env.get('PUBLICATION_DRAFT_VIDEO_UPLOADS_ENABLED')!=='true') {
+    return json({error:'publication_draft_video_uploads_disabled'},503);
+  }
   if(isPremium) {
     if(requestedBusinessOwner!==undefined&&requestedBusinessOwner!==null) {
       return json({error:'invalid_premium_stream_contract'},400);
@@ -168,6 +209,29 @@ Deno.serve(async(req)=>{
     if(authorizationError||authorized!==true) return json({error:'premium_upload_forbidden'},403);
   } else if(premiumContentId!==undefined&&premiumContentId!==null) {
     return json({error:'unexpected_premium_context'},400);
+  }
+  let draftGeneration:number|null=null;
+  if(isPublicationDraftVideo) {
+    if(requestedBusinessOwner!==undefined&&requestedBusinessOwner!==null) {
+      return json({error:'invalid_publication_draft_video_contract'},400);
+    }
+    if(!isUuid(draftId)) return json({error:'invalid_publication_draft'},400);
+    const requestedGeneration=body.generation??1;
+    if(!Number.isSafeInteger(Number(requestedGeneration))||Number(requestedGeneration)<1) {
+      return json({error:'invalid_publication_draft_video_generation'},400);
+    }
+    draftGeneration=Number(requestedGeneration);
+    const caller=authenticatedClient(req);
+    if(!caller) return json({error:'unauthorized'},401);
+    const {data:authorized,error:authorizationError}=await caller.rpc(
+      'authorize_my_publication_draft_video_upload_v1',
+      {p_draft_id:draftId},
+    );
+    if(authorizationError||authorized!==true) {
+      return json({error:'publication_draft_video_upload_forbidden'},403);
+    }
+  } else if(draftId!==undefined&&draftId!==null) {
+    return json({error:'unexpected_publication_draft_context'},400);
   }
   if(isStory&&requestedBusinessOwner!==undefined&&requestedBusinessOwner!==null) {
     return json({error:'story_video_business_scope_not_allowed'},400);
@@ -186,15 +250,47 @@ Deno.serve(async(req)=>{
   const size=validateStreamSize(body.size_bytes); if(!size) return json({error:'invalid_size'},400);
   const db=admin();
   const id=crypto.randomUUID(),expiresAt=new Date(Date.now()+15*60_000).toISOString();
-  const {data:reservation,error:reservationError}=await db.rpc('reserve_stream_upload_asset',{
-    p_asset_id:id,p_owner_id:ownerId,p_mime_type:mime,p_size_bytes:size,
-    p_original_filename:safeFilename(body.file_name),p_purpose:purpose,
-  });
+  const {data:reservation,error:reservationError}=isPublicationDraftVideo
+    ?await db.rpc('reserve_publication_draft_video_upload_v1',{
+      p_owner_id:ownerId,
+      p_draft_id:draftId,
+      p_asset_id:id,
+      p_mime_type:mime,
+      p_size_bytes:size,
+      p_original_filename:safeFilename(body.file_name),
+      p_expected_asset_id:isUuid(body.expected_asset_id)?body.expected_asset_id:null,
+      p_generation:draftGeneration,
+    })
+    :await db.rpc('reserve_stream_upload_asset',{
+      p_asset_id:id,p_owner_id:ownerId,p_mime_type:mime,p_size_bytes:size,
+      p_original_filename:safeFilename(body.file_name),p_purpose:purpose,
+    });
   if(reservationError) return json({error:'rate_limit_unavailable'},503);
-  if(reservation==='rate_limited'||reservation==='active_limit_reached') {
-    return json({error:reservation},429);
+  const draftReservation=isPublicationDraftVideo&&reservation&&typeof reservation==='object'
+    ?reservation as Record<string,unknown>:null;
+  const reservationState=draftReservation
+    ?String(draftReservation.status??'')
+    :String(reservation??'');
+  if(reservationState==='rate_limited'||reservationState==='active_limit_reached') {
+    return json({error:reservationState},429);
   }
-  if(reservation!=='created') return json({error:'asset_create_failed'},503);
+  const reservationAccepted=isPublicationDraftVideo
+    ?['created','reserved'].includes(reservationState)
+    :reservationState==='created';
+  if(!reservationAccepted) {
+    if(reservationState==='active_upload_exists'||reservationState==='generation_conflict') {
+      return json({error:reservationState},409);
+    }
+    return json({error:'asset_create_failed'},503);
+  }
+  if(isPublicationDraftVideo) {
+    const reservedGeneration=Number(draftReservation?.generation);
+    if(draftReservation?.asset_id!==id
+      ||!Number.isSafeInteger(reservedGeneration)
+      ||reservedGeneration!==draftGeneration) {
+      return json({error:'asset_create_failed'},503);
+    }
+  }
 
   let uid:string|undefined;
   const persistRecovery=async(values:Record<string,unknown>,code:string):Promise<boolean>=>{
@@ -296,6 +392,7 @@ Deno.serve(async(req)=>{
         ownerId,
         purpose:privatePurpose,
         premiumContentId:isPremium?String(premiumContentId):undefined,
+        draftId:isPublicationDraftVideo?String(draftId):undefined,
         maxDurationSeconds:privateStreamMaxDurationSeconds(privatePurpose),
         fileName:safeFilename(body.file_name),
         sizeBytes:size,
@@ -330,7 +427,11 @@ Deno.serve(async(req)=>{
       if(!persisted) return json({error:'asset_state_failed'},503);
       return json({error:'stream_allocation_stale'},409);
     }
-    return json({success:true,data:isStory?{
+    return privateNoStoreJson({success:true,data:isPublicationDraftVideo?{
+      assetId:id,draftId,generation:draftGeneration,uploadUrl,protocol:'tus',method:'PATCH',expiresAt,
+      maxDurationSeconds:privateStreamMaxDurationSeconds(PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE),
+      maxSizeBytes:STREAM_MAX_SIZE_BYTES,ownerId,
+    }:isStory?{
       assetId:id,uploadUrl,protocol:'tus',method:'PATCH',expiresAt,
       maxDurationSeconds:15,
       maxSizeBytes:STREAM_MAX_SIZE_BYTES,ownerId,

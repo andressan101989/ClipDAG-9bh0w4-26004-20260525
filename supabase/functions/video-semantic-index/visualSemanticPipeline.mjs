@@ -268,6 +268,8 @@ export async function processVisualSemanticJob(job, {
   getObjectBytes,
   isR2Transient = () => false,
   streamCustomerCode,
+  createPrivateStreamPlaybackGrant,
+  verifyCommittedSignedReel,
   fetchStreamFrame = hardenedFetchStreamFrame,
   runStructuredRequest = runVisualStructuredRequest,
 } = {}) {
@@ -309,12 +311,24 @@ export async function processVisualSemanticJob(job, {
     }
     const timestamps = sampleVideoFrameTimestamps(Number(job.duration_seconds)).slice(0, MAX_VISUAL_PROVIDER_CALLS)
     const customerCode = streamCustomerCode()
+    let signedThumbnailUrl
+    if (typeof verifyCommittedSignedReel === 'function') {
+      const signedReel = await verifyCommittedSignedReel(job)
+      if (typeof signedReel !== 'boolean') throw new VisualSemanticError('signed_reel_source_proof_unavailable', { retryable: true })
+      if (signedReel) {
+        if (typeof createPrivateStreamPlaybackGrant !== 'function') throw new VisualSemanticError('visual_stream_private_signer_missing', { status: 503 })
+        const grant = await createPrivateStreamPlaybackGrant({ cloudflareUid: job.cloudflare_uid, customerCode })
+        if (typeof grant?.thumbnailUrl !== 'string') throw new VisualSemanticError('visual_stream_private_grant_invalid')
+        signedThumbnailUrl = grant.thumbnailUrl
+      }
+    }
     const results = []
     for (const timestampMs of timestamps) {
       const bytes = await fetchStreamFrame({
         uid: job.cloudflare_uid,
         customerCode,
         timestampMs,
+        ...(signedThumbnailUrl ? { signedThumbnailUrl } : {}),
         fetchImpl,
       })
       providerCallCount += 1

@@ -264,7 +264,7 @@ test("B7 claim identity must precede the target-aware worker deployment",()=>{
   const b7Claim=b7Migration.slice(b7Migration.indexOf("create or replace function public.claim_content_safety_audio_scans"),b7Migration.indexOf("create or replace function public.complete_content_safety_audio_transcription"));
   assert.doesNotMatch(legacyClaim,/jsonb_build_object\([^;]*'target_type'/s);
   assert.match(b7Claim,/'target_type',v_row\.target_type/);
-  assert.match(worker,/streamAudioDownload\(scan\.cloudflare_uid,\s*scan\.target_type\)/);
+  assert.match(worker,/streamAudioDownload\(scan\.cloudflare_uid,\s*scan\.target_type,\s*signedReel\)/);
   const migrationDeploy=releaseWorkflow.indexOf('name: B2 protected migrations');
   const functionDeploy=releaseWorkflow.indexOf('name: B2 protected functions');
   assert.ok(migrationDeploy>=0);
@@ -329,4 +329,29 @@ test("provider failure cannot block the existing text completion loop",()=>{
   assert.match(worker,/scope: 'transcript'/);
   assert.match(worker,/createPrivateStreamAudioDownloadGrant/);
   assert.match(worker,/selectStreamAudioDownloadRoute/);
+});
+
+test("committed signed Reel audio uses a private grant without changing public or Story routing",async()=>{
+  const uid="0123456789abcdef0123456789abcdef",customerCode="example-code";
+  const providerUrl="https://customer-"+customerCode+".cloudflarestream.com/"+uid+"/downloads/audio.m4a";
+  const token="eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ2aWRlbyIsImRvd25sb2FkYWJsZSI6dHJ1ZX0.signature";
+  const signedUrl="https://customer-"+customerCode+".cloudflarestream.com/"+token+"/downloads/audio.m4a";
+  let grants=0;
+  const route=await selectStreamAudioDownloadRoute({targetType:"video",signedReel:true,uid,customerCode,providerUrl,
+    createPrivateGrant:async input=>{grants+=1;assert.deepEqual(input,{cloudflareUid:uid,customerCode});return {audioUrl:signedUrl};}});
+  assert.equal(route.url,signedUrl);
+  assert.equal(route.access,"signed_reel_private");
+  assert.equal(grants,1);
+  assert.throws(()=>route.validateRedirect(providerUrl),AudioPipelineError);
+  await assert.rejects(selectStreamAudioDownloadRoute({targetType:"video",signedReel:true,uid,customerCode,providerUrl}),
+    error=>error.code==="stream_audio_private_signer_missing");
+  await assert.rejects(selectStreamAudioDownloadRoute({targetType:"story",signedReel:true,uid,customerCode,providerUrl}),
+    error=>error.code==="stream_audio_target_type_invalid");
+});
+
+test("a signed Reel claim must be rechecked before any Stream audio derivative request",()=>{
+  const proof=worker.indexOf("admin.rpc('is_committed_signed_reel_source_v1'");
+  const download=worker.indexOf("streamAudioDownload(scan.cloudflare_uid, scan.target_type, signedReel)");
+  assert.ok(proof>=0 && download>proof);
+  assert.match(worker.slice(proof,download),/error \|\| authorized !== true/);
 });

@@ -18,7 +18,7 @@ type MediaCleanupRow={
 type StreamVideoCleanupRow={
   id:string;
   cloudflare_uid:string|null;
-  purpose:'feed_video'|'business_library'|'creator_premium_video'|'story_video';
+  purpose:'feed_video'|'business_library'|'creator_premium_video'|'story_video'|'publication_draft_video';
   delete_attempts:number;
   operation:CleanupOperation;
   failure_exhausts:boolean;

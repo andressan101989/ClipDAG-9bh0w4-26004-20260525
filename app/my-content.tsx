@@ -62,6 +62,7 @@ type ScheduleAction =
 const scheduleStateLabels: Record<PublicationSchedule['state'],string> = {
   scheduled: 'Programada', claimed: 'En curso', materializing: 'En curso', publishing: 'En curso',
   published: 'Publicada', retryable_failed: 'Fallo recuperable', terminal_failed: 'Fallo definitivo', cancelled: 'Cancelada',
+  reconcile_pending: 'Pendiente de conciliación',
 };
 const scheduleFailureLabels: Record<string,string> = {
   provider_timeout: 'El servicio de publicación tardó demasiado en responder.',
@@ -88,6 +89,7 @@ function scheduleErrorText(error: unknown): string {
     stale_revision: 'La publicación cambió. Actualiza la lista antes de continuar.',
     conflict: 'Existe un conflicto con otra acción. Actualiza la lista.',
     retry_forbidden: 'El servidor no permite reintentar esta publicación.',
+    not_available: 'La programación de Reels todavía no está disponible.',
   };
   return typeof code === 'string' && Object.hasOwn(messages,code)
     ? messages[code] : 'No se pudo confirmar la acción. Reintenta la misma acción.';
@@ -95,7 +97,7 @@ function scheduleErrorText(error: unknown): string {
 function scheduleOutcomeKnown(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const e = error as {outcomeKnown?:unknown;code?:unknown};
-  return e.outcomeKnown === true || ['auth','forbidden','invalid_input','invalid_time','stale_revision','conflict','retry_forbidden'].includes(String(e.code));
+  return e.outcomeKnown === true || ['auth','forbidden','invalid_input','invalid_time','stale_revision','conflict','retry_forbidden','not_available'].includes(String(e.code));
 }
 
 function mergeDraftPages(current:PublicationDraft[],incoming:PublicationDraft[]):PublicationDraft[] {

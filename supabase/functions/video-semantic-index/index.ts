@@ -2,6 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.106.1'
 import { getObjectBytes, isR2Transient } from '../_shared/r2.ts'
 import { streamCustomerCode } from '../_shared/stream.ts'
+import { createPrivateStreamPlaybackGrant } from '../_shared/premiumStreamSecurity.ts'
 import { createSemanticWorkerHandler } from './embeddingPipeline.mjs'
 
 const handle = createSemanticWorkerHandler({
@@ -16,6 +17,7 @@ const handle = createSemanticWorkerHandler({
   getObjectBytes,
   isR2Transient,
   streamCustomerCode,
+  createPrivateStreamPlaybackGrant,
 })
 
 Deno.serve(handle)

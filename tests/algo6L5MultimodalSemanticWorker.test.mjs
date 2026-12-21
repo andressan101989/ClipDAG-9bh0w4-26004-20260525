@@ -553,3 +553,29 @@ test('runtime imports shared hardened Stream and R2 authorities without duplicat
   assert.match(indexSource, /streamCustomerCode/);
   assert.doesNotMatch(visualSource, /new S3Client|GetObjectCommand|cloudflarestream\.com\/\$\{/);
 });
+
+test('committed signed Reel semantic frames require a verified private grant',async()=>{
+  const { processVisualSemanticJob }=await loadVisual();
+  const job=videoJob();
+  const signedThumbnailUrl='https://customer-customer1234.cloudflarestream.com/header.payload.sig/thumbnails/thumbnail.jpg';
+  let proofs=0,grants=0,frames=0;
+  const result=await processVisualSemanticJob(job,{
+    token:'token',accountId:'account',streamCustomerCode:()=> 'customer1234',
+    verifyCommittedSignedReel:async value=>{assert.equal(value,job);proofs++;return true;},
+    createPrivateStreamPlaybackGrant:async input=>{assert.deepEqual(input,{cloudflareUid:job.cloudflare_uid,customerCode:'customer1234'});grants++;return {thumbnailUrl:signedThumbnailUrl};},
+    fetchStreamFrame:async args=>{assert.equal(args.signedThumbnailUrl,signedThumbnailUrl);frames++;return new Uint8Array([1,2,3]);},
+    runStructuredRequest:async()=>visualResult(),
+  });
+  assert.equal(proofs,1);assert.equal(grants,1);assert.equal(frames,5);assert.equal(result.providerCallCount,5);
+  await assert.rejects(processVisualSemanticJob(job,{
+    token:'token',accountId:'account',streamCustomerCode:()=> 'customer1234',
+    verifyCommittedSignedReel:async()=>{throw Object.assign(Error('proof unavailable'),{code:'signed_reel_source_proof_unavailable',retryable:true});},
+    createPrivateStreamPlaybackGrant:async()=>{throw Error('must not sign');},
+    fetchStreamFrame:async()=>{throw Error('must not fetch');},
+  }),error=>error.code==='signed_reel_source_proof_unavailable' && error.providerCallCount===0);
+  await assert.rejects(processVisualSemanticJob(job,{
+    token:'token',accountId:'account',streamCustomerCode:()=> 'customer1234',
+    verifyCommittedSignedReel:async()=>true,
+    fetchStreamFrame:async()=>{throw Error('must not fall back');},
+  }),error=>error.code==='visual_stream_private_signer_missing');
+});

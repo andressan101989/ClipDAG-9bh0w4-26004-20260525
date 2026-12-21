@@ -1,4 +1,4 @@
-import { legacyRedirectLocation } from '../../public-web/src/lib/routeContract.mjs';
+import { classifyRoute, legacyRedirectLocation } from '../../public-web/src/lib/routeContract.mjs';
 
 const APEX_HOST = 'nelyon.app';
 const WWW_HOST = 'www.nelyon.app';
@@ -72,6 +72,14 @@ export default {
     const legacyDestination = legacyRedirectLocation(`${url.pathname}${url.search}`);
     if (legacyDestination) {
       return redirect(new URL(legacyDestination, `https://${APEX_HOST}`).toString());
+    }
+
+    if (classifyRoute(url.pathname).surface === 'creator' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const shell = await env.ASSETS.fetch(new Request(new URL(BUSINESS_SHELL, url), request));
+      const response = withHeaders(shell, BUSINESS_SHELL);
+      response.headers.set('X-Robots-Tag', 'noindex, nofollow');
+      response.headers.set('Cache-Control', 'private, no-store');
+      return response;
     }
 
     if (url.pathname.startsWith(BUSINESS_PREFIX)) {

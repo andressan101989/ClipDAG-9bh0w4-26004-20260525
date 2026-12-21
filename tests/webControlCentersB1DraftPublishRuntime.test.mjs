@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import test from 'node:test';
-import { loadStoryQaModule } from './helpers/loadStoryQaModule.mjs';
+import { loadStoryQaModule, storyQaModuleUrl } from './helpers/loadStoryQaModule.mjs';
 
 const dataModule = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 let fixtureSequence = 0;
@@ -50,6 +50,7 @@ async function loadPublicationDraftService(fixture) {
   return loadStoryQaModule('services/publicationDraftService.ts', {
     '@/template': template,
     '@/services/mediaService': media,
+    '@/shared/publication/draftRpc': storyQaModuleUrl('shared/publication/draftRpc.ts'),
   });
 }
 

@@ -175,6 +175,7 @@ export function createSemanticWorkerHandler({
   getObjectBytes,
   isR2Transient,
   streamCustomerCode,
+  createPrivateStreamPlaybackGrant,
   processVisualJob = processVisualSemanticJob,
 }) {
   return async function handle(request) {
@@ -229,6 +230,16 @@ export function createSemanticWorkerHandler({
             getObjectBytes,
             isR2Transient,
             streamCustomerCode,
+            createPrivateStreamPlaybackGrant,
+            verifyCommittedSignedReel: async source => {
+              const check = await client.rpc('is_committed_signed_reel_source_v1', {
+                p_video_id: source.video_id,
+                p_asset_id: source.video_asset_id,
+                p_cloudflare_uid: source.cloudflare_uid,
+              })
+              if (check.error || typeof check.data !== 'boolean') throw Object.assign(new Error('signed_reel_source_proof_unavailable'), { code: 'signed_reel_source_proof_unavailable', retryable: true })
+              return check.data
+            },
           })
           const completion = await client.rpc('complete_video_semantic_visual_v1', {
             p_video_id: job.video_id,

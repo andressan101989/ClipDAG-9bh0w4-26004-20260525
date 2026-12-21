@@ -25,6 +25,9 @@ verify_jwt = true
 [functions.get-stream-playback]
 verify_jwt = true
 
+[functions.get-published-reel-playback]
+verify_jwt = false
+
 [functions.delete-stream-video]
 verify_jwt = true
 

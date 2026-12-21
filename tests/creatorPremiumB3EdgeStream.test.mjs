@@ -740,6 +740,7 @@ function loadPlayback({
     },
   };
   executeModule(read('supabase/functions/get-stream-playback/index.ts'), 'get-stream-playback.ts', {
+    '../_shared/publishedReelPlayback.ts': { getPublishedReelPlaybackGrant: () => { throw new Error('unexpected_published_reel_grant'); } },
     '../_shared/mediaAuth.ts': {
       authenticatedClient: () => caller,
       authenticatedUser: async () => user,

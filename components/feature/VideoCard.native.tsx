@@ -18,6 +18,7 @@ import * as Clipboard from 'expo-clipboard';
 import { Image } from '@/components/ui/SafeImage';
 import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { Avatar } from '@/components/ui/Avatar';
+import { usePublishedReelMedia } from './usePublishedReelMedia';
 import { GiftSheet } from '@/components/feature/GiftSheet';
 import { useAlert } from '@/template';
 import { Colors, FontSize, FontWeight, Spacing, Radius } from '@/constants/theme';
@@ -392,15 +393,19 @@ const FeedCard = memo(function FeedCard(props: VideoCardProps) {
   }, []);
 
   // ── Media type detection ─────────────────────────────────────────────────
-  const videoUrl   = video.videoUrl   || '';
-  const thumbUrl   = video.thumbnailUrl || '';
-  const mediaUrls  = (video as any).mediaUrls as string[] | undefined;
+  const originalVideoUrl = video.videoUrl || '';
+  const publishedReel = usePublishedReelMedia(originalVideoUrl,video.id,currentUserId,isActive);
+  const videoUrl = publishedReel.scheduled ? publishedReel.grant?.hlsUrl ?? '' : originalVideoUrl;
+  const thumbUrl = publishedReel.scheduled ? publishedReel.grant?.thumbnailUrl ?? '' : video.thumbnailUrl || '';
+  const mediaUrls = publishedReel.scheduled ? undefined : (video as any).mediaUrls as string[] | undefined;
   const isCarousel = !!mediaUrls && mediaUrls.length > 1;
-  // Treat videoUrl or thumbnailUrl as a video if either is a video file
-  const isVideo    = !isCarousel && (isVideoMedia(videoUrl) || (!videoUrl && isVideoMedia(thumbUrl)));
-  const effectiveVideoUrl = isVideoMedia(videoUrl) ? videoUrl : thumbUrl;
+  // Scheduled Reel locators require the authenticated grant. Never fall back
+  // to the anonymous locator if the current viewer fails authorization.
+  const isVideo = !isCarousel && (publishedReel.scheduled || isVideoMedia(videoUrl) || (!videoUrl && isVideoMedia(thumbUrl)));
+  const effectiveVideoUrl = publishedReel.scheduled ? videoUrl : isVideoMedia(videoUrl) ? videoUrl : thumbUrl;
   const hasValidVideo = isVideo && isValidUrl(effectiveVideoUrl);
   const [thumbError, setThumbError] = useState(false);
+  useEffect(() => { setThumbError(false); }, [thumbUrl]);
   const hasValidThumb = isVideo && isValidUrl(thumbUrl) && !thumbError && thumbUrl !== effectiveVideoUrl;
   const videoSource=useMemo(
     ()=>hasValidVideo?toExpoVideoSource(effectiveVideoUrl):'',

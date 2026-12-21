@@ -57,6 +57,20 @@ test('falls back Business document navigations to the SPA shell', async () => {
   assert.equal(response.headers.get('cache-control'), 'public, max-age=0, must-revalidate, no-transform');
 });
 
+test('serves Creator Studio on the authenticated SPA shell with private no-store headers', async () => {
+  const env = environment();
+  const response = await worker.fetch(new Request('https://nelyon.app/creators/studio', { headers: { accept: 'text/html' } }), env);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'business-spa');
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal(response.headers.get('x-robots-tag'), 'noindex, nofollow');
+  assert.deepEqual(env.calls.map(({ pathname }) => pathname), ['/business/index.html']);
+  const unknown = await worker.fetch(new Request('https://nelyon.app/creators/studio/unknown'), env);
+  assert.equal(unknown.status, 404);
+  const post = await worker.fetch(new Request('https://nelyon.app/creators/studio', { method: 'POST' }), env);
+  assert.equal(post.status, 404);
+});
+
 test('serves Business assets exactly and never falls missing assets back to HTML', async () => {
   const env = environment();
   const asset = await worker.fetch(new Request('https://nelyon.app/business/assets/app-123.js'), env);

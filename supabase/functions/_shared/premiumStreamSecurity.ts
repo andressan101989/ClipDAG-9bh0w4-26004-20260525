@@ -10,12 +10,15 @@ export const CREATOR_PREMIUM_STREAM_PURPOSE='creator_premium_video';
 export const CREATOR_PREMIUM_STREAM_MAX_DURATION_SECONDS=180;
 export const STORY_STREAM_PURPOSE='story_video';
 export const STORY_STREAM_MAX_DURATION_SECONDS=15;
+export const PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE='publication_draft_video';
+export const PUBLICATION_DRAFT_VIDEO_STREAM_MAX_DURATION_SECONDS=60;
 export const PREMIUM_STREAM_TOKEN_TTL_SECONDS=300;
 export const PREMIUM_STREAM_TOKEN_NBF_SKEW_SECONDS=30;
 
 export type PrivateStreamPurpose=
   |typeof CREATOR_PREMIUM_STREAM_PURPOSE
-  |typeof STORY_STREAM_PURPOSE;
+  |typeof STORY_STREAM_PURPOSE
+  |typeof PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE;
 type PrivateStreamStatus='uploading'|'processing'|'ready'|'failed';
 type PrivateStreamGrantInput={
   cloudflareUid:string;
@@ -41,19 +44,26 @@ function dimensions(result:Record<string,unknown>):{width:number|null;height:num
 }
 
 export function isPrivateStreamPurpose(value:unknown):value is PrivateStreamPurpose {
-  return value===CREATOR_PREMIUM_STREAM_PURPOSE||value===STORY_STREAM_PURPOSE;
+  return value===CREATOR_PREMIUM_STREAM_PURPOSE
+    ||value===STORY_STREAM_PURPOSE
+    ||value===PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE;
 }
 
 export function privateStreamMaxDurationSeconds(purpose:PrivateStreamPurpose):number {
-  return purpose===STORY_STREAM_PURPOSE
-    ?STORY_STREAM_MAX_DURATION_SECONDS
-    :CREATOR_PREMIUM_STREAM_MAX_DURATION_SECONDS;
+  if(purpose===STORY_STREAM_PURPOSE) return STORY_STREAM_MAX_DURATION_SECONDS;
+  if(purpose===PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE) {
+    return PUBLICATION_DRAFT_VIDEO_STREAM_MAX_DURATION_SECONDS;
+  }
+  return CREATOR_PREMIUM_STREAM_MAX_DURATION_SECONDS;
 }
 
 export function privateStreamSignedUrlsErrorCode(purpose:PrivateStreamPurpose):string {
-  return purpose===CREATOR_PREMIUM_STREAM_PURPOSE
-    ?'creator_premium_stream_signed_urls_required'
-    :'story_video_signed_urls_required';
+  if(purpose===CREATOR_PREMIUM_STREAM_PURPOSE) {
+    return 'creator_premium_stream_signed_urls_required';
+  }
+  return purpose===STORY_STREAM_PURPOSE
+    ?'story_video_signed_urls_required'
+    :'publication_draft_video_signed_urls_required';
 }
 
 export function reconcilePrivateStreamVideo(
@@ -236,6 +246,6 @@ export async function createPrivateStreamAudioDownloadGrant(input:PrivateStreamG
   };
 }
 
-// Creator Premium and Stories share one private Stream signing authority.
+// Creator Premium, Stories, and publication drafts share one private Stream signing authority.
 export const createPremiumStreamPlaybackGrant=createPrivateStreamPlaybackGrant;
 export const createPremiumStreamAudioDownloadGrant=createPrivateStreamAudioDownloadGrant;

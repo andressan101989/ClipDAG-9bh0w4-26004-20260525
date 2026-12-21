@@ -185,7 +185,7 @@ test('successful no-FFmpeg export resets export retry accounting before returnin
 
 test('cloud draft service is owner RPC based, private, CAS aware, and cross-device restorable',()=>{
   assert.equal(existsSync(draftServicePath),true,'canonical cloud draft service must exist');
-  const service=read('services/publicationDraftService.ts');
+  const service=read('services/publicationDraftService.ts')+'\n'+read('shared/publication/draftRpc.ts');
   for(const rpc of [
     'create_my_publication_draft_v1','get_my_publication_draft_v1',
     'list_my_publication_drafts_v1','update_my_publication_draft_v1',

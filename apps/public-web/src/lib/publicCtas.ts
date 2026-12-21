@@ -8,6 +8,7 @@ export const publicCtas = Object.freeze({
   ads: '/ads',
   marketplace: '/marketplace',
   creators: '/creators',
+  creatorStudio: paths.creatorStudioPath,
   live: '/live',
   whatsNew: '/whats-new',
   download: '/download',
