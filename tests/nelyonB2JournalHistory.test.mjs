@@ -396,6 +396,59 @@ test('a verified migration permits one append-only authenticated runtime success
   }
   const providerRevoked = revoke(providerRecorded);
   blocked(providerRevoked, state(providerRevoked.revision + 1, [...providerRevoked.consents, row('8')]));
+
+  let completedFunctions = verifyEdge(providerRecorded);
+  for (let index = 5; index < stages.indexOf('postcheck'); index++) {
+    const reserved = advance(completedFunctions, (value, s) => value.checkpoints.push({ ...checkpoint(index), fence: s.revision }));
+    assert.equal(check(completedFunctions, reserved), true);
+    const stamped = advance(reserved, value => { value.checkpoints.at(-1).dispatchedAt = at(index * 3 + 1); });
+    assert.equal(check(reserved, stamped), true);
+    completedFunctions = advance(stamped, value => Object.assign(value.checkpoints.at(-1), {
+      status: 'VERIFIED', verifiedAt: at(index * 3 + 2), providerReceiptSha256: '9'.repeat(64),
+    }));
+    assert.equal(check(stamped, completedFunctions), true);
+  }
+  const index = stages.indexOf('postcheck');
+  const reservedPostcheck = advance(completedFunctions, (value, s) => value.checkpoints.push({ ...checkpoint(index), fence: s.revision }));
+  const dispatchedPostcheck = advance(reservedPostcheck, value => { value.checkpoints.at(-1).dispatchedAt = at(index * 3 + 1); });
+  assert.equal(check(completedFunctions, reservedPostcheck), true);
+  assert.equal(check(reservedPostcheck, dispatchedPostcheck), true);
+  const postcheck = dispatchedPostcheck.consents[0].checkpoints.at(-1);
+  const postcheckRepair = { ...providerProof, materialSha256: '9'.repeat(64), reviewedSourceSha: '0'.repeat(40),
+    reviewedSourceTreeSha: '0'.repeat(40), runtimeClosureSha256: '0'.repeat(64), approvalSha256: '0'.repeat(64),
+    approvalReference: { ...ref('117'), evidence: 'cQ==' }, predecessorMaterialSha256: providerProof.materialSha256,
+    predecessorReviewedSourceSha: providerProof.reviewedSourceSha, postcheckStage: postcheck.stage,
+    postcheckIntentId: postcheck.intentId, postcheckFence: postcheck.fence,
+    postcheckExpectedPostStateSha256: postcheck.expectedPostStateSha256, postcheckDispatchedAt: postcheck.dispatchedAt };
+  const recordPostcheckRepair = previous => advance(previous, release => { release.runtimePostcheckRpcRepair = clone(postcheckRepair); });
+  const repairedPostcheck = recordPostcheckRepair(dispatchedPostcheck);
+  assert.equal(check(dispatchedPostcheck, repairedPostcheck), true);
+  assert.deepEqual(repairedPostcheck.consents[0].checkpoints, dispatchedPostcheck.consents[0].checkpoints);
+  blocked(providerRecorded, recordPostcheckRepair(providerRecorded));
+  blocked(completedFunctions, recordPostcheckRepair(completedFunctions));
+  blocked(reservedPostcheck, recordPostcheckRepair(reservedPostcheck));
+  const revokedPostcheck = revoke(dispatchedPostcheck);
+  blocked(revokedPostcheck, recordPostcheckRepair(revokedPostcheck));
+  const verifiedPostcheck = previous => advance(previous, value => Object.assign(value.checkpoints.at(-1), {
+    status: 'VERIFIED', verifiedAt: at(index * 3 + 2), providerReceiptSha256: '9'.repeat(64),
+  }));
+  blocked(verifiedPostcheck(dispatchedPostcheck), recordPostcheckRepair(verifiedPostcheck(dispatchedPostcheck)));
+  assert.equal(check(repairedPostcheck, verifiedPostcheck(repairedPostcheck)), true);
+  assert.equal(check(repairedPostcheck, revoke(repairedPostcheck)), true);
+  for (const [key, value] of [
+    ['postcheckStage', 'baseline'], ['postcheckFence', postcheck.fence + 1],
+    ['postcheckIntentId', 'f'.repeat(64)], ['postcheckExpectedPostStateSha256', 'd'.repeat(64)],
+    ['postcheckDispatchedAt', at(index * 3)], ['predecessorMaterialSha256', encoding.materialSha256],
+    ['functionAdoptionSha256', '0'.repeat(64)], ['approvalReference', providerProof.approvalReference],
+  ]) blocked(dispatchedPostcheck, advance(dispatchedPostcheck, release => {
+    release.runtimePostcheckRpcRepair = { ...postcheckRepair, [key]: value };
+  }));
+  for (const key of ['runtimeCorrection', 'runtimeSuccessor', 'runtimeReadbackSuccessor', 'runtimeReadbackRepair',
+    'runtimeArchiveTransportRepair', 'runtimeArchiveEncodingRepair', 'runtimeProviderArchiveProof', 'runtimePostcheckRpcRepair']) {
+    blocked(repairedPostcheck, advance(repairedPostcheck, value => { delete value[key]; }));
+  }
+  const postcheckRepairRevoked = revoke(repairedPostcheck);
+  blocked(postcheckRepairRevoked, state(postcheckRepairRevoked.revision + 1, [...postcheckRepairRevoked.consents, row('9')]));
 });
 
 test('completion is permitted only by verifying the final dispatched checkpoint', () => {

@@ -7642,13 +7642,7 @@ function b2VerifiedAdvisorFunctions(rawRows, normalizedRows) {
   return Object.freeze(results);
 }
 
-/** The private catalog proof is minted only after exact database, RPC and
- * relation ACL reconciliation. Preserve all verified B2 findings in the
- * successor baseline, while comparing the inherited projection unchanged. */
-export function projectB2ReleaseAdvisorBaseline({ authority, database, advisorBody,
-  attestedRpcIdentities, effectiveExceptions, removedFindings }) {
-  const code = 'REMOTE_POSTCHECK_FAILED';
-  const reject = message => fail(code, message);
+function requireB2AdvisorCatalog(authority, database) {
   const witnessedFunctions = b2VerifiedAdvisorCatalogs.get(database?.catalog);
   const successor = authority?.successorCatalog;
   const records = Array.isArray(successor?.records)
@@ -7656,8 +7650,19 @@ export function projectB2ReleaseAdvisorBaseline({ authority, database, advisorBo
   if (!witnessedFunctions || successor?.schemaVersion !== 2
     || records.length !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2
     || database.catalog.count !== records.length || database.catalog.sha256 !== sha256(canonicalJson(records))) {
-    reject('B2 Advisor requires the current exact reviewed database catalog proof');
+    fail('REMOTE_POSTCHECK_FAILED', 'B2 Advisor requires the current exact reviewed database catalog proof');
   }
+  return { records, witnessedFunctions };
+}
+
+/** The private catalog proof is minted only after exact database, RPC and
+ * relation ACL reconciliation. Preserve all verified B2 findings in the
+ * successor baseline, while comparing the inherited projection unchanged. */
+export function projectB2ReleaseAdvisorBaseline({ authority, database, advisorBody,
+  attestedRpcIdentities, effectiveExceptions, removedFindings }) {
+  const code = 'REMOTE_POSTCHECK_FAILED';
+  const reject = message => fail(code, message);
+  const { records, witnessedFunctions } = requireB2AdvisorCatalog(authority, database);
   const recordMap = new Map(records.map(row => [row.kind + '\0' + row.identity, row]));
   const record = (kind, identity) => {
     const row = recordMap.get(kind + '\0' + identity);
@@ -7731,6 +7736,7 @@ export function projectB2ReleaseAdvisorBaseline({ authority, database, advisorBo
 
 export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, database, authority, policy }) {
   if (database?.state !== 'VERIFIED' || database.ledger.sha256 !== database.ledgerSha256) b2SnapshotReject();
+  const { records } = requireB2AdvisorCatalog(authority, database);
   const base = `/v1/projects/${PRODUCTION_PROJECT_REF}`;
   const [advisor, health] = await Promise.all([
     fixedRequest({ fetchImpl, token, path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
@@ -7747,7 +7753,7 @@ export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, 
       body: { query: RPC_SECURITY_ATTESTATION_SQL, parameters: [JSON.stringify(identities)] },
       expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 postcheck inherited RPC authority' });
     const attestation = normalizeRpcSecurityAttestations(body);
-    validateRpcSecurityAttestations(attestation, exceptions);
+    validateRpcSecurityAttestations(attestation, rpcExceptionsWithB2Successors(exceptions, records, 'post'));
     for (const item of attestation.items) attestedRpcIdentities.add(rpcIdentity(item));
   }
   const removedFindings = database.ledger.items.some(item => baselineMigrationName(item) === STORIES_B1_MIGRATION)
@@ -9034,30 +9040,32 @@ function validateRpcIdentitySet(snapshot, exceptions) {
   return true;
 }
 
+function rpcExceptionsWithB2Successors(exceptions, records, phase) {
+  if (!['pre', 'post', 'recovery'].includes(phase)) b2SnapshotReject();
+  const replaced = new Set(['update_my_publication_draft_v1', 'delete_my_publication_draft_v1',
+    'publish_my_publication_draft_v1', 'create_photo_post_with_media', 'create_carousel_post']);
+  return exceptions.map(exception => {
+    if (exception.object?.schema !== 'public' || !replaced.has(exception.object?.name)) return exception;
+    const identity = b2DatabaseIdentity(exception.object);
+    const record = records.find(item => item.kind === 'function' && item.identity === identity);
+    if (!record) b2SnapshotReject();
+    const successor = JSON.parse(record.expectedCanonicalJson);
+    const before = exception.attestation;
+    const aclRecord = records.find(item => item.kind === 'function_acl' && item.identity === identity);
+    const baselineAcl = b2CatalogAcl(before.acl);
+    if (!aclRecord || canonicalJson({ identity, acl: baselineAcl, execute: before.execute }).trimEnd() !== aclRecord.expectedCanonicalJson) b2SnapshotReject();
+    if (successor.owner !== before.owner || successor.securityDefiner !== before.security_definer
+      || successor.execute !== before.execute.authenticated
+      || canonicalJson(successor.searchPath) !== canonicalJson(before.search_path)) b2SnapshotReject();
+    return phase === 'pre' ? exception : { ...exception, attestation: { ...before, definition_sha256: successor.definitionSha256 } };
+  });
+}
+
 export function validateB2RpcSecurityAttestations(snapshot, exceptions, authorityContext, phase) {
   try {
     publicAuthorityReceipt(authorityContext);
     assertB2CatalogSecurityCoverage(authorityContext);
-    if (!['pre', 'post', 'recovery'].includes(phase)) b2SnapshotReject();
-    const replaced = new Set(['update_my_publication_draft_v1', 'delete_my_publication_draft_v1',
-      'publish_my_publication_draft_v1', 'create_photo_post_with_media', 'create_carousel_post']);
-    const expected = exceptions.map(exception => {
-      if (exception.object?.schema !== 'public' || !replaced.has(exception.object?.name)) return exception;
-      const identity = `${exception.object.schema}.${exception.object.name}(${exception.object.argument_types.join(',').replaceAll(' ', '')})`;
-      const record = authorityContext.privateAuthority.successorCatalog.records
-        .find(item => item.kind === 'function' && item.identity === identity);
-      if (!record) b2SnapshotReject();
-      const successor = JSON.parse(record.expectedCanonicalJson);
-      const before = exception.attestation;
-      const aclRecord = authorityContext.privateAuthority.successorCatalog.records
-        .find(item => item.kind === 'function_acl' && item.identity === identity);
-      const baselineAcl = [...before.acl].sort((a, b) => `${a.grantee}\0${a.privilege_type}` < `${b.grantee}\0${b.privilege_type}` ? -1 : 1);
-      if (!aclRecord || canonicalJson({ identity, acl: baselineAcl, execute: before.execute }).trimEnd() !== aclRecord.expectedCanonicalJson) b2SnapshotReject();
-      if (successor.owner !== before.owner || successor.securityDefiner !== before.security_definer
-        || successor.execute !== before.execute.authenticated
-        || canonicalJson(successor.searchPath) !== canonicalJson(before.search_path)) b2SnapshotReject();
-      return phase === 'pre' ? exception : { ...exception, attestation: { ...before, definition_sha256: successor.definitionSha256 } };
-    });
+    const expected = rpcExceptionsWithB2Successors(exceptions, authorityContext.privateAuthority.successorCatalog.records, phase);
     return validateRpcSecurityAttestations(snapshot, expected);
   } catch (error) { b2SnapshotReject(error); }
 }
