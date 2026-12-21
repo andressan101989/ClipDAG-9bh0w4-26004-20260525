@@ -74,6 +74,7 @@ test('scheduled source GET signs the exact quoted If-Match and carries it to nat
   assert.equal(init.method, 'GET');
   assert.equal(init.redirect, 'error');
   assert.equal(new Headers(init.headers).get('if-match'), '"' + sourceEtag + '"');
+  assert.equal(new Headers(init.headers).get('cache-control'), 'no-cache');
   assert.deepEqual(f.timeouts, [15000]);
   outer.abort();
   assert.equal(init.signal.aborted, true);
@@ -87,6 +88,7 @@ test('scheduled target readback has no conditional source ETag and preserves exa
   const actual = await f.api.getObjectBytes('public-test', 'target/exact.png', 3);
   assert.deepEqual(plain(f.signed[0].command.input), { Bucket: 'public-test', Key: 'target/exact.png' });
   assert.equal(new Headers(f.requests[0].init.headers).has('if-match'), false);
+  assert.equal(new Headers(f.requests[0].init.headers).get('cache-control'), 'no-cache');
   assert.equal(actual.etag, responseEtag);
   assert.deepEqual(Array.from(actual.bytes), [1, 2, 3]);
 });

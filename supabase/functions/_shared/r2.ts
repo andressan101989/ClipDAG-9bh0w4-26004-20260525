@@ -249,7 +249,7 @@ export async function getObjectBytes(bucket:string,key:string,maxBytes:number,op
   const response=await signedR2Request(operation,
     ()=>getSignedUrl(r2Client(),new GetObjectCommand({Bucket:bucket,Key:key,...(ifMatch?{IfMatch:ifMatch}:{})}),
       {expiresIn:60,...(ifMatch?{signableHeaders:new Set(['if-match'])}:{})}),
-    {method:'GET',...(ifMatch?{headers:{'If-Match':ifMatch}}:{})},signal,started,
+    {method:'GET',headers:{'Cache-Control':'no-cache',...(ifMatch?{'If-Match':ifMatch}:{})}},signal,started,
   );
   try {
     const bytes=await readObjectBody(response.body,maxBytes,Number(response.headers.get('content-length')??0),signal);
