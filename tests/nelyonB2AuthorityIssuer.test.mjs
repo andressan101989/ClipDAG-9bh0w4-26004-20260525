@@ -1244,6 +1244,78 @@ test('persistent consent requires the exact protected review and remains revocab
     async () => assert.fail('provider proof of stamped stage may not redeploy'));
     assert.equal(providerEffect.status, 'VERIFIED');
     assert.deepEqual(await verifyProviderProof(providerRecovery), providerReference);
+
+    const postcheckInitial = providerStore.state();
+    const remaining = ['function:cleanup-stale-media-uploads', 'function:content-safety-scan', 'function:create-media-upload',
+      'function:finalize-media-upload', 'function:get-media-url', 'function:process-scheduled-publications',
+      'function:video-semantic-index', 'postcheck'];
+    for (const [index, stage] of remaining.entries()) {
+      const enteredAt = Date.parse('2026-12-20T11:02:00Z') + index * 60_000;
+      const stamp = seconds => new Date(enteredAt + seconds * 1000).toISOString();
+      const pending = stage === 'postcheck';
+      postcheckInitial.consents[0].checkpoints.push({ stage, fence: ++postcheckInitial.revision,
+        status: pending ? 'PENDING' : 'VERIFIED', runId: String(9700 + index), runAttempt: 1,
+        enteredAt: stamp(0), dispatchedAt: stamp(1), verifiedAt: pending ? null : stamp(2),
+        intentId: hash('intent:' + stage), evidenceSha256: hash('evidence:' + stage),
+        expectedPostStateSha256: hash('expected:' + stage),
+        ...(pending ? {} : { providerReceiptSha256: hash('receipt:' + stage) }) });
+    }
+    const postcheck = postcheckInitial.consents[0].checkpoints.at(-1);
+    const postcheckMaterial = { ...providerProofMaterial, reviewedSourceSha: '0'.repeat(40),
+      reviewedSourceTreeSha: '0'.repeat(40), publicContractSha256: '0'.repeat(64), runtimeClosureSha256: '0'.repeat(64) };
+    const postcheckReview = { reviewId: '9126', recordedAt: '2026-12-20T12:00:00Z' };
+    const postcheckApproval = await reviewCorrected(postcheckMaterial, postcheckReview);
+    const postcheckStore = makeStore(postcheckInitial);
+    const postcheckControl = issuerModule.createB2ReleaseConsentControl(postcheckStore.store, {
+      now: () => '2026-12-20T12:01:00.000Z',
+      verifyEffect: async intent => {
+        assert.equal(intent.intentId, postcheck.intentId);
+        assert.equal(intent.fence, postcheck.fence);
+        return { postStateSha256: postcheck.expectedPostStateSha256, providerReceiptSha256: hash('verified-postcheck') };
+      },
+    });
+    const recordPostcheck = (control, approval = postcheckApproval, adoptionHash = B2_AI_HANDOFF_V42_ADOPTION_SHA256) =>
+      control.recordRuntimePostcheckRpcRepair(original.capability, corrected.capability, next.capability,
+        adoption.capability, repair.capability, archiveRepair.capability, encoding.capability, providerProof.capability,
+        approval.capability, approval.bytes, adoptionHash);
+    const verifyPostcheck = control => control.verifyRuntimePostcheckRpcRepair(original.capability, corrected.capability,
+      next.capability, adoption.capability, repair.capability, archiveRepair.capability, encoding.capability,
+      providerProof.capability, postcheckApproval.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+    assert.equal(await postcheckControl.readRuntimePostcheckRpcRepairReference(original.capability), null);
+    await assert.rejects(recordPostcheck(providerRecovery));
+    await assert.rejects(verifyPostcheck(postcheckControl));
+    await assert.rejects(recordPostcheck(postcheckControl, providerProof));
+    await assert.rejects(recordPostcheck(postcheckControl, postcheckApproval, '0'.repeat(64)));
+    await assert.rejects(recordPostcheck(postcheckControl, await reviewCorrected(postcheckMaterial,
+      { ...postcheckReview, recordedAt: '2026-12-20T11:02:00Z' })));
+    assert.equal(postcheckStore.writes(), 0);
+    const postcheckReference = await recordPostcheck(postcheckControl);
+    assert.equal(postcheckReference.predecessorMaterialSha256, providerReference.materialSha256);
+    assert.equal(postcheckReference.functionAdoptionSha256, providerReference.functionAdoptionSha256);
+    assert.equal(postcheckReference.postcheckIntentId, postcheck.intentId);
+    assert.equal(postcheckReference.postcheckFence, postcheck.fence);
+    assert.equal(postcheckReference.postcheckExpectedPostStateSha256, postcheck.expectedPostStateSha256);
+    assert.equal(postcheckReference.postcheckDispatchedAt, postcheck.dispatchedAt);
+    assert.deepEqual(postcheckStore.state().consents[0].checkpoints, postcheckInitial.consents[0].checkpoints);
+    assert.deepEqual(await recordPostcheck(postcheckControl), postcheckReference);
+    assert.deepEqual(await verifyPostcheck(postcheckControl), postcheckReference);
+    await assert.rejects(postcheckControl.record(postcheckApproval.capability, postcheckApproval.bytes));
+    const verifiedPostcheck = await postcheckControl.executeStage(original.capability, {
+      stage: 'postcheck', runId: '9909', runAttempt: 1, minimumValidityMs: 30_000,
+      expectedPostStateSha256: postcheck.expectedPostStateSha256,
+    }, { current: async () => assert.fail('stamped postcheck cannot be readmitted') },
+    () => assert.fail('stamped postcheck cannot redispatch'));
+    assert.equal(verifiedPostcheck.status, 'VERIFIED');
+    assert.equal(verifiedPostcheck.intentId, postcheck.intentId);
+    assert.equal(verifiedPostcheck.fence, postcheck.fence);
+    assert.deepEqual(await verifyPostcheck(postcheckControl), postcheckReference);
+    assert.equal(postcheckStore.writes(), 2);
+    const latePostcheck = postcheckStore.state();
+    delete latePostcheck.consents[0].runtimePostcheckRpcRepair;
+    const latePostcheckStore = makeStore(latePostcheck);
+    await assert.rejects(recordPostcheck(issuerModule.createB2ReleaseConsentControl(latePostcheckStore.store)));
+    assert.equal(latePostcheckStore.writes(), 0);
+
     const providerLate = providerStore.state();
     delete providerLate.consents[0].runtimeProviderArchiveProof;
     const providerLateStore = makeStore(providerLate);

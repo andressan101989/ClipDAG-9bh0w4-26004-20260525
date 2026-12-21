@@ -127,6 +127,9 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(record, /control\.recordRuntimeArchiveEncodingRepair\(originalApproval, firstApproval, secondApproval,\s*thirdApproval, fourthApproval, fifthApproval, attested, evidence, corrected\.functionAdoptionSha256\)/u);
   assert.match(record, /control\.readRuntimeArchiveEncodingRepairReference\(originalApproval\)/u);
   assert.match(record, /control\.recordRuntimeProviderArchiveProof\(originalApproval, firstApproval, secondApproval,\s*thirdApproval, fourthApproval, fifthApproval, sixthApproval, attested, evidence, corrected\.functionAdoptionSha256\)/u);
+  assert.match(record, /control\.readRuntimeProviderArchiveProofReference\(originalApproval\)/u);
+  assert.match(record, /control\.recordRuntimePostcheckRpcRepair\(originalApproval, firstApproval, secondApproval,\s*thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, attested, evidence,\s*corrected\.functionAdoptionSha256\)/u);
+  assert.match(record, /seventh\.materialSha256 !== seventhMaterial\.sha256/u);
   assert.match(record, /sixth\.materialSha256 !== sixthMaterial\.sha256/u);
   assert.match(record, /fifth\.materialSha256 !== fifthMaterial\.sha256/u);
   assert.match(record, /fourth\.materialSha256 !== fourthMaterial\.sha256/u);
@@ -197,6 +200,8 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /environment:\s*production/u);
   assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
   assert.match(closure, /is_runtime_candidate\(\) \{/u);
+  assert.match(closure, /"\$predecessor" == 609012d130fbe5919eb56bf66750f1cbff97cfeb\s*\\\s*&& "\$ancestor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7/u);
+  assert.match(closure, /release_v2_migrations\|release_v2_functions\)\s*\[\[ "\$parent" != 609012d130fbe5919eb56bf66750f1cbff97cfeb \]\]/u);
   assert.match(closure, /"\$predecessor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7\s*\\\s*&& "\$ancestor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7/u);
   assert.match(closure, /"\$predecessor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7\s*\\\s*&& "\$ancestor" == a4e72ebc64acb73f9eb8d8e895cf8bef4ab3183c/u);
   assert.match(closure, /predecessor="\$\(git show -s --format=%P "\$candidate"\)"/u);
@@ -206,7 +211,8 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /"\$INPUT_CONFIRMATION" == RELEASE_V2_RECORD_RUNTIME_CORRECTION \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);
   assert.match(closure, /"\$parent" == "\$INPUT_APPROVED_SHA" \]\] \|\| is_runtime_candidate "\$parent"/u);
   assert.match(closure, /"\$INPUT_MODE" == release_v2_baseline \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);
-  assert.match(closure, /release_v2_migrations\|release_v2_functions\|release_v2_postcheck\)/u);
+  assert.match(closure, /release_v2_migrations\|release_v2_functions\)/u);
+  assert.match(closure, /release_v2_postcheck\)/u);
   assert.match(closure, /git diff --name-only "\$parent" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);
   assert.match(closure, /release_v2_migrations\|release_v2_functions\) export NELYON_SUPABASE_CLI_SHIM/u);
   assert.match(closure, /if: .*release_v2_baseline.*steps\.release-v2-stage\.outputs\.baseline_proposal/u);

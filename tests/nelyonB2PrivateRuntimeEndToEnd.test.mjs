@@ -1676,13 +1676,13 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   assert.ok(calls.some(call => call.method === 'GET'));
 });
 
-test('exact B2 provider archive proof accepts only the pinned eighth Git link', () => {
+test('exact B2 postcheck RPC repair accepts only the pinned ninth Git link', () => {
   const temp = mkdtempSync(join(tmpdir(), 'nelyon-b2-provider-proof-lineage-'));
   try {
     const root = join(temp, 'repository');
     const original = 'e84a10c6502e4b02a599bc70735a2174ac3f2662';
-    const previous = 'c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7';
-    const beforePrevious = 'bb4058d0188f7f114ca2633791018ebb3f5ab1b7';
+    const previous = '609012d130fbe5919eb56bf66750f1cbff97cfeb';
+    const beforePrevious = 'c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7';
     execFileSync('git', ['clone', '--shared', '--no-checkout', '--quiet', ROOT, root], { stdio: 'ignore' });
     const git = (args, input) => execFileSync('git', ['-C', root, '-c', 'user.name=B2 fixture',
       '-c', 'user.email=b2-fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
@@ -1701,20 +1701,21 @@ test('exact B2 provider archive proof accepts only the pinned eighth Git link', 
         approvedSha: original, correctionSha: candidate });
     };
     const infrastructure = 'scripts/nelyon-production-snapshot-adapter.mjs';
-    const candidate = synthetic(previous, infrastructure, '// Synthetic provider archive proof change.');
+    const candidate = synthetic(previous, infrastructure, '// Synthetic postcheck RPC repair change.');
     const correction = validate(candidate);
     assert.equal(correction.material.scope.reviewedSourceSha, original);
-    assert.equal(correction.fifthCorrectedMaterial.scope.reviewedSourceSha, beforePrevious);
-    assert.equal(correction.sixthCorrectedMaterial.scope.reviewedSourceSha, previous);
+    assert.equal(correction.sixthCorrectedMaterial.scope.reviewedSourceSha, beforePrevious);
+    assert.equal(correction.seventhCorrectedMaterial.scope.reviewedSourceSha, previous);
     assert.equal(correction.providerArchiveProof, true);
+    assert.equal(correction.postcheckRpcRepair, true);
     assert.equal(correction.correctedMaterial.scope.reviewedSourceSha, candidate);
     assert.equal(correction.functionAdoptionSha256, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
     assert.deepEqual(correction.correctedMaterial.manifest, correction.material.manifest);
     assert.equal(correction.correctedMaterial.scope.policySha256, correction.material.scope.policySha256);
-    const divergentPrevious = synthetic(beforePrevious, infrastructure, '// Different encoding predecessor.');
-    assert.throws(() => validate(synthetic(divergentPrevious, infrastructure, '// Unregistered provider proof change.')));
+    const divergentPrevious = synthetic(beforePrevious, infrastructure, '// Different provider proof predecessor.');
+    assert.throws(() => validate(synthetic(divergentPrevious, infrastructure, '// Unregistered postcheck repair change.')));
     assert.throws(() => validate(synthetic(previous, correction.material.manifest.migration.path, '-- SQL drift.')));
-    assert.throws(() => validate(synthetic(candidate, infrastructure, '// Unapproved ninth link.')));
+    assert.throws(() => validate(synthetic(candidate, infrastructure, '// Unapproved tenth link.')));
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

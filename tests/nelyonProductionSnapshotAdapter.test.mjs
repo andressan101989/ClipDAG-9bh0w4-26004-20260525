@@ -3204,6 +3204,67 @@ test('V2 B2 migration capture uses the complete new catalog scope and rejects mi
     && row.identity === 'private.publication_scheduler_ticks_b2').expectedCanonicalJson = '{}';
   assert.throws(() => adapter.projectB2ReleaseAdvisorBaseline({ ...advisorInput, authority: altered }),
     { code: 'REMOTE_POSTCHECK_FAILED' });
+  // Closure must independently re-read inherited RPCs using the exact B2
+  // successor definition for the replaced identities. The policy still binds
+  // each predecessor definition; all other attestation fields remain exact.
+  const changedNames = new Set(['delete_my_publication_draft_v1', 'publish_my_publication_draft_v1',
+    'update_my_publication_draft_v1']);
+  const changedRows = matrix.rows.filter(row => changedNames.has(row.name));
+  assert.equal(changedRows.length, changedNames.size);
+  const unchangedRow = { ...structuredClone(changedRows[0]), name: 'synthetic_inherited_rpc',
+    definition: changedRows[0].definition.replace(changedRows[0].name, 'synthetic_inherited_rpc') };
+  const closureRows = [...changedRows, unchangedRow];
+  const predecessorRows = closureRows.map(row => changedNames.has(row.name)
+    ? { ...row, definition: row.definition + '-- synthetic predecessor definition\n' } : row);
+  const rpcLints = closureRows.map(row => ({
+    name: 'authenticated_security_definer_function_executable', level: 'WARN', facing: 'EXTERNAL',
+    categories: ['SECURITY'], metadata: { name: row.name, schema: row.schema, language: 'plpgsql',
+      arguments: row.identity_arguments, security_definer: true },
+  }));
+  const exceptions = adapter.normalizeRpcSecurityAttestations(predecessorRows).items.map(item => {
+    const { schema, name, identity_arguments, argument_types, ...attestation } = item;
+    const lint = rpcLints.find(row => row.metadata.name === name);
+    const [finding] = adapter.normalizeSecurityAdvisors({ lints: [lint] }).items;
+    return { advisor_fingerprint: finding.fingerprint,
+      object: { schema, name, identity_arguments, argument_types }, attestation };
+  });
+  const closureBaseline = adapter.normalizeSecurityAdvisors({ lints: [...inheritedLints, ...rpcLints] });
+  const closureAuthority = { ...authority, securityAdvisor: { baselineItems: closureBaseline.items,
+    baselineSha256: closureBaseline.sha256 } };
+  const closureAdvisor = { lints: [...live.lints, ...rpcLints] };
+  const closure = ({ rows = closureRows, approvedExceptions = exceptions, approved = closureAuthority,
+    database = result } = {}) => adapter.captureB2ReleaseClosureInfrastructure({ token: 'synthetic-only',
+    database, authority: approved, policy: { security_advisor: { exceptions: approvedExceptions } },
+    fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith('/advisors/security')) return jsonResponse(closureAdvisor);
+      if (url.pathname.endsWith('/health')) return jsonResponse(healthyServices());
+      assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+      const { query, parameters } = JSON.parse(options.body);
+      assert.equal(query, adapter.RPC_SECURITY_ATTESTATION_SQL);
+      assert.deepEqual(JSON.parse(parameters[0]), approvedExceptions.map(({ object }) => ({
+        schema: object.schema, name: object.name, argument_types: object.argument_types,
+      })));
+      return jsonResponse(rows, 201);
+    } });
+  const verifiedClosure = await closure();
+  assert.deepEqual(verifiedClosure.cron_security, projected);
+  await assert.rejects(closure({ rows: predecessorRows }), { code: 'RPC_SECURITY_ATTESTATION_FAILED' });
+  for (const change of [
+    { definition: 'unreviewed successor definition' },
+    { identity_arguments: 'unreviewed_argument uuid' },
+    { acl: [{ grantee: 'postgres', privilege_type: 'EXECUTE', is_grantable: false }] },
+    { execute: { ...changedRows[0].execute, anon: true } },
+    { owner: 'unreviewed_owner' },
+    { search_path: ['search_path=public'] },
+    { security_definer: false },
+  ]) {
+    await assert.rejects(closure({ rows: [{ ...changedRows[0], ...change }, ...closureRows.slice(1)] }),
+      { code: 'RPC_SECURITY_ATTESTATION_FAILED' });
+  }
+  await assert.rejects(closure({ rows: [...changedRows, { ...unchangedRow, definition: 'unreviewed inherited definition' }] }),
+    { code: 'RPC_SECURITY_ATTESTATION_FAILED' });
+  await assert.rejects(closure({ database: structuredClone(result) }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  await assert.rejects(closure({ approved: altered }), { code: 'REMOTE_POSTCHECK_FAILED' });
   assert.equal(queries.includes(adapter.B2_CATALOG_SQL),false);
   assert.equal(queries.includes(adapter.B2_RELATION_ACL_SQL),false);
   for(mode of ['missing','grants','forceRls','functionGrants','wrongNamedArgument','missingInherited','changedInherited','changedShared','changedPolicy','duplicateInherited','unknownInherited'])await assert.rejects(capture(),{code:'B2_SNAPSHOT_AUTHORITY_INVALID'});
