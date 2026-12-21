@@ -152,15 +152,113 @@ async function readObjectBody(body:unknown,maxBytes:number,declared:number,signa
   }
 }
 
+type R2SignedOperation='get_if_match'|'get'|'put_if_absent';
+type R2SignedStage='presign'|'request'|'response'|'body';
+
+function r2AbortFailure(signal:AbortSignal):Error {
+  const timeout=signal.reason?.name==='TimeoutError';
+  return Object.assign(new Error(timeout?'r2_provider_timeout':'r2_provider_aborted'),{
+    name:timeout?'TimeoutError':'AbortError',
+  });
+}
+
+/** Preserve only canonical classifications and never retain raw transport messages or causes. */
+function safeSignedR2Error(error:unknown,signal:AbortSignal):Error {
+  if(signal.aborted) return r2AbortFailure(signal);
+  const status=r2ErrorStatus(error);
+  if(typeof status==='number'&&Number.isInteger(status)&&status>=100&&status<=599) {
+    return Object.assign(new Error('r2_http_error'),{statusCode:status});
+  }
+  const e=error as {name?:unknown;message?:unknown}|null;
+  const message=typeof e?.message==='string'?e.message:'';
+  if([
+    'missing_cloudflare_account_id','missing_r2_access_key_id','missing_r2_secret_access_key',
+    'r2_object_too_large','r2_object_empty','r2_object_unreadable','invalid_r2_object_request',
+    'r2_redirect_rejected',
+  ].includes(message)) return new Error(message);
+  const name=typeof e?.name==='string'?e.name:'';
+  if(['AbortError','TimeoutError','TypeError','NetworkError'].includes(name)) {
+    return Object.assign(new Error('r2_signed_request_failed'),{name});
+  }
+  return new Error('r2_signed_request_failed');
+}
+
+function reportSignedR2Failure(operation:R2SignedOperation,stage:R2SignedStage,error:Error,started:number) {
+  // Never log signed URLs, bucket names, keys, body content, or raw provider exceptions.
+  try {
+    console.warn('[R2] signed request failed',{
+      operation,stage,code:error.message,name:error.name,
+      status:r2ErrorStatus(error)??null,elapsedMs:Math.max(0,Date.now()-started),
+    });
+  } catch { /* Diagnostics cannot replace the classified provider failure. */ }
+}
+
+function discardR2Response(response:Response) {
+  try {void response.body?.cancel().catch(()=>{});} catch { /* Never wait for an ignored response body. */ }
+}
+
+/** Use the same cancellation deadline for signing, native HTTP transport and body consumption. */
+async function awaitR2Abort<T>(signal:AbortSignal,operation:()=>Promise<T>):Promise<T> {
+  if(signal.aborted) throw r2AbortFailure(signal);
+  let onAbort!:()=>void;
+  const aborted=new Promise<never>((_resolve,reject)=>{
+    onAbort=()=>reject(r2AbortFailure(signal));
+    signal.addEventListener('abort',onAbort,{once:true});
+  });
+  try {return await Promise.race([operation(),aborted]);}
+  finally {signal.removeEventListener('abort',onAbort);}
+}
+
+async function signedR2Request(
+  operation:R2SignedOperation,sign:()=>Promise<string>,init:RequestInit,signal:AbortSignal,started:number,
+):Promise<Response> {
+  let stage:R2SignedStage='presign';
+  try {
+    const url=await awaitR2Abort(signal,sign);
+    stage='request';
+    const response=await awaitR2Abort(signal,async()=>{
+      const result=await fetch(url,{...init,signal,redirect:'error'});
+      if(signal.aborted) {discardR2Response(result);throw r2AbortFailure(signal);}
+      return result;
+    });
+    stage='response';
+    if(response.redirected) {
+      discardR2Response(response);
+      throw new Error('r2_redirect_rejected');
+    }
+    // An un-ranged object read must return the complete representation.
+    if(!response.ok||(operation!=='put_if_absent'&&response.status!==200)) {
+      discardR2Response(response);
+      throw Object.assign(new Error('r2_http_error'),{statusCode:response.status});
+    }
+    return response;
+  } catch(error) {
+    const failure=safeSignedR2Error(error,signal);
+    reportSignedR2Failure(operation,stage,failure,started);
+    throw failure;
+  }
+}
+
+/** Native fetch avoids SDK Node HTTP transport in the Deno Edge runtime. */
 export async function getObjectBytes(bucket:string,key:string,maxBytes:number,options:{ifMatch?:string;signal?:AbortSignal|null}={}):Promise<{bytes:Uint8Array;contentType:string|null;etag:string|null}> {
   if(!bucket.trim()||!key.trim()||!Number.isInteger(maxBytes)||maxBytes<1) throw new Error('invalid_r2_object_request');
+  const started=Date.now();
   const signal=r2AbortSignal(options.signal);
-  const result=await r2Client().send(
-    new GetObjectCommand({Bucket:bucket,Key:key,...(options.ifMatch?{IfMatch:`"${options.ifMatch}"`}:{})}),
-    {abortSignal:signal},
+  const ifMatch=options.ifMatch?'"'+options.ifMatch+'"':undefined;
+  const operation:R2SignedOperation=ifMatch?'get_if_match':'get';
+  const response=await signedR2Request(operation,
+    ()=>getSignedUrl(r2Client(),new GetObjectCommand({Bucket:bucket,Key:key,...(ifMatch?{IfMatch:ifMatch}:{})}),
+      {expiresIn:60,...(ifMatch?{signableHeaders:new Set(['if-match'])}:{})}),
+    {method:'GET',...(ifMatch?{headers:{'If-Match':ifMatch}}:{})},signal,started,
   );
-  const bytes=await readObjectBody(result.Body,maxBytes,Number(result.ContentLength??0),signal);
-  return {bytes,contentType:result.ContentType??null,etag:result.ETag?.replace(/^"|"$/g, '').toLowerCase()??null};
+  try {
+    const bytes=await readObjectBody(response.body,maxBytes,Number(response.headers.get('content-length')??0),signal);
+    return {bytes,contentType:response.headers.get('content-type'),etag:response.headers.get('etag')?.replace(/^"|"$/g,'').toLowerCase()??null};
+  } catch(error) {
+    const failure=safeSignedR2Error(error,signal);
+    reportSignedR2Failure(operation,'body',failure,started);
+    throw failure;
+  }
 }
 export const publicUrl=(key:string)=>`${R2_PUBLIC_BASE_URL()}/${key.split('/').map(encodeURIComponent).join('/')}`;
 
@@ -180,10 +278,17 @@ export function isR2Transient(error:unknown):boolean {
 }
 
 /** Server-side write-once materialization; existing objects are never overwritten. */
-export const putObjectIfAbsent=(
+export async function putObjectIfAbsent(
   bucket:string,key:string,bytes:Uint8Array,
   options:{contentType:string;signal?:AbortSignal|null},
-)=>r2Client().send(
-  new PutObjectCommand({Bucket:bucket,Key:key,Body:bytes,ContentType:options.contentType,IfNoneMatch:'*'}),
-  {abortSignal:r2AbortSignal(options.signal)},
-);
+):Promise<void> {
+  if(!bucket.trim()||!key.trim()||!options.contentType.trim()||bytes.byteLength<1) throw new Error('invalid_r2_object_request');
+  const started=Date.now();
+  const signal=r2AbortSignal(options.signal);
+  const response=await signedR2Request('put_if_absent',
+    ()=>signPutIfAbsent(bucket,key,options.contentType,{}),
+    {method:'PUT',headers:{'Content-Type':options.contentType,'If-None-Match':'*'},body:bytes as BodyInit},
+    signal,started,
+  );
+  discardR2Response(response);
+}
