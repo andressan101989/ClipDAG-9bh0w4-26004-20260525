@@ -2003,7 +2003,8 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
 
 async function observeProtectedB2Closure({ stage, material, policy, policyBytes, runtimePolicy, runtimePolicyBytes,
   runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles, authority, database, inventory,
-  binding, terminal, runIds, lastMutationAt, prepareBaseline, baselineDispatchedAt, baselineDispatch, runtimeAnchorSha }) {
+  binding, terminal, runIds, lastMutationAt, prepareBaseline, baselineDispatchedAt, baselineDispatch, runtimeAnchorSha,
+  postcheckRuntimeAnchorSha }) {
   const { previous, ...identity } = binding;
   const { releaseId, approvedSha, manifestSha256 } = identity;
   const provider = { token, fetchImpl };
@@ -2061,7 +2062,8 @@ async function observeProtectedB2Closure({ stage, material, policy, policyBytes,
   if (canonicalJson(current) !== canonicalJson(recorded)
     || canonicalJson(stableFinance(currentFinance)) !== canonicalJson(stableFinance(historicalFinance))) throw new Error('blocked');
   const proposal = { policy, policyBytes, material, postcheck, postcheckReceiptSha256, snapshot, owner: material.scope.owner,
-    ...(runtimeAnchorSha ? { runtimeAnchorSha } : {}) };
+    ...(runtimeAnchorSha ? { runtimeAnchorSha } : {}),
+    ...(postcheckRuntimeAnchorSha ? { postcheckRuntimeAnchorSha } : {}) };
   if (stage === 'baseline') {
     if (runtimeSha === (runtimeAnchorSha ?? approvedSha)) {
       const proposed = proposeV2VerifiedBaseline({ ...proposal, currentBaseline: policy.baseline });
@@ -2100,7 +2102,7 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     || approvedSha === correctionSha) throw new Error('blocked');
   const revisions = [];
   let ancestor = correctionSha;
-  while (ancestor !== approvedSha && revisions.length < 9) {
+  while (ancestor !== approvedSha && revisions.length < 10) {
     revisions.unshift(ancestor);
     ancestor = git('show', '-s', '--format=%P', ancestor);
     if (!shaPattern.test(ancestor)) throw new Error('blocked');
@@ -2123,8 +2125,10 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
   if (archiveEncoding && revisions[5] !== 'bb4058d0188f7f114ca2633791018ebb3f5ab1b7') throw new Error('blocked');
   const providerArchiveProof = revisions.length >= 8;
   if (providerArchiveProof && revisions[6] !== 'c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7') throw new Error('blocked');
-  const postcheckRpcRepair = revisions.length === 9;
+  const postcheckRpcRepair = revisions.length >= 9;
   if (postcheckRpcRepair && revisions[7] !== '609012d130fbe5919eb56bf66750f1cbff97cfeb') throw new Error('blocked');
+  const baselineProviderRepair = revisions.length === 10;
+  if (baselineProviderRepair && revisions[8] !== '7e8ab28aed1f619f3791f3a9aa3b18efed5859e2') throw new Error('blocked');
   const allowed = new Set([
     '.github/workflows/nelyon-production-release.yml',
     'scripts/nelyon-private-authority-cli.mjs',
@@ -2212,8 +2216,20 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     'scripts/nelyon-b2-explicit-connection.mjs',
     'tests/nelyonB2ExplicitConnection.test.mjs',
   ]);
+  const baselineProviderAllowed = new Set([
+    '.github/workflows/nelyon-production-release.yml',
+    'scripts/nelyon-private-authority-cli.mjs',
+    'scripts/nelyon-private-authority-issuer.mjs',
+    'scripts/nelyon-production-release.mjs',
+    'tests/nelyonB2AuthorityIssuer.test.mjs',
+    'tests/nelyonB2AuthorityObservationWorkflow.test.mjs',
+    'tests/nelyonB2JournalHistory.test.mjs',
+    'tests/nelyonB2PrivateRuntimeEndToEnd.test.mjs',
+    'tests/nelyonProductionReleaseGate.test.mjs',
+    'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
+  ]);
   const allowedLinks = [allowed, successorAllowed, readbackAllowed, adoptionAllowed, repairAllowed,
-    archiveTransportAllowed, archiveTransportAllowed, providerArchiveAllowed, archiveTransportAllowed];
+    archiveTransportAllowed, archiveTransportAllowed, providerArchiveAllowed, archiveTransportAllowed, baselineProviderAllowed];
   const lineage = [approvedSha, ...revisions];
   for (const [index, revision] of revisions.entries()) verifyChangedPaths(lineage[index], revision, allowedLinks[index]);
   const prepare = source => prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: source,
@@ -2240,6 +2256,7 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
     ...(archiveEncoding ? { fifthCorrectedMaterial: reviewedMaterials[5] } : {}),
     ...(providerArchiveProof ? { sixthCorrectedMaterial: reviewedMaterials[6], providerArchiveProof: true } : {}),
     ...(postcheckRpcRepair ? { seventhCorrectedMaterial: reviewedMaterials[7], postcheckRpcRepair: true } : {}),
+    ...(baselineProviderRepair ? { eighthCorrectedMaterial: reviewedMaterials[8], baselineProviderRepair: true } : {}),
     correctedMaterial });
 }
 
@@ -2288,6 +2305,8 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
   const correction = runtimeAnchor === sha ? null : prepareProtectedB2RuntimeCorrection({
     repositoryRoot: root, approvedSha: sha, correctionSha: runtimeAnchor,
   });
+  if (correction?.baselineProviderRepair && !['baseline', 'final-plan'].includes(stage)) throw new Error('blocked');
+  if (correction?.postcheckRpcRepair && !['postcheck', 'baseline', 'final-plan'].includes(stage)) throw new Error('blocked');
   const material = correction?.material ?? prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: sha,
     approvedTreeSha: git('rev-parse', sha + '^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
   const runtimeClosure = correction?.correctedMaterial.scope.runtimeClosureSha256 ?? material.scope.runtimeClosureSha256;
@@ -2355,7 +2374,8 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
   const archiveEncodingRepairReference = await control.readRuntimeArchiveEncodingRepairReference(approval);
   const providerArchiveProofReference = await control.readRuntimeProviderArchiveProofReference(approval);
   const postcheckRpcRepairReference = await control.readRuntimePostcheckRpcRepairReference(approval);
-  if (correction?.postcheckRpcRepair && !['postcheck', 'baseline', 'final-plan'].includes(stage)) throw new Error('blocked');
+  const baselineProviderRepairReference = await control.readRuntimeBaselineProviderRepairReference(approval);
+  if ((correction?.baselineProviderRepair === true) !== (baselineProviderRepairReference !== null)) throw new Error('blocked');
   function authenticateTechnicalReview(reviewedMaterial, recordedReference) {
     const scope = reviewedMaterial.scope;
     if (!recordedReference || recordedReference.reviewedSourceSha !== scope.reviewedSourceSha
@@ -2400,9 +2420,15 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
                 await control.verifyRuntimeProviderArchiveProof(approval, firstApproval, successorApproval, readbackApproval,
                   repairApproval, transportApproval, encodingApproval, providerProofApproval, correction.functionAdoptionSha256);
                 if (correction.seventhCorrectedMaterial) {
-                  const postcheckRepairApproval = authenticateTechnicalReview(correction.correctedMaterial, postcheckRpcRepairReference);
+                  const postcheckRepairApproval = authenticateTechnicalReview(correction.eighthCorrectedMaterial ?? correction.correctedMaterial, postcheckRpcRepairReference);
                   await control.verifyRuntimePostcheckRpcRepair(approval, firstApproval, successorApproval, readbackApproval,
                     repairApproval, transportApproval, encodingApproval, providerProofApproval, postcheckRepairApproval, correction.functionAdoptionSha256);
+                  if (correction.eighthCorrectedMaterial) {
+                    const baselineRepairApproval = authenticateTechnicalReview(correction.correctedMaterial, baselineProviderRepairReference);
+                    await control.verifyRuntimeBaselineProviderRepair(approval, firstApproval, successorApproval, readbackApproval,
+                      repairApproval, transportApproval, encodingApproval, providerProofApproval, postcheckRepairApproval,
+                      baselineRepairApproval, correction.functionAdoptionSha256);
+                  }
                 } else if (postcheckRpcRepairReference !== null) throw new Error('blocked');
               } else if (providerArchiveProofReference !== null || postcheckRpcRepairReference !== null) throw new Error('blocked');
             } else if (archiveEncodingRepairReference !== null || providerArchiveProofReference !== null
@@ -2537,6 +2563,8 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
         observe: context => observeProtectedB2Closure({ ...context, stage, material, policy, policyBytes,
           runtimePolicy, runtimePolicyBytes, runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles,
           ...(correction ? { runtimeAnchorSha: runtimeAnchor } : {}),
+          ...(correction?.baselineProviderRepair
+            ? { postcheckRuntimeAnchorSha: correction.eighthCorrectedMaterial.scope.reviewedSourceSha } : {}),
           prepareBaseline: proposal => { baselineProposal = proposal; } }),
         ...(promote ? { prepareBaselineMerge: async () => {
           const prepareMerge = createB2BaselineMergeExecutor({ fetchImpl, githubToken,
