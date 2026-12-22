@@ -5022,6 +5022,35 @@ export function verifyB2HistoricalIntegratedSource({ verifiedSource, historicalR
   } catch { b2RecoveryReject(); }
 }
 
+function requiresInstalledB2RuntimeClosure(policy, request) {
+  return policy.baseline?.state === 'verified'
+    && policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION
+    && ['plan_only', 'gate_proof', 'release'].includes(request.mode);
+}
+
+function compileReviewedRuntimeClosure(cwd, approvedSha) {
+  const repositoryRoot = resolve(cwd);
+  return buildPrivateRuntimeClosure({ repositoryRoot, readFile: absolutePath => {
+    const member = relative(repositoryRoot, absolutePath).replaceAll('\\', '/');
+    if (!member || member.startsWith('../') || isAbsolute(member)) b2Reject();
+    return execFileSync('git', ['--no-replace-objects', 'show', approvedSha + ':' + member], {
+      cwd: repositoryRoot, env: gitChildEnvironment(), stdio: 'pipe',
+    });
+  } });
+}
+
+function verifyInstalledB2RuntimeClosure({ cwd, policy, request, manifest, evidence }) {
+  if (!requiresInstalledB2RuntimeClosure(policy, request) || isB2Delta(manifest.delta?.files)) return;
+  const committed = compileReviewedRuntimeClosure(cwd, request.approvedSha);
+  const observed = buildPrivateRuntimeClosure({ repositoryRoot: resolve(cwd), readFile: readFileSync });
+  if (!manifest.runtime_closure || canonicalJson(manifest.runtime_closure) !== canonicalJson(committed)
+    || canonicalJson(observed) !== canonicalJson(committed)
+    || (evidence !== undefined && (!evidence.runtimeClosure || canonicalJson(evidence.runtimeClosure) !== canonicalJson(committed)))) {
+    deny('POST_APPROVAL_DRIFT', 'installed B2 release runtime differs from the reviewed Git closure');
+  }
+  b2AssertCompilerClosure(manifest.compiler, committed);
+}
+
 export function compileLocalEvidence({ cwd, policy, request, generatedAt = new Date().toISOString() }) {
   // Keep failing Git diagnostics captured: execFileSync otherwise echoes stderr
   // before callers can turn a private preparation failure into a generic result.
@@ -5170,9 +5199,12 @@ export function compileLocalEvidence({ cwd, policy, request, generatedAt = new D
   });
   const compilerPath = join(cwd, 'scripts', 'nelyon-production-release.mjs');
   const snapshotAdapterPath = join(cwd, 'scripts', 'nelyon-production-snapshot-adapter.mjs');
+  const runtimeClosure = requiresInstalledB2RuntimeClosure(policy, request)
+    ? compileReviewedRuntimeClosure(cwd, request.approvedSha) : undefined;
   return {
     gitState,
     classified,
+    ...(runtimeClosure ? { runtimeClosure } : {}),
     migrations: webControlCentersB1QaC3Transition.migrations,
     managedScopeTransition: transitionEvidence.attestation,
     financeAuthorityTransition: financeTransition.attestation,
@@ -5190,9 +5222,11 @@ export function compileLocalEvidence({ cwd, policy, request, generatedAt = new D
     risk,
     compiler: {
       path: 'scripts/nelyon-production-release.mjs',
-      sha256: sha256Hex(readFileSync(compilerPath)),
+      sha256: runtimeClosure ? runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-release.mjs').sha256
+        : sha256Hex(readFileSync(compilerPath)),
       snapshot_adapter_path: 'scripts/nelyon-production-snapshot-adapter.mjs',
-      snapshot_adapter_sha256: sha256Hex(readFileSync(snapshotAdapterPath)),
+      snapshot_adapter_sha256: runtimeClosure ? runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-snapshot-adapter.mjs').sha256
+        : sha256Hex(readFileSync(snapshotAdapterPath)),
     },
     generatedAt,
   };
@@ -5271,7 +5305,15 @@ export function buildManifest({
     || !/^[0-9a-f]{64}$/.test(compiler?.snapshot_adapter_sha256 ?? '')) {
     deny('INVALID_COMPILER_IDENTITY', 'compiler SHA-256 is invalid');
   }
-  if (b2Candidate || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure)) {
+  const installedB2Runtime = !b2Candidate && requiresInstalledB2RuntimeClosure(policy, request);
+  if (installedB2Runtime) {
+    try {
+      runtimeClosure = b2RuntimeClosure(runtimeClosure);
+      b2AssertCompilerClosure(compiler, runtimeClosure);
+    } catch {
+      deny('INVALID_COMPILER_IDENTITY', 'installed B2 release requires the exact reviewed runtime closure');
+    }
+  } else if (b2Candidate || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure)) {
     b2AssertCompilerClosure(compiler, runtimeClosure);
   }
   const contracts = (recoveryMode ? [] : [...(functionContracts ?? [])]).map(stableCopy).sort((left, right) => String(left.name).localeCompare(String(right.name)));
@@ -5803,7 +5845,7 @@ export function buildManifest({
       snapshot_adapter_path: compiler.snapshot_adapter_path,
       snapshot_adapter_sha256: compiler.snapshot_adapter_sha256,
     },
-    ...((b2Binding || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure))
+    ...((b2Binding || installedB2Runtime || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure))
       ? { runtime_closure: runtimeClosure } : {}),
     result,
   };
@@ -9366,6 +9408,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
         stdio: 'pipe', encoding: args.includes('-z') ? 'buffer' : 'utf8' }),
     });
     const evidence = JSON.parse(readFileSync(values['remote-evidence'], 'utf8'));
+    verifyInstalledB2RuntimeClosure({ cwd: process.cwd(), policy, request: releaseRequest, manifest: initialBundle.manifest, evidence });
     if (isB2Delta(gitState.changes)) {
       const localEvidence = compileLocalEvidence({ cwd: process.cwd(), policy, request: releaseRequest,
         generatedAt: evidence.generatedAt });
@@ -9598,6 +9641,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
       },
     });
     if (command === 'authorize-refresh' && releaseRequest.mode !== 'release') b2AuthorityReject();
+    verifyInstalledB2RuntimeClosure({ cwd: process.cwd(), policy, request: releaseRequest, manifest: verifiedBundle.manifest });
     const readOnlyProofMode = releaseRequest.mode === 'gate_proof';
     const authorityProof = (command === 'authorize-refresh' || readOnlyProofMode
       ? verifyB2PreflightAuthority : verifyB2ProtectedAuthority)({ manifest: verifiedBundle.manifest,

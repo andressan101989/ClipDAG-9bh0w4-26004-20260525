@@ -5302,6 +5302,56 @@ function manifestInput(policy, overrides = {}) {
   return result;
 }
 
+test('installed B2 ordinary HIGH manifest binds the reviewed Git runtime closure and exact eight Edge dependents', async () => {
+  const { gate } = await loadGateAndPolicy();
+  const { buildPrivateRuntimeClosureFromExactBytes, privateRuntimeClosureMemberPaths } = await import('../scripts/nelyon-private-runtime-closure.mjs');
+  const source = '0e14535d68ebc3042698a6382d71d26fbfaf38ca';
+  const git = args => execFileSync('git', ['--no-replace-objects', ...args],
+    { cwd: new URL('..', import.meta.url), maxBuffer: 16 * 1024 * 1024 });
+  const committed = (sha, path) => git(['show', sha + ':' + path]);
+  const policy = JSON.parse(committed(source, '.github/nelyon-production-release-policy.json').toString('utf8'));
+  const runtimeClosure = buildPrivateRuntimeClosureFromExactBytes({ files: privateRuntimeClosureMemberPaths()
+    .map(path => ({ path, bytes: committed(source, path) })) });
+  const paths = git(['ls-tree', '-r', '--name-only', source, 'supabase/functions']).toString('utf8').trim().split('\n');
+  const graph = gate.buildFunctionGraph(Object.fromEntries(paths.map(path => [path, committed(source, path).toString('utf8')])));
+  const configBefore = gate.parseFunctionConfig(committed(policy.baseline.sha, 'supabase/config.toml').toString('utf8'));
+  const configAfter = gate.parseFunctionConfig(committed(source, 'supabase/config.toml').toString('utf8'));
+  const changes = [{ status: 'M', path: 'supabase/functions/_shared/r2.ts', fileType: 'file' }];
+  const affectedFunctions = gate.resolveAffectedFunctions({ changes, graph, managedFunctions: policy.supabase.managed_functions,
+    forbiddenFunctions: policy.supabase.forbidden_functions, configBefore, configAfter });
+  assert.deepEqual([...affectedFunctions].sort(), ['ai-handoff', 'cleanup-stale-media-uploads', 'content-safety-scan',
+    'create-media-upload', 'finalize-media-upload', 'get-media-url', 'process-scheduled-publications', 'video-semantic-index']);
+  const compiler = {
+    path: 'scripts/nelyon-production-release.mjs',
+    sha256: runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-release.mjs').sha256,
+    snapshot_adapter_path: 'scripts/nelyon-production-snapshot-adapter.mjs',
+    snapshot_adapter_sha256: runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-snapshot-adapter.mjs').sha256,
+  };
+  const input = manifestInput(policy, {
+    request: request({ approvedSha: source, mainSha: source }),
+    gitState: { baselineSha: policy.baseline.sha, approvedSha: source, originMainSha: source, changes },
+    classified: gate.classifyChangedPaths(changes), affectedFunctions,
+    functionContracts: gate.buildFunctionContracts({ affectedFunctions, graph, configBefore, configAfter, changes }),
+    reproducibility: gate.analyzeFunctionReproducibility({ affectedFunctions, graph }),
+    risk: gate.classifyRisk({ affectedFunctions, changedPaths: changes.map(item => item.path), configBefore, configAfter }),
+    compiler, runtimeClosure,
+  });
+  const manifest = gate.buildManifest(input);
+  assert.equal(manifest.result, 'PLAN READY');
+  assert.equal(manifest.risk.level, 'HIGH');
+  assert.equal(gate.isGenericHighEdgeRelease(manifest, false), true);
+  assert.equal(manifest.resources.migrations.length, 0);
+  assert.deepEqual(manifest.runtime_closure, runtimeClosure);
+  assertDenied(() => gate.buildManifest({ ...input, runtimeClosure: undefined }), 'INVALID_COMPILER_IDENTITY');
+  assertDenied(() => gate.buildManifest({ ...input, runtimeClosure: { ...runtimeClosure, closure_sha256: '0'.repeat(64) } }), 'INVALID_COMPILER_IDENTITY');
+  assertDenied(() => gate.buildManifest({ ...input, compiler: { ...compiler, sha256: '0'.repeat(64) } }), 'INVALID_COMPILER_IDENTITY');
+  const finalPlan = gate.buildManifest({ ...input, gitState: { ...input.gitState, changes: [] },
+    classified: gate.classifyChangedPaths([]), affectedFunctions: [], functionContracts: [] });
+  assert.equal(finalPlan.result, 'NO PRODUCTIVE CHANGES');
+  assert.deepEqual(finalPlan.runtime_closure, runtimeClosure);
+  assert.equal(gate.isGenericHighEdgeRelease(finalPlan, false), true);
+});
+
 test('release confirmation class must match the computed manifest risk', async () => {
   const { gate, policy: loadedPolicy } = await loadGateAndPolicy();
   const policy = asVerifiedCutoverPolicy(loadedPolicy);
