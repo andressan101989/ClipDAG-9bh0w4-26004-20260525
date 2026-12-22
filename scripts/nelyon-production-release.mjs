@@ -8472,12 +8472,21 @@ export function verifyV2CronOperation(tick, { cron, after } = {}) {
  * below; snapshot adds the existing owner-baseline metadata. Neither workflow
  * completion nor a V1 receipt is accepted as a substitute for that poststate. */
 export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postcheck,
-  postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline, runtimeAnchorSha }) {
+  postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline, runtimeAnchorSha,
+  postcheckRuntimeAnchorSha }) {
   const code = 'INVALID_V2_BASELINE';
   try {
     assertV2MaterialForBaseline(material, code);
     const scope = material.scope;
     v2RuntimeAnchor(scope, runtimeAnchorSha, code);
+    // A reviewed baseline-only repair retains the already verified postcheck
+    // from its pinned predecessor. It does not invent a new postcheck receipt.
+    if (postcheckRuntimeAnchorSha !== undefined && (
+      scope.reviewedSourceSha !== 'e84a10c6502e4b02a599bc70735a2174ac3f2662'
+      || postcheckRuntimeAnchorSha !== '7e8ab28aed1f619f3791f3a9aa3b18efed5859e2'
+      || runtimeAnchorSha === undefined || runtimeAnchorSha === postcheckRuntimeAnchorSha)) {
+      deny(code, 'V2 historical postcheck runtime is not the pinned baseline-repair predecessor');
+    }
     if (owner !== policy.owner || owner !== 'andressan101989' || source !== 'owner-control-plane'
       || policy.baseline_authority?.owner !== owner || policy.baseline_authority.source !== source
       || policy.baseline_authority.workflow_may_promote !== false
@@ -8543,7 +8552,8 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
       }
     }
     assertV2NoChangePlan(postcheck.plan, { releaseId: material.releaseId,
-      approvedSha: scope.reviewedSourceSha, baselineSha: scope.reviewedSourceSha, currentSha: runtimeAnchorSha }, code);
+      approvedSha: scope.reviewedSourceSha, baselineSha: scope.reviewedSourceSha,
+      currentSha: postcheckRuntimeAnchorSha ?? runtimeAnchorSha }, code);
     const priorRelease = { kind: 'post-release', release_id: material.releaseId,
       manifest_sha256: scope.manifestSha256, postcheck_evidence_sha256: postcheckReceiptSha256 };
     if (snapshot.candidate_sha !== scope.reviewedSourceSha || snapshot.project_ref !== scope.projectRef

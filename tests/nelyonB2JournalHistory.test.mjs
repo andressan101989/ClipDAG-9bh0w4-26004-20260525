@@ -447,6 +447,48 @@ test('a verified migration permits one append-only authenticated runtime success
     'runtimeArchiveTransportRepair', 'runtimeArchiveEncodingRepair', 'runtimeProviderArchiveProof', 'runtimePostcheckRpcRepair']) {
     blocked(repairedPostcheck, advance(repairedPostcheck, value => { delete value[key]; }));
   }
+  const baselineReady = verifiedPostcheck(repairedPostcheck);
+  const verified = baselineReady.consents[0].checkpoints.at(-1);
+  const baselineProviderRepair = { ...postcheckRepair, materialSha256: 'ab'.repeat(32),
+    reviewedSourceSha: '12'.repeat(20), reviewedSourceTreeSha: '34'.repeat(20),
+    runtimeClosureSha256: '56'.repeat(32), approvalSha256: '78'.repeat(32),
+    approvalReference: { ...ref('118'), evidence: 'cw==' }, predecessorMaterialSha256: postcheckRepair.materialSha256,
+    predecessorReviewedSourceSha: postcheckRepair.reviewedSourceSha,
+    postcheckVerifiedAt: verified.verifiedAt, postcheckProviderReceiptSha256: verified.providerReceiptSha256 };
+  const recordBaselineProviderRepair = previous => advance(previous, release => {
+    release.runtimeBaselineProviderRepair = clone(baselineProviderRepair);
+  });
+  const baselineRepaired = recordBaselineProviderRepair(baselineReady);
+  assert.equal(check(baselineReady, baselineRepaired), true);
+  assert.deepEqual(baselineRepaired.consents[0].checkpoints, baselineReady.consents[0].checkpoints);
+  blocked(repairedPostcheck, recordBaselineProviderRepair(repairedPostcheck));
+  const baselineReserved = advance(baselineReady, (value, s) => value.checkpoints.push({
+    ...checkpoint(stages.indexOf('baseline')), fence: s.revision,
+  }));
+  blocked(baselineReserved, recordBaselineProviderRepair(baselineReserved));
+  const baselineRevoked = revoke(baselineReady);
+  blocked(baselineRevoked, recordBaselineProviderRepair(baselineRevoked));
+  for (const [key, value] of [
+    ['postcheckStage', 'baseline'], ['postcheckFence', postcheck.fence + 1],
+    ['postcheckIntentId', 'f'.repeat(64)], ['postcheckExpectedPostStateSha256', 'd'.repeat(64)],
+    ['postcheckVerifiedAt', at(index * 3 + 1)], ['postcheckProviderReceiptSha256', 'd'.repeat(64)],
+    ['predecessorMaterialSha256', providerProof.materialSha256],
+    ['reviewedSourceSha', postcheckRepair.reviewedSourceSha],
+    ['functionAdoptionSha256', '0'.repeat(64)], ['approvalReference', postcheckRepair.approvalReference],
+  ]) blocked(baselineReady, advance(baselineReady, release => {
+    release.runtimeBaselineProviderRepair = { ...baselineProviderRepair, [key]: value };
+  }));
+  blocked(baselineRepaired, advance(baselineRepaired, value => { delete value.runtimeBaselineProviderRepair; }));
+  const nextBaseline = advance(baselineRepaired, (value, s) => value.checkpoints.push({
+    ...checkpoint(stages.indexOf('baseline')), fence: s.revision,
+  }));
+  assert.equal(check(baselineRepaired, nextBaseline), true);
+  assert.equal(check(baselineRepaired, revoke(baselineRepaired)), true);
+  const closedBaseline = revoke(baselineRepaired);
+  const reusedBaselineMaterial = { ...row(), materialSha256: baselineProviderRepair.materialSha256,
+    releaseId: 'nelyon-b2-v2-' + baselineProviderRepair.materialSha256 };
+  blocked(closedBaseline, state(closedBaseline.revision + 1, [...closedBaseline.consents, reusedBaselineMaterial]));
+
   const postcheckRepairRevoked = revoke(repairedPostcheck);
   blocked(postcheckRepairRevoked, state(postcheckRepairRevoked.revision + 1, [...postcheckRepairRevoked.consents, row('9')]));
 });

@@ -201,7 +201,11 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /git show -s --format=%P "\$GITHUB_SHA"/u);
   assert.match(closure, /is_runtime_candidate\(\) \{/u);
   assert.match(closure, /"\$predecessor" == 609012d130fbe5919eb56bf66750f1cbff97cfeb\s*\\\s*&& "\$ancestor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7/u);
-  assert.match(closure, /release_v2_migrations\|release_v2_functions\)\s*\[\[ "\$parent" != 609012d130fbe5919eb56bf66750f1cbff97cfeb \]\]/u);
+  assert.match(closure, /release_v2_migrations\|release_v2_functions\)\s*\[\[ "\$parent" != 609012d130fbe5919eb56bf66750f1cbff97cfeb \]\]\s*\[\[ "\$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 \]\]/u);
+  assert.match(closure, /release_v2_postcheck\)\s*\[\[ "\$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 \]\]/u);
+  assert.match(closure, /"\$predecessor" == 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2\s*\\\s*&& "\$ancestor" == 609012d130fbe5919eb56bf66750f1cbff97cfeb/u);
+  assert.match(closure, /control\.readRuntimePostcheckRpcRepairReference\(originalApproval\)/u);
+  assert.match(closure, /control\.recordRuntimeBaselineProviderRepair\(originalApproval, firstApproval, secondApproval,\s*thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, eighthApproval, attested,\s*evidence, corrected\.functionAdoptionSha256\)/u);
   assert.match(closure, /"\$predecessor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7\s*\\\s*&& "\$ancestor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7/u);
   assert.match(closure, /"\$predecessor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7\s*\\\s*&& "\$ancestor" == a4e72ebc64acb73f9eb8d8e895cf8bef4ab3183c/u);
   assert.match(closure, /predecessor="\$\(git show -s --format=%P "\$candidate"\)"/u);

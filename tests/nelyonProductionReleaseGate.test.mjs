@@ -6801,9 +6801,9 @@ function baselineSnapshot(policy, overrides = {}) {
   };
 }
 
-async function v2BaselineFixture() {
+async function v2BaselineFixture(sourceSha = 'a'.repeat(40)) {
   const { gate, policy } = await loadGateAndPolicy();
-  const sourceSha = 'a'.repeat(40), sourceTreeSha = 'b'.repeat(40);
+  const sourceTreeSha = 'b'.repeat(40);
   const before = baselineSnapshot(policy);
   before.finance.schema_sha256 = '4'.repeat(64);
   before.finance.reconciliation = Object.fromEntries(['account_balance_ledger_mismatch', 'completed_credit_account_mismatch',
@@ -7093,6 +7093,57 @@ test('V2 corrected runtime binds the exact baseline successor without changing p
         baseline: { ...plan.baseline, origin_main_sha: runtimeAnchorSha } } },
   ]) assert.throws(() => fixture.gate.verifyV2FinalPlan({ ...finalOptions, ...patch }),
     error => error.code === 'INVALID_V2_FINAL_PLAN');
+});
+
+test('V2 baseline-only repair retains the pinned historical postcheck and verifies the newest protected successor', async () => {
+  const original = 'e84a10c6502e4b02a599bc70735a2174ac3f2662';
+  const postcheckRuntimeAnchorSha = '7e8ab28aed1f619f3791f3a9aa3b18efed5859e2';
+  const runtimeAnchorSha = 'c'.repeat(40);
+  const fixture = await v2BaselineFixture(original);
+  const postcheck = structuredClone(fixture.postcheck);
+  postcheck.plan.baseline.origin_main_sha = postcheckRuntimeAnchorSha;
+  const postcheckReceiptSha256 = fixture.gate.sha256Hex(fixture.gate.canonicalJson(postcheck));
+  const snapshot = structuredClone(fixture.snapshot);
+  snapshot.prior_release.postcheck_evidence_sha256 = postcheckReceiptSha256;
+  const originalProposal = fixture.gate.proposeV2VerifiedBaseline({ ...fixture, postcheck,
+    postcheckReceiptSha256, snapshot, runtimeAnchorSha: postcheckRuntimeAnchorSha });
+  const corrected = { ...fixture, postcheck, postcheckReceiptSha256, snapshot,
+    runtimeAnchorSha, postcheckRuntimeAnchorSha };
+  const proposal = fixture.gate.proposeV2VerifiedBaseline(corrected);
+  assert.equal(proposal.digest, originalProposal.digest);
+  assert.equal(proposal.policy.baseline.sha, original);
+  const commit = { sha: 'd'.repeat(40), treeSha: 'e'.repeat(40), parentSha: runtimeAnchorSha,
+    changedPaths: ['.github/nelyon-production-release-policy.json'], protectedBranch: 'main',
+    source: 'owner-control-plane', verified: true };
+  const successor = { ...corrected, commit, currentBaseline: proposal.policy.baseline,
+    successorPolicyBytes: proposal.bytes };
+  const receipt = fixture.gate.verifyV2BaselineSuccessor(successor);
+  assert.equal(receipt.runtimeAnchorSha, runtimeAnchorSha);
+  assert.equal(receipt.postcheckReceiptSha256, postcheckReceiptSha256);
+  assert.equal(receipt.approvedSha, original);
+  const plan = structuredClone(postcheck.plan);
+  plan.identity.approved_sha = commit.sha;
+  plan.baseline.origin_main_sha = commit.sha;
+  assert.equal(fixture.gate.verifyV2FinalPlan({ material: fixture.material, postcheckReceiptSha256,
+    baselineReceipt: receipt, plan, policySha256: proposal.digest, currentSha: commit.sha,
+    currentTreeSha: commit.treeSha, runtimeAnchorSha }).result, 'FINAL_PLAN_VERIFIED');
+  for (const patch of [
+    { postcheckRuntimeAnchorSha: undefined },
+    { postcheckRuntimeAnchorSha: 'f'.repeat(40) },
+    { runtimeAnchorSha: postcheckRuntimeAnchorSha },
+    { runtimeAnchorSha: undefined },
+    { commit: { ...commit, parentSha: postcheckRuntimeAnchorSha } },
+  ]) assert.throws(() => fixture.gate.verifyV2BaselineSuccessor({ ...successor, ...patch }),
+    error => error.code === 'INVALID_V2_BASELINE');
+  const divergent = structuredClone(postcheck);
+  const arbitraryHistoricalAnchor = 'f'.repeat(40);
+  divergent.plan.baseline.origin_main_sha = arbitraryHistoricalAnchor;
+  const divergentReceipt = fixture.gate.sha256Hex(fixture.gate.canonicalJson(divergent));
+  const divergentSnapshot = structuredClone(snapshot);
+  divergentSnapshot.prior_release.postcheck_evidence_sha256 = divergentReceipt;
+  assert.throws(() => fixture.gate.proposeV2VerifiedBaseline({ ...corrected, postcheck: divergent,
+    postcheckReceiptSha256: divergentReceipt, snapshot: divergentSnapshot,
+    postcheckRuntimeAnchorSha: arbitraryHistoricalAnchor }), error => error.code === 'INVALID_V2_BASELINE');
 });
 
 test('candidate to verified requires exact migrations functions config finance cron and health evidence', async () => {

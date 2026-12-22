@@ -1676,7 +1676,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   assert.ok(calls.some(call => call.method === 'GET'));
 });
 
-test('exact B2 postcheck RPC repair accepts only the pinned ninth Git link', () => {
+test('exact B2 postcheck RPC and baseline provider repairs accept only the pinned ninth and tenth Git links', () => {
   const temp = mkdtempSync(join(tmpdir(), 'nelyon-b2-provider-proof-lineage-'));
   try {
     const root = join(temp, 'repository');
@@ -1716,6 +1716,25 @@ test('exact B2 postcheck RPC repair accepts only the pinned ninth Git link', () 
     assert.throws(() => validate(synthetic(divergentPrevious, infrastructure, '// Unregistered postcheck repair change.')));
     assert.throws(() => validate(synthetic(previous, correction.material.manifest.migration.path, '-- SQL drift.')));
     assert.throws(() => validate(synthetic(candidate, infrastructure, '// Unapproved tenth link.')));
+
+    const verifiedPostcheck = '7e8ab28aed1f619f3791f3a9aa3b18efed5859e2';
+    const issuer = 'scripts/nelyon-private-authority-issuer.mjs';
+    const baselineCandidate = synthetic(verifiedPostcheck, issuer, '// Synthetic baseline provider verification change.');
+    const baseline = validate(baselineCandidate);
+    assert.equal(baseline.material.scope.reviewedSourceSha, original);
+    assert.equal(baseline.seventhCorrectedMaterial.scope.reviewedSourceSha, previous);
+    assert.equal(baseline.eighthCorrectedMaterial.scope.reviewedSourceSha, verifiedPostcheck);
+    assert.equal(baseline.correctedMaterial.scope.reviewedSourceSha, baselineCandidate);
+    assert.equal(baseline.postcheckRpcRepair, true);
+    assert.equal(baseline.baselineProviderRepair, true);
+    assert.equal(baseline.providerArchiveProof, true);
+    assert.equal(baseline.functionAdoptionSha256, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+    assert.deepEqual(baseline.correctedMaterial.manifest, baseline.material.manifest);
+    assert.equal(baseline.correctedMaterial.scope.policySha256, baseline.material.scope.policySha256);
+    assert.throws(() => validate(synthetic(candidate, issuer, '// Unpinned postcheck predecessor.')));
+    assert.throws(() => validate(synthetic(verifiedPostcheck, infrastructure, '// Unrelated snapshot change.')));
+    assert.throws(() => validate(synthetic(verifiedPostcheck, correction.material.manifest.migration.path, '-- SQL drift.')));
+    assert.throws(() => validate(synthetic(baselineCandidate, issuer, '// Unapproved eleventh link.')));
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
