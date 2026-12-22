@@ -1949,7 +1949,8 @@ test('Web Control Centers B1 baseline accepts canonical PostgreSQL type spelling
   b2State.web_control_centers_b1_state.media_asset_links.entity_type_constraint =
     b2State.web_control_centers_b1_state.media_asset_links.entity_type_constraint.replace("'publication_draft'::text", "'publication_draft'::text, 'publication_schedule'::text");
   for (const row of b2State.web_control_centers_b1_state.media_asset_links.policies) row.qual =
-    row.qual.replace("'publication_draft'::text", "'publication_draft'::text, 'publication_schedule'::text");
+    row.qual.replace("'publication_draft'::text", "'publication_draft'::text, 'publication_schedule'::text")
+      .replace('FROM media_assets asset', 'FROM public.media_assets asset');
   const contract = { id: 'synthetic-b2-baseline', to_phase: 'web-control-centers-b2', baseline_sha: controlled.baseline.sha,
     reviewed_source_sha: 'a'.repeat(40), integration_base_sha: 'b'.repeat(40) };
   const records = b2State.web_control_centers_b1_state.media_asset_links.policies.map(row => {
@@ -2016,6 +2017,31 @@ test('Web Control Centers B1 baseline accepts canonical PostgreSQL type spelling
   installedState.functions.count = 1;
   installedState.functions.sha256 = sha256(canonicalJson(installedState.functions.items));
   installedState.installed_b2_catalog = { ...proof.catalog, authority_sha256: proof.authoritySha256, postcheck_sha256: proof.postcheckSha256 };
+  // B1's legacy pg_policies view uses the ambient search_path; the archived
+  // B2 catalog uses the empty search_path canonical expression. The former
+  // must never be hashed directly against the latter.
+  const legacyB1 = structuredClone(installedState.web_control_centers_b1_state);
+  const canonicalRows = structuredClone(legacyB1.media_asset_links.policies);
+  for (const row of legacyB1.media_asset_links.policies) row.qual = row.qual.replace('FROM public.media_assets asset', 'FROM media_assets asset');
+  assert.notDeepEqual(legacyB1.media_asset_links.policies, canonicalRows);
+  assert.throws(() => adapter.buildProductionBaselineDigests({ evidence: { ...installedState, web_control_centers_b1_state: legacyB1 },
+    policy: installed, installedB2Baseline }), { code: 'B2_SNAPSHOT_AUTHORITY_INVALID' });
+  const projected = adapter.projectInstalledB2CanonicalB1Policies({ state: legacyB1, canonicalRows, transition, records: proof.records });
+  assert.deepEqual(projected, installedState.web_control_centers_b1_state);
+  for (const mutate of [
+    rows => { rows[0].qual += ' OR true'; },
+    rows => { rows[0].permissive = 'RESTRICTIVE'; },
+    rows => { rows[0].roles.push('anon'); },
+    rows => { rows.pop(); },
+    rows => { rows[1] = structuredClone(rows[0]); },
+  ]) {
+    const divergentRows = structuredClone(canonicalRows); mutate(divergentRows);
+    assert.throws(() => adapter.projectInstalledB2CanonicalB1Policies({ state: legacyB1, canonicalRows: divergentRows, transition, records: proof.records }));
+  }
+  const unrelatedDrift = structuredClone(legacyB1); unrelatedDrift.helpers[0].definition_sha256 = '0'.repeat(64);
+  assert.throws(() => adapter.projectInstalledB2CanonicalB1Policies({ state: unrelatedDrift, canonicalRows, transition, records: proof.records }));
+  assert.equal(adapter.assertReadOnlySql(adapter.INSTALLED_B2_MEDIA_POLICY_SQL.replace(/'(?:''|[^'])*'/gu, "''")), true);
+  assert.match(adapter.INSTALLED_B2_MEDIA_POLICY_SQL, /cross join canonical_context/);
   assert.match(adapter.buildProductionBaselineDigests({ evidence: installedState, policy: installed, installedB2Baseline }).function_source_parity,
     /^[0-9a-f]{64}$/u);
   for (const alter of [
