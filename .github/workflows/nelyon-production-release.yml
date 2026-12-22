@@ -151,7 +151,10 @@ jobs:
                 && "$ancestor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7 ]] && return 0
               [[ "$INPUT_APPROVED_SHA" == e84a10c6502e4b02a599bc70735a2174ac3f2662 \
                 && "$predecessor" == 609012d130fbe5919eb56bf66750f1cbff97cfeb \
-                && "$ancestor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7 ]]
+                && "$ancestor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7 ]] && return 0
+              [[ "$INPUT_APPROVED_SHA" == e84a10c6502e4b02a599bc70735a2174ac3f2662 \
+                && "$predecessor" == 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 \
+                && "$ancestor" == 609012d130fbe5919eb56bf66750f1cbff97cfeb ]]
             }
             parent="$(git show -s --format=%P "$GITHUB_SHA")"
             [[ "$parent" =~ ^[0-9a-f]{40}$ ]]
@@ -161,8 +164,10 @@ jobs:
                 is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_migrations|release_v2_functions)
                 [[ "$parent" != 609012d130fbe5919eb56bf66750f1cbff97cfeb ]]
+                [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_postcheck)
+                [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_baseline|release_v2_final_plan)
                 if [[ "$(git diff --name-only "$parent" "$GITHUB_SHA")" == .github/nelyon-production-release-policy.json ]]; then
@@ -396,9 +401,30 @@ jobs:
                             decision: 'approve', bytes: Buffer.from(seventhEvidence, 'base64'),
                             dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID,
                             publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
-                          runtime = await control.recordRuntimePostcheckRpcRepair(originalApproval, firstApproval, secondApproval,
-                            thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, attested, evidence,
-                            corrected.functionAdoptionSha256);
+                          if (corrected.eighthCorrectedMaterial) {
+                            const eighth = await control.readRuntimePostcheckRpcRepairReference(originalApproval);
+                            const eighthMaterial = corrected.eighthCorrectedMaterial;
+                            if (!eighth || eighth.reviewedSourceSha !== eighthMaterial.scope.reviewedSourceSha
+                              || eighth.reviewedSourceTreeSha !== eighthMaterial.scope.reviewedSourceTreeSha
+                              || eighth.runtimeClosureSha256 !== eighthMaterial.scope.runtimeClosureSha256
+                              || eighth.materialSha256 !== eighthMaterial.sha256
+                              || eighth.functionAdoptionSha256 !== corrected.functionAdoptionSha256
+                              || eighth.approvalReference.environmentId !== reference.environmentId
+                              || typeof eighth.approvalReference.evidence !== 'string') throw new Error('B2 eighth runtime differs');
+                            const { evidence: eighthEvidence, ...eighthReview } = eighth.approvalReference;
+                            const eighthApproval = authenticateArchivedB2PersistentOwnerDecision({
+                              materialInput: scopeInput(eighthMaterial.scope), ...eighthReview,
+                              decision: 'approve', bytes: Buffer.from(eighthEvidence, 'base64'),
+                              dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID,
+                              publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
+                            runtime = await control.recordRuntimeBaselineProviderRepair(originalApproval, firstApproval, secondApproval,
+                              thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, eighthApproval, attested,
+                              evidence, corrected.functionAdoptionSha256);
+                          } else {
+                            runtime = await control.recordRuntimePostcheckRpcRepair(originalApproval, firstApproval, secondApproval,
+                              thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, attested, evidence,
+                              corrected.functionAdoptionSha256);
+                          }
                         } else {
                           runtime = await control.recordRuntimeProviderArchiveProof(originalApproval, firstApproval, secondApproval,
                             thirdApproval, fourthApproval, fifthApproval, sixthApproval, attested, evidence, corrected.functionAdoptionSha256);
