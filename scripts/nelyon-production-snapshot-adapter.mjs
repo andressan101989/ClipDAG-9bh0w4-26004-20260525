@@ -4224,11 +4224,31 @@ function verifyInstalledB2SnapshotCatalog(evidence, installed) {
   }
 }
 
+// The installed B2 archive uses PostgreSQL's empty search_path deparser.
+// Keep all unaffected B1 inventory fields in the original legacy projection.
+export const INSTALLED_B2_MEDIA_POLICY_SQL = `with canonical_context as materialized (
+  select pg_catalog.set_config('search_path','',true) search_path
+)
+select n.nspname schema,c.relname as "table",p.polname name,
+  case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end permissive,
+  (select pg_catalog.jsonb_agg(case when r=0 then 'public' else pg_catalog.pg_get_userbyid(r) end order by r)
+    from pg_catalog.unnest(p.polroles) r) roles,
+  case p.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE'
+    when 'd' then 'DELETE' else 'ALL' end command,
+  pg_catalog.pg_get_expr(p.polqual,p.polrelid) qual,
+  pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid) with_check
+from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid=p.polrelid
+join pg_catalog.pg_namespace n on n.oid=c.relnamespace cross join canonical_context
+where n.nspname='public' and c.relname='media_asset_links'
+  and p.polname in ('media_asset_links_owner_read','media_asset_links_public_read')
+order by p.polname`;
+
 function installedB2CatalogQueries() {
   return [
     { id: 'nelyon-installed-b2-catalog-v2', sha256: sha256(B2_CATALOG_SQL_V2) },
     { id: 'nelyon-installed-b2-rpc-v2', sha256: sha256(RPC_SECURITY_ATTESTATION_SQL) },
     { id: 'nelyon-installed-b2-relation-acl-v2', sha256: sha256(B2_RELATION_ACL_SQL_V2) },
+    { id: 'nelyon-installed-b2-media-policies-v2', sha256: sha256(INSTALLED_B2_MEDIA_POLICY_SQL) },
   ];
 }
 
@@ -4239,6 +4259,25 @@ export function validateB2InstalledB1State(snapshot, transition, authorityContex
     if (!['post', 'recovery'].includes(phase)) b2SnapshotReject();
     return validateB2InstalledB1Records(snapshot, transition, authorityContext.privateAuthority.successorCatalog.records);
   } catch (error) { b2SnapshotReject(error); }
+}
+
+/** Reconcile only the two policy rows with the independently verified B2
+ * canonical representation. Never rewrite another B1 field or policy. */
+export function projectInstalledB2CanonicalB1Policies({ state, canonicalRows, transition, records }) {
+  const legacy = normalizeWebControlCentersB1State(state);
+  const projected = normalizeWebControlCentersB1State({ ...legacy, media_asset_links: {
+    ...legacy.media_asset_links, policies: canonicalRows,
+  } });
+  const names = ['media_asset_links_owner_read', 'media_asset_links_public_read'];
+  const metadata = ({ qual, with_check, ...row }) => ({ ...row,
+    qualPresent: qual !== null, checkPresent: with_check !== null });
+  if (canonicalJson(legacy.media_asset_links.policies.map(row => row.name)) !== canonicalJson(names)
+    || canonicalJson(projected.media_asset_links.policies.map(row => row.name)) !== canonicalJson(names)
+    || canonicalJson(legacy.media_asset_links.policies.map(metadata)) !== canonicalJson(projected.media_asset_links.policies.map(metadata))) {
+    fail('WEB_CONTROL_CENTERS_B1_POSTCHECK_FAILED', 'installed B2 policy projection metadata differs');
+  }
+  validateB2InstalledB1Records(projected, transition, records);
+  return projected;
 }
 
 function validateB2InstalledB1Records(snapshot, transition, records) {
@@ -9875,7 +9914,7 @@ async function captureLegacyProductionSnapshot({
     ? await validateAsyncStage('SUPERUSER_QA_PERF_C1_NORMALIZATION', async () => singleSnapshot(
       await sql(perfC1Requirement.query, null, 'Superuser QA PERF C1 authority state'),
       normalizeSuperuserQaPerfC1State, 'Superuser QA PERF C1 authority state')) : null;
-  const webControlCentersB1State = webB1Requirement.required
+  let webControlCentersB1State = webB1Requirement.required
     ? await validateAsyncStage('WEB_CONTROL_CENTERS_B1_NORMALIZATION', async () => singleSnapshot(
       await sql(webB1Requirement.query, null, 'Web Control Centers B1 authority state'),
       normalizeWebControlCentersB1State, 'Web Control Centers B1 authority state')) : null;
@@ -9891,6 +9930,12 @@ async function captureLegacyProductionSnapshot({
   const installedCatalog = installed ? installedB2CatalogReceipt(installed, await captureReviewedB2MigrationCatalog({
     token, fetchImpl, successorCatalog: installed.successorCatalog, receipts: calls,
   })) : null;
+  if (installed) {
+    assertReadOnlySql(INSTALLED_B2_MEDIA_POLICY_SQL.replace(/'(?:''|[^'])*'/gu, "''"));
+    const canonicalRows = await sql(INSTALLED_B2_MEDIA_POLICY_SQL, null, 'installed B2 canonical media policies');
+    webControlCentersB1State = projectInstalledB2CanonicalB1Policies({ state: webControlCentersB1State,
+      canonicalRows, transition: policy.web_control_centers_b1_transition, records: installed.records });
+  }
   const evidence = {
     schema_version: 1,
     complete: true,
