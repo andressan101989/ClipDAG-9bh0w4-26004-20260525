@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { readFileSync, readdirSync, mkdtempSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -26,7 +27,7 @@ const hash = gate.sha256Hex;
 function fixture(at = AT, backupLifetimeHours = 22, approvalLifetimeHours = 23) {
   const descriptor = JSON.parse(currentCandidateBytes);
   const c = descriptor.contract;
-  const policy = JSON.parse(readFileSync(new URL('.github/nelyon-production-release-policy.json', root)));
+  const policy = JSON.parse(execFileSync('git', ['--no-replace-objects', 'show', 'a4e7752ac0a191f97ac8228c9621fff5659f6a67:.github/nelyon-production-release-policy.json'], { cwd: root }));
   const sources = {};
   function walk(path) {
     for (const entry of readdirSync(new URL(path, root), { withFileTypes: true })) {

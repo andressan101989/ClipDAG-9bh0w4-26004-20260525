@@ -46,7 +46,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const canonicalBytes = value => Buffer.from(`${canonicalJson(value)}\n`, 'utf8');
 
 test('reviewed material resolves before an observation and matches the material of two fresh observations', () => {
-  const repo = createCandidateRepositoryFixture();
+  const repo = createCandidateRepositoryFixture({ historical: true });
   try {
     const input = { repositoryRoot: repo.repositoryRoot, approvedSha: repo.approvedSha,
       approvedTreeSha: repo.approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA };

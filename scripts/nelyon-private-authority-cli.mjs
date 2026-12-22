@@ -51,9 +51,11 @@ import {
   verifyEnvironmentSnapshot,
   parseFunctionConfig,
   proposeV2VerifiedBaseline,
+  isGenericHighEdgeRelease,
   verifyFunctionContractAtRepository,
   runCli as runReleaseCli,
   validatePolicy,
+  validateRequest,
   verifyAdminRecoveryPostcheckChainProvenance,
   verifyAdminRecoverySourceProvenance,
   verifyPendingB2RecoveryAuthority,
@@ -72,6 +74,7 @@ import {
   captureB2ReleaseMigrationProgress,
   captureReviewedB2FunctionReadback,
   planReadOnlyMigrations,
+  selectRecentCompletedBackup,
   projectB2BaselineFunctions,
   projectProductionBaselineFinance,
   captureProductionSnapshot,
@@ -1495,6 +1498,253 @@ async function readB2ReadinessCheckpoint(archive, material, stage, sha256) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || !b2ReadinessCheckpointBytes(material, stage, value).equals(bytes)) throw new Error('blocked');
   return value;
+}
+
+/** Read the completed original B2 release as historical evidence only. */
+export async function loadInstalledB2Baseline({ policy, repositoryRoot, environment = process.env, fetchImpl = fetch }) {
+  validatePolicy(policy);
+  const reject = () => { throw new Error('blocked'); };
+  const root = realpathSync(repositoryRoot);
+  const policyPath = '.github/nelyon-production-release-policy.json';
+  const currentPolicy = boundedRead(path.join(root, policyPath), 2 * 1024 * 1024);
+  if (canonicalJson(jsonBytes(currentPolicy)) !== canonicalJson(policy)
+    || sha256Hex(currentPolicy) !== environmentText(environment, 'NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)
+    || policy.baseline.state !== 'verified'
+    || policy.baseline.latest_migration !== '20261108061946_web_control_centers_b2_scheduled_publishing') reject();
+  const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', root, ...args],
+    { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  let baselinePolicy = policy;
+  const history = [];
+  const b2Release = candidate => /^nelyon-b2-v2-[0-9a-f]{64}$/u.test(candidate.baseline?.prior_release?.release_id ?? '');
+  if (!b2Release(baselinePolicy)) {
+    const commits = git('log', '-n', '100', '--first-parent', '--format=%H', 'HEAD', '--', policyPath)
+      .toString('utf8').trim().split(/\r?\n/u);
+    for (const commit of commits) {
+      if (!/^[0-9a-f]{40}$/u.test(commit)) reject();
+      const bytes = git('show', commit + ':' + policyPath);
+      if (sha256Hex(bytes) !== baselinePolicy.baseline.reviewed_policy_sha256) continue;
+      baselinePolicy = jsonBytes(bytes);
+      validatePolicy(baselinePolicy);
+      history.push(baselinePolicy);
+      if (b2Release(baselinePolicy)) break;
+    }
+  }
+  const prior = baselinePolicy.baseline.prior_release;
+  if (!b2Release(baselinePolicy) || baselinePolicy.baseline.state !== 'verified'
+    || baselinePolicy.baseline.latest_migration !== policy.baseline.latest_migration
+    || baselinePolicy.baseline.evidence_digests.migrations !== policy.baseline.evidence_digests.migrations
+    || prior.kind !== 'post-release') reject();
+  const approvedSha = baselinePolicy.baseline.sha;
+  const approvedTreeSha = git('rev-parse', approvedSha + '^{tree}').toString('utf8').trim();
+  const material = prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha, approvedTreeSha,
+    integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+  const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
+  if (material.releaseId !== prior.release_id || material.scope.manifestSha256 !== prior.manifest_sha256
+    || material.scope.policySha256 !== baselinePolicy.baseline.reviewed_policy_sha256) reject();
+  const { r2Config, store } = createProtectedB2JournalRuntime({ environment, fetchImpl });
+  const control = createB2ReleaseConsentControl(store);
+  const reference = await control.readObservationReference(materialInput);
+  if (reference.environmentId !== environmentText(environment, 'NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID', /^[1-9][0-9]*$/u)
+    || typeof reference.evidence !== 'string') reject();
+  const { evidence, ...reviewReference } = reference;
+  const approval = authenticateArchivedB2PersistentOwnerDecision({ materialInput, ...reviewReference,
+    bytes: Buffer.from(evidence, 'base64'),
+    dispatcherId: environmentText(environment, 'NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u),
+    publicKeyDerBase64: environmentText(environment, 'NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY', /^[A-Za-z0-9+/=]{1,256}$/u) });
+  const release = await control.readReleaseProgress(approval);
+  if (release.status !== 'COMPLETED' || release.releaseId !== material.releaseId
+    || release.materialSha256 !== material.sha256) reject();
+  const checkpoint = stage => {
+    const row = release.checkpoints.find(item => item.stage === stage);
+    if (row?.status !== 'VERIFIED') reject();
+    return row;
+  };
+  const authorityPoint = checkpoint('authority');
+  const migrations = checkpoint('migrations');
+  const postcheckPoint = checkpoint('postcheck');
+  checkpoint('baseline');
+  checkpoint('final-plan');
+  const archive = createR2B2CheckpointArchive(r2Config);
+  const authority = await readB2ReadinessCheckpoint(archive, material, 'authority', authorityPoint.expectedPostStateSha256);
+  const binding = { releaseId: material.releaseId, materialSha256: material.sha256,
+    approvedSha, approvedTreeSha, manifestSha256: material.scope.manifestSha256,
+    authoritySha256: authorityPoint.expectedPostStateSha256, migrationsSha256: migrations.expectedPostStateSha256,
+    functionReceiptSha256s: material.manifest.functions.map(item => checkpoint('function:' + item.name).providerReceiptSha256),
+    previous: {} };
+  const expected = sha256Hex(b2ReadinessCheckpointBytes(material, 'postcheck', binding));
+  const proof = await readB2TerminalReceipt({ archive, material, checkpoint: postcheckPoint, expected, binding });
+  const postcheck = Object.freeze({ result: B2_TERMINAL_RESULTS.postcheck, ...proof });
+  if (sha256Hex(canonicalJson(postcheck)) !== prior.postcheck_evidence_sha256
+    || postcheck.authoritySha256 !== authorityPoint.expectedPostStateSha256
+    || authority.approvedSha !== approvedSha || authority.publicContractSha256 !== material.scope.publicContractSha256
+    || postcheck.approvedSha !== approvedSha || postcheck.approvedTreeSha !== approvedTreeSha
+    || postcheck.materialSha256 !== material.sha256 || postcheck.manifestSha256 !== material.scope.manifestSha256) reject();
+  return Object.freeze({ postcheck, authority, baselinePolicy: history.length ? Object.freeze(history) : baselinePolicy });
+}
+/** Same production gate, exact artifact, backup and provider readback for an ordinary
+ * function-only release. Never mint a B2 migration authority for installed B2. */
+export async function executeProtectedGenericEdgeStage({ stage, environment = process.env, repositoryRoot, fetchImpl = fetch }) {
+  const reject = () => { throw new Error('blocked'); };
+  const root = realpathSync(repositoryRoot);
+  if (root !== realpathSync(process.cwd()) || process.platform !== 'linux' || process.versions.node !== '24.21.0'
+    || !['pre', 'functions', 'post'].includes(stage)
+    || environmentText(environment, 'GITHUB_ACTIONS', /^true$/u) !== 'true'
+    || environmentText(environment, 'GITHUB_EVENT_NAME', /^workflow_dispatch$/u) !== 'workflow_dispatch'
+    || environmentText(environment, 'GITHUB_REF', /^refs\/heads\/main$/u) !== 'refs/heads/main') reject();
+  const env = (name, pattern) => environmentText(environment, name, pattern);
+  const policyPath = path.join(root, '.github/nelyon-production-release-policy.json');
+  const requestPath = path.join(root, 'release-artifact/request.json');
+  const bundle = path.join(root, 'release-artifact/bundle');
+  const manifestPath = path.join(bundle, 'manifest.json');
+  const evidence = path.join(root, 'gate-evidence');
+  const inputs = loadProductionPublicInputs({ policy: policyPath, request: requestPath, bundle }, root);
+  assertProductionInvocationIdentity(inputs, environment);
+  const policy = jsonBytes(inputs.policyBytes);
+  const request = jsonBytes(inputs.requestBytes);
+  const manifest = jsonBytes(inputs.manifestBytes);
+  validateRequest(request, policy);
+  if (env('GITHUB_SHA', /^[0-9a-f]{40}$/u) !== request.approvedSha
+    || env('GITHUB_ACTOR', /^[A-Za-z0-9-]{1,39}$/u) !== request.actor
+    || env('GITHUB_TRIGGERING_ACTOR', /^[A-Za-z0-9-]{1,39}$/u) !== request.triggeringActor
+    || execFileSync('git', ['--no-replace-objects', '-C', root, 'rev-parse', 'HEAD'],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== request.approvedSha) reject();
+  const admin = jsonBytes(boundedRead(path.join(root, 'admin-release-artifact/admin-web-manifest.json'), 2 * 1024 * 1024));
+  if (!isGenericHighEdgeRelease(manifest, admin.enabled) || request.mode !== 'release'
+    || request.approvedSha !== manifest.identity.approved_sha
+    || policy.supabase.project_ref !== 'aewwdlvbwpczqyvkwvvj'
+    || manifest.resources.functions.some(name => !policy.supabase.managed_functions.includes(name))
+    || buildPrivateRuntimeClosure({ repositoryRoot: root, readFile: readFileSync }).closure_sha256
+      !== env('NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256', /^[0-9a-f]{64}$/u)) reject();
+  const policySha256 = env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u);
+  const manifestDigest = inputs.manifestDigestBytes.toString('utf8').trim();
+  if (sha256Hex(inputs.policyBytes) !== policySha256 || sha256Hex(inputs.manifestBytes) !== manifestDigest) reject();
+  const gate = jsonBytes(boundedRead(path.join(evidence, 'gate-proof.json'), 2 * 1024 * 1024));
+  if (gate.result !== 'GATE_VERIFIED' || gate.approved_sha !== request.approvedSha
+    || gate.manifest_sha256 !== manifestDigest || gate.policy_sha256 !== policySha256
+    || String(gate.run_id) !== String(request.runId) || gate.run_attempt !== request.runAttempt
+    || gate.release_id !== request.releaseId || gate.environment?.name !== policy.environment.name
+    || String(gate.environment?.id) !== String(policy.environment.id)) reject();
+  const installedB2Baseline = await loadInstalledB2Baseline({ policy, repositoryRoot: root, environment, fetchImpl });
+  const token = env('SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
+  const adapterSourceSha256 = sha256Hex(boundedRead(path.join(root, 'scripts/nelyon-production-snapshot-adapter.mjs'), 2 * 1024 * 1024));
+  if (adapterSourceSha256 !== manifest.compiler.snapshot_adapter_sha256) reject();
+  const common = { policy, request, manifest, token, fetchImpl, adapterSourceSha256, installedB2Baseline };
+  const prePath = path.join(evidence, 'production-pre.json');
+  const postPath = path.join(evidence, 'production-post.json');
+  const write = (name, value) => writeFileSync(path.join(evidence, name), canonicalJson(value),
+    { encoding: 'utf8', flag: 'wx' });
+  const revalidate = async output => {
+    const code = await runReleaseCli(['revalidate', '--policy', policyPath, '--request', requestPath, '--bundle', bundle,
+      '--compiler-sha256', manifest.compiler.sha256, '--remote-evidence', path.join(root, 'release-artifact/remote-evidence.json'),
+      '--output', path.join(evidence, output)]);
+    if (code !== 0) reject();
+  };
+  const verifyPre = pre => verifyProductionPreSnapshot({ ...common, pre, requestedAt: new Date().toISOString() });
+  const verifyBackup = async () => {
+    const response = await fetchImpl('https://api.supabase.com/v1/projects/' + policy.supabase.project_ref + '/database/backups', {
+      method: 'GET', redirect: 'error', headers: { authorization: 'Bearer ' + token, accept: 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response?.ok) reject();
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length < 2 || bytes.length > 2 * 1024 * 1024) reject();
+    const at = new Date().toISOString();
+    const backup = selectRecentCompletedBackup(jsonBytes(bytes), at, policy.supabase.backup);
+    if (Date.parse(backup.inserted_at) + policy.supabase.backup.max_age_seconds * 1000 - Date.parse(at) < 180_000) reject();
+  };
+  const readOnlyPlan = async () => {
+    const ledger = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline: policy.baseline });
+    const localFiles = readApprovedMigrationFiles({ repositoryRoot: root, approvedSha: request.approvedSha })
+      .filter(file => file.path.startsWith('supabase/migrations/')).map(({ path, bytes }) => ({ path, content: bytes }));
+    const plan = planReadOnlyMigrations({ projectRef: policy.supabase.project_ref, sourceSha: request.approvedSha,
+      migrationsEnabled: true, localFiles, remoteRows: ledger.items.map(({ version }) => ({ version })), manifest });
+    if (plan.pending_versions.length !== 0 || plan.pending_files.length !== 0) reject();
+    return plan;
+  };
+  if (stage === 'pre') {
+    const pre = await captureProductionSnapshot({ ...common, phase: 'pre' });
+    const verified = verifyPre(pre);
+    write('production-pre.json', pre);
+    write('pre-snapshot-verification.json', { schema_version: 1, ...verified });
+    write('migration-dry-run.json', { schema_version: 1, result: 'MIGRATION_DRY_RUN_VERIFIED', ...await readOnlyPlan() });
+    return;
+  }
+  const pre = jsonBytes(boundedRead(prePath, 16 * 1024 * 1024));
+  if (stage === 'functions') {
+    verifyPre(pre);
+    await readOnlyPlan(); // No SQL mutation is authorized for this manifest.
+    await revalidate('pre-function-revalidation.json');
+    const projectRef = policy.supabase.project_ref;
+    const home = realpathSync(env('RUNNER_TEMP', /^.{1,4096}$/u));
+    const binary = resolveInstalledLinuxCliBinary({ shimPath: env('NELYON_SUPABASE_CLI_SHIM', /^\/.{1,4095}$/u),
+      binarySha256: env('NELYON_SUPABASE_CLI_SHA256', /^[0-9a-f]{64}$/u) });
+    const execute = createProtectedB2FunctionExecutor({ binary, repositoryRoot: root, projectRef, token, home, execute: execFile });
+    const identity = ({ slug, status, version, verify_jwt, ezbr_sha256 }) => ({ slug, status, version, verify_jwt, ezbr_sha256 });
+    const inventory = rows => [...rows.map(identity)].sort((a, b) => a.slug.localeCompare(b.slug));
+    let expected = inventory(pre.functions.items);
+    const readRows = () => deployedFunctionRows(environment, fetchImpl);
+    const proofs = [];
+    for (const name of manifest.resources.functions) {
+      const contract = manifest.resources.function_contracts.find(row => row.name === name);
+      verifyFunctionContractAtRepository({ manifest, functionName: name, repositoryRoot: root });
+      verifyPre(pre);
+      await verifyBackup();
+      const beforeRows = await readRows();
+      if (canonicalJson(inventory(beforeRows)) !== canonicalJson(expected)) reject();
+      const before = expected.find(row => row.slug === name);
+      if (!before || before.status !== 'ACTIVE' || before.verify_jwt !== contract.verify_jwt
+        || !Number.isSafeInteger(before.version) || before.version >= Number.MAX_SAFE_INTEGER) reject();
+      try {
+        await execute({ executable: binary, cwd: root, args: ['functions', 'deploy', name, '--project-ref', projectRef, '--use-api'],
+          env: { SUPABASE_ACCESS_TOKEN: token }, shell: false, timeoutMs: 120_000, maxBuffer: 1_048_576 });
+      } catch { /* An ambiguous provider result must be reconciled, never retried blindly. */ }
+      const rows = await readRows();
+      const after = inventory(rows).find(row => row.slug === name);
+      if (!after || after.status !== 'ACTIVE' || after.version !== before.version + 1 || after.verify_jwt !== contract.verify_jwt
+        || after.ezbr_sha256 === before.ezbr_sha256) reject();
+      const successor = expected.map(row => row.slug === name ? after : row);
+      if (canonicalJson(inventory(rows)) !== canonicalJson(successor)) reject();
+      const inventoryRow = rows.find(row => row.slug === name);
+      const readback = await captureReviewedB2FunctionReadback({ token, fetchImpl, contract,
+        inventoryRow, projectRef, expectedVersion: after.version,
+        readArchive: readB2EdgeArchive, providerNativeArchiveProof: true });
+      verifyB2FunctionArchiveReadback(readback.archiveReadback, { providerPackageSha256: after.ezbr_sha256,
+        version: after.version, functionId: inventoryRow.id });
+      const confirmed = await readRows();
+      if (canonicalJson(inventory(confirmed)) !== canonicalJson(successor)
+        || confirmed.find(row => row.slug === name)?.id !== inventoryRow.id) reject();
+      const proof = { name, sourceSha256: contract.source_sha256, providerPackageSha256: after.ezbr_sha256,
+        verifyJwt: after.verify_jwt, version: after.version, readback };
+      write('generic-function-readback-' + name + '.json', { schemaVersion: 1, manifestSha256: manifestDigest, proof });
+      proofs.push(proof);
+      expected = successor;
+    }
+    write('generic-function-readback.json', { schemaVersion: 1, manifestSha256: manifestDigest, proofs });
+    return;
+  }
+  const post = await captureProductionSnapshot({ ...common, phase: 'post' });
+  write('production-post.json', post);
+  write('generic-function-readback-observed.json', { schemaVersion: 1, manifestSha256: manifestDigest,
+    inventory: post.functions.items.filter(row => manifest.resources.functions.includes(row.slug)) });
+  verifyProductionSnapshotPair({ ...common, pre, post, requestedAt: new Date().toISOString() });
+  const proof = jsonBytes(boundedRead(path.join(evidence, 'generic-function-readback.json'), 2 * 1024 * 1024));
+  if (proof.schemaVersion !== 1 || proof.manifestSha256 !== manifestDigest
+    || canonicalJson(proof.proofs.map(item => item.name)) !== canonicalJson(manifest.resources.functions)
+    || proof.proofs.some(item => {
+      const observed = post.functions.items.find(row => row.slug === item.name);
+      const contract = manifest.resources.function_contracts.find(row => row.name === item.name);
+      verifyB2FunctionArchiveReadback(item.readback?.archiveReadback, { providerPackageSha256: item.providerPackageSha256,
+        version: item.version });
+      return !observed || observed.status !== 'ACTIVE' || observed.version !== item.version
+        || observed.ezbr_sha256 !== item.providerPackageSha256 || observed.verify_jwt !== item.verifyJwt
+        || contract.source_sha256 !== item.sourceSha256 || item.readback?.name !== item.name
+        || item.readback.version !== item.version || item.readback.verifyJwt !== item.verifyJwt
+        || item.readback.sourceSha256 !== item.sourceSha256 || item.readback.providerPackageSha256 !== item.providerPackageSha256;
+    })) reject();
+  const code = await runReleaseCli(['postcheck', '--policy', policyPath, '--request', requestPath, '--manifest', manifestPath,
+    '--pre-snapshot', prePath, '--post-snapshot', postPath, '--output', path.join(evidence, 'postcheck-result.json')],
+    undefined, undefined, undefined, undefined, installedB2Baseline);
+  if (code !== 0) reject();
 }
 
 async function publishB2CheckpointBytes(archive, digest, bytes) {

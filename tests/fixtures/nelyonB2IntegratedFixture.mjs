@@ -18,7 +18,8 @@ import { b2SyntheticCompleteSuccessorCatalog } from './nelyonB2CompleteAuthority
 const ROOT=process.cwd(), AT='2026-11-08T12:00:00.000Z';
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const json=release.canonicalJson;
-const sourceGit=args=>execFileSync('git',args,{cwd:ROOT,stdio:'pipe',maxBuffer:32*1024*1024});
+const sourceGit=args=>execFileSync('git',['--no-replace-objects',...args],{cwd:ROOT,stdio:'pipe',maxBuffer:32*1024*1024});
+const B2_REVIEWED_SOURCE='a4e7752ac0a191f97ac8228c9621fff5659f6a67';
 
 export function integratedFixture(t, { mode = 'plan_only', worktreeCrlf = false } = {}) {
   const tempRoot=fs.realpathSync(tmpdir());
@@ -31,19 +32,19 @@ export function integratedFixture(t, { mode = 'plan_only', worktreeCrlf = false 
     env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:process.platform==='win32'?'NUL':'/dev/null',GIT_AUTHOR_NAME:'Synthetic',GIT_AUTHOR_EMAIL:'synthetic@example.invalid',GIT_COMMITTER_NAME:'Synthetic',GIT_COMMITTER_EMAIL:'synthetic@example.invalid'}});
   const write=(p,b)=>{fs.mkdirSync(path.dirname(path.join(cwd,p)),{recursive:true});fs.writeFileSync(path.join(cwd,p),b);};
   git(['init','--quiet']);git(['remote','add','origin','https://github.com/andressan101989/ClipDAG-9bh0w4-26004-20260525.git']);
-  const d=JSON.parse(fs.readFileSync('.github/nelyon-web-control-centers-b2-release-descriptor.json'));
+  const d=JSON.parse(sourceGit(['show',B2_REVIEWED_SOURCE+':.github/nelyon-web-control-centers-b2-release-descriptor.json']));
   const originalBaseline=d.contract.baseline_sha;
   const files={};
-  for(const p of sourceGit(['ls-tree','-r','--name-only','HEAD','--','supabase/functions']).toString().trim().split('\n')){
+  for(const p of sourceGit(['ls-tree','-r','--name-only',B2_REVIEWED_SOURCE,'--','supabase/functions']).toString().trim().split('\n')){
     if(p.startsWith('supabase/functions/process-scheduled-publications/'))continue;
-    const b=sourceGit(['show','HEAD:'+p]);files[p]=b.toString();write(p,b);
+    const b=sourceGit(['show',B2_REVIEWED_SOURCE+':'+p]);files[p]=b.toString();write(p,b);
   }
   for(const p of privateRuntimeClosureMemberPaths())write(p,Buffer.from(fs.readFileSync(p,'utf8').replaceAll('\r\n','\n')));
   write('tests/nelyonB2AuthorityPreparation.test.mjs',
     Buffer.from(fs.readFileSync(path.join(ROOT,'tests/nelyonB2AuthorityPreparation.test.mjs'),'utf8').replaceAll('\r\n','\n')));
   for(const p of d.contract.productive_changes.slice(0,2))write(p.path,sourceGit(['show',originalBaseline+':'+p.path]));
   git(['add','.']);git(['commit','--quiet','-m','synthetic baseline']);const baseline=git(['rev-parse','HEAD']).toString().trim();
-  for(const p of d.contract.productive_changes){const b=sourceGit(['show','HEAD:'+p.path]);write(p.path,b);if(p.path.includes('/functions/'))files[p.path]=b.toString();}
+  for(const p of d.contract.productive_changes){const b=sourceGit(['show',B2_REVIEWED_SOURCE+':'+p.path]);write(p.path,b);if(p.path.includes('/functions/'))files[p.path]=b.toString();}
   git(['add','.']);git(['commit','--quiet','-m','synthetic reviewed source']);const reviewed=git(['rev-parse','HEAD']).toString().trim();
   const c=d.contract;c.state='approved';c.release_ready=true;c.baseline_sha=baseline;c.integration_base_sha=baseline;c.reviewed_source_sha=reviewed;
   c.reviewed_source_tree_sha=git(['rev-parse',`${reviewed}^{tree}`]).toString().trim();
@@ -80,7 +81,7 @@ export function integratedFixture(t, { mode = 'plan_only', worktreeCrlf = false 
       write(p,Buffer.from(bytes.toString('utf8').replaceAll('\r\n','\n').replaceAll('\n','\r\n')));
     }
   }
-  const policy=JSON.parse(fs.readFileSync('.github/nelyon-production-release-policy.json'));policy.baseline.sha=baseline;
+  const policy=JSON.parse(sourceGit(['show',B2_REVIEWED_SOURCE+':.github/nelyon-production-release-policy.json']));policy.baseline.sha=baseline;
   const request={actor:policy.owner,triggeringActor:policy.owner,repository:policy.repository,workflowRef:`${policy.repository}/${policy.workflow_path}@refs/heads/main`,ref:'refs/heads/main',approvedSha:approved,mainSha:approved,runId:'123456789',runAttempt:1,releaseId:'synthetic-integrated',mode,scopeConfirmation:policy.scope_confirmations[mode === 'release' ? 'release_high_risk' : mode]};
   const evidence=release.compileLocalEvidence({cwd,policy,request,generatedAt:AT});
   const manifest=release.buildManifest({...evidence,policy,request});

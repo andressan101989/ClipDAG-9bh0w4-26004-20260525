@@ -465,23 +465,44 @@ for (const chunks of [['{"SECRET":', 'true}'], ['{'], ['[', ']']]) test(`endpoin
 });
 
 function r2Fixture(send) {
-  const commands = [];
+  const commands = [], requests = [];
   class Command { constructor(input) { this.input = input; } }
   const api = load('supabase/functions/_shared/r2.ts', {
-    'npm:@aws-sdk/client-s3@3.637.0': { S3Client: class { async send(command, options) { commands.push({ input: command.input, options }); return send(command, options); } }, GetObjectCommand: Command, PutObjectCommand: Command, HeadObjectCommand: Command, DeleteObjectCommand: Command },
-    'npm:@aws-sdk/s3-request-presigner@3.637.0': { getSignedUrl: () => assert.fail('no signed URLs') },
-  }, { Deno: { env: { get: () => 'test-only' } } });
-  return { api, commands };
+    'npm:@aws-sdk/client-s3@3.637.0': {
+      S3Client: class { async send() { assert.fail('shared copy uses native fetch'); } },
+      GetObjectCommand: Command, PutObjectCommand: Command, HeadObjectCommand: Command, DeleteObjectCommand: Command,
+    },
+    'npm:@aws-sdk/s3-request-presigner@3.637.0': {
+      getSignedUrl: async (_client, command, options) => {
+        commands.push({ input: command.input, signOptions: options });
+        return 'https://signed.test/object';
+      },
+    },
+  }, {
+    Deno: { env: { get: () => 'test-only' } },
+    fetch: async (url, init) => {
+      assert.equal(url, 'https://signed.test/object');
+      assert.equal(init.redirect, 'error');
+      requests.push(init);
+      const result = await send();
+      const headers = new Headers();
+      if (result.ContentLength !== undefined) headers.set('content-length', String(result.ContentLength));
+      if (result.ContentType !== undefined) headers.set('content-type', result.ContentType);
+      if (result.ETag !== undefined) headers.set('etag', result.ETag);
+      return { ok: true, status: 200, redirected: false, headers, body: result.Body ?? null };
+    },
+  });
+  return { api, commands, requests };
 }
 test('shared byte GET sends quoted frozen ETag and abort signal, returns actual response ETag, preserves old callers', async () => {
   const f = r2Fixture(() => ({ ContentLength: 3, ContentType: 'image/jpeg', ETag: '"' + 'b'.repeat(32) + '"', Body: { async *[Symbol.asyncIterator]() { yield new Uint8Array([97, 98, 99]); } } }));
   const controller = new AbortController(); const result = await f.api.getObjectBytes('bucket', 'key', 3, { ifMatch: item.source_etag, signal: controller.signal });
-  assert.equal(f.commands[0].input.IfMatch, '"' + item.source_etag + '"'); assert.equal(result.etag, 'b'.repeat(32)); controller.abort(); assert.equal(f.commands[0].options.abortSignal.aborted, true);
+  assert.equal(f.commands[0].input.IfMatch, '"' + item.source_etag + '"'); assert.ok(f.commands[0].signOptions.signableHeaders.has('if-match')); assert.equal(new Headers(f.requests[0].headers).get('if-match'), '"' + item.source_etag + '"'); assert.equal(result.etag, 'b'.repeat(32)); controller.abort(); assert.equal(f.requests[0].signal.aborted, true);
   assert.deepEqual(Array.from((await f.api.getObjectBytes('bucket', 'key', 3)).bytes), [97, 98, 99]);
 });
 test('shared PUT is strictly create-if-absent and forwards bytes and signal', async () => {
   const f = r2Fixture(() => ({})); assert.equal(typeof f.api.putObjectIfAbsent, 'function'); const bytes = new Uint8Array([97]); const controller = new AbortController();
-  await f.api.putObjectIfAbsent('b', 'k', bytes, { contentType: 'image/jpeg', signal: controller.signal }); assert.equal(f.commands[0].input.IfNoneMatch, '*'); assert.equal(f.commands[0].input.Body, bytes); controller.abort(); assert.equal(f.commands[0].options.abortSignal.aborted, true);
+  await f.api.putObjectIfAbsent('b', 'k', bytes, { contentType: 'image/jpeg', signal: controller.signal }); assert.equal(f.commands[0].input.IfNoneMatch, '*'); assert.ok(f.commands[0].signOptions.signableHeaders.has('if-none-match')); assert.equal(new Headers(f.requests[0].headers).get('if-none-match'), '*'); assert.equal(f.requests[0].body, bytes); controller.abort(); assert.equal(f.requests[0].signal.aborted, true);
 });
 test('shared byte GET rejects complete oversized bodies even if provider length lies', async () => {
   const f = r2Fixture(() => ({ ContentLength: 1, Body: { async *[Symbol.asyncIterator]() { yield new Uint8Array([97, 98, 99]); } } })); await assert.rejects(() => f.api.getObjectBytes('b', 'k', 2), /r2_object_too_large/);
@@ -600,8 +621,8 @@ test('bounded buffer growth preserves all bytes across chunk boundaries up to ex
   const { bytes } = await f.api.getObjectBytes('b', 'k', 110000);
   assert.equal(bytes.length, 110000); assert.ok(bytes.subarray(0, 60000).every(n => n === 1)); assert.ok(bytes.subarray(60000, 70000).every(n => n === 2)); assert.ok(bytes.subarray(70000).every(n => n === 3));
 });
-test('already aborted body is cancelled without starting consumption', async () => {
+test('already aborted request never signs or fetches a body', async () => {
   const controller = new AbortController(); controller.abort();
   const { body, state } = chunkedBody('stream'); const f = r2Fixture(() => ({ Body: body }));
-  await assert.rejects(() => f.api.getObjectBytes('b', 'k', 8, { signal: controller.signal }), e => e.name === 'AbortError'); assert.equal(state.reads, 0); assert.equal(state.cancelled, 1);
+  await assert.rejects(() => f.api.getObjectBytes('b', 'k', 8, { signal: controller.signal }), e => e.name === 'AbortError'); assert.equal(f.commands.length, 0); assert.equal(f.requests.length, 0); assert.equal(state.reads, 0); assert.equal(state.cancelled, 0);
 });
