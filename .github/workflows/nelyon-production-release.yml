@@ -3313,9 +3313,12 @@ jobs:
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
-          import { executeProtectedGenericEdgeStage } from './scripts/nelyon-private-authority-cli.mjs';
+          import { executeProtectedGenericEdgeStage, readGenericEdgeDiagnostic } from './scripts/nelyon-private-authority-cli.mjs';
           try { await executeProtectedGenericEdgeStage({ stage: 'pre', repositoryRoot: process.cwd() }); }
-          catch { console.error('GENERIC_EDGE_PRE_BLOCKED'); process.exitCode = 2; }
+          catch (error) {
+            console.error('GENERIC_EDGE_PRE_BLOCKED', JSON.stringify(readGenericEdgeDiagnostic(error) ?? { boundary: 'UNAVAILABLE' }));
+            process.exitCode = 2;
+          }
           NODE
 
       - name: Deploy exact ordinary Edge manifest with provider readback
@@ -3327,9 +3330,12 @@ jobs:
           git fetch --no-tags origin main
           export NELYON_SUPABASE_CLI_SHIM="$(command -v supabase)"
           node --input-type=module <<'NODE'
-          import { executeProtectedGenericEdgeStage } from './scripts/nelyon-private-authority-cli.mjs';
+          import { executeProtectedGenericEdgeStage, readGenericEdgeDiagnostic } from './scripts/nelyon-private-authority-cli.mjs';
           try { await executeProtectedGenericEdgeStage({ stage: 'functions', repositoryRoot: process.cwd() }); }
-          catch { console.error('GENERIC_EDGE_FUNCTIONS_BLOCKED'); process.exitCode = 2; }
+          catch (error) {
+            console.error('GENERIC_EDGE_FUNCTIONS_BLOCKED', JSON.stringify(readGenericEdgeDiagnostic(error) ?? { boundary: 'UNAVAILABLE' }));
+            process.exitCode = 2;
+          }
           NODE
 
       - name: Verify ordinary Edge production postcheck
@@ -3339,9 +3345,12 @@ jobs:
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
-          import { executeProtectedGenericEdgeStage } from './scripts/nelyon-private-authority-cli.mjs';
+          import { executeProtectedGenericEdgeStage, readGenericEdgeDiagnostic } from './scripts/nelyon-private-authority-cli.mjs';
           try { await executeProtectedGenericEdgeStage({ stage: 'post', repositoryRoot: process.cwd() }); }
-          catch { console.error('GENERIC_EDGE_POSTCHECK_BLOCKED'); process.exitCode = 2; }
+          catch (error) {
+            console.error('GENERIC_EDGE_POSTCHECK_BLOCKED', JSON.stringify(readGenericEdgeDiagnostic(error) ?? { boundary: 'UNAVAILABLE' }));
+            process.exitCode = 2;
+          }
           NODE
           echo "SUPABASE POSTCHECK SUCCESS" >> "$GITHUB_STEP_SUMMARY"
 
