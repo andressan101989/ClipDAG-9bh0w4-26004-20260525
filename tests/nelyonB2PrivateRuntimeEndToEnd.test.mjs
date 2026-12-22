@@ -520,7 +520,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
       GIT_AUTHOR_NAME:'Synthetic',GIT_AUTHOR_EMAIL:'synthetic@example.invalid',GIT_COMMITTER_NAME:'Synthetic',GIT_COMMITTER_EMAIL:'synthetic@example.invalid'}}).toString().trim();
   fixtureGit(['init','--quiet']);fixtureGit(['add','.']);fixtureGit(['commit','--quiet','-m','synthetic approved migration source']);
   migrationApprovedSha=fixtureGit(['rev-parse','HEAD']);
-  const installedPolicy = JSON.parse(readFileSync(new URL('../.github/nelyon-production-release-policy.json', import.meta.url)));
+  const installedPolicy = JSON.parse(gitBytes('.github/nelyon-production-release-policy.json'));
   const policy = structuredClone(installedPolicy);
   policy.baseline.sha = 'f'.repeat(40);
   policy.baseline.migration_count = 351;
@@ -1142,7 +1142,8 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
   }, 'historical source artifacts authenticate the completed direct attempt');
   // The real protected policy has no approved B2 attempt. Even valid synthetic
   // artifacts cannot supply that missing approval or replace its policy pin.
-  const installedPolicyBytes = readFileSync(join(ROOT, '.github', 'nelyon-production-release-policy.json'));
+  const installedPolicyBytes = gitBytes('.github/nelyon-production-release-policy.json');
+  const trackedPolicyHash = sha256(readFileSync(join(ROOT, '.github', 'nelyon-production-release-policy.json')));
   const emptyAuthorizationBytes = Buffer.from(canonicalJson({ schema_version: 1,
     kind: 'nelyon-b2-exact-attempt-recovery-v1', repository: installedPolicy.repository,
     workflow_path: installedPolicy.workflow_path, policy_sha256: sha256(installedPolicyBytes), approved_sources: [] }));
@@ -1656,7 +1657,7 @@ test('Task 7 production graph closes current and exact-attempt recovery authorit
     });
     assert.deepEqual(JSON.parse(readFileSync(postcheckReceiptPath)), realReceipt);
     assert.equal(sha256(readFileSync(join(ROOT, '.github', 'nelyon-production-release-policy.json'))),
-      installedPolicyHash, 'the tracked policy remains byte-exact');
+      trackedPolicyHash, 'the tracked policy remains byte-exact');
   });
   if (optInRecoveryRoot !== null) {
     assert.equal(existsSync(optInRecoveryRoot), false,

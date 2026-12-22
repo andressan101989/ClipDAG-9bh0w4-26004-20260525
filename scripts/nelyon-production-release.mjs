@@ -2902,6 +2902,28 @@ export function verifyB2VaultEdgeParity(authorityContext, requestedAt) {
     ||at<b2ProofTime(parity.observedAt)||at>=b2ProofTime(parity.expiresAt))b2AuthorityReject();
 }
 
+/** Ordinary Edge-only HIGH releases use the canonical plan without a new B2 transition. */
+export function isGenericHighEdgeRelease(manifest, adminEnabled) {
+  const resources = manifest?.resources;
+  if (adminEnabled !== false || !Array.isArray(manifest?.blockers) || manifest.blockers.length !== 0
+    || !Array.isArray(manifest.delta?.files) || isB2Delta(manifest.delta.files)
+    || !resources || resources.config_changed !== false
+    || Object.keys(resources).sort().join(',') !== 'config_changed,function_contracts,functions,migrations'
+    || !Array.isArray(resources.migrations) || resources.migrations.length !== 0
+    || !Array.isArray(resources.functions) || !Array.isArray(resources.function_contracts)) return false;
+  if (manifest.identity?.mode === 'plan_only' && manifest.result === 'NO PRODUCTIVE CHANGES') {
+    return manifest.delta.productive_change_count === 0 && resources.functions.length === 0 && resources.function_contracts.length === 0;
+  }
+  return ['plan_only', 'gate_proof', 'release'].includes(manifest?.identity?.mode)
+    && manifest.result === 'PLAN READY' && manifest.risk?.level === 'HIGH'
+    && Number.isSafeInteger(manifest.delta.productive_change_count) && manifest.delta.productive_change_count > 0
+    && resources.functions.length > 0
+    && resources.functions.every(name => /^[a-z0-9][a-z0-9-]{0,62}$/u.test(name))
+    && new Set(resources.functions).size === resources.functions.length
+    && resources.function_contracts.length === resources.functions.length
+    && resources.functions.every(name => resources.function_contracts.some(contract => contract.name === name && contract.source_changed === true));
+}
+
 /** Protected callers supply a Task 2 minted context, never a candidate receipt. */
 export function verifyB2PreflightAuthority({ manifest, authorityContext, requestedAt }) {
   try {
@@ -9048,7 +9070,7 @@ function printHelp(stdout) {
 
 // Protected controllers pass an already minted context and their fresh inventory
 // directly in memory. No command-line flag or evidence JSON can supply either.
-export async function runCli(argv, authorityContext, inventory, recoveryRuntime, suppliedRuntimeOptions) {
+export async function runCli(argv, authorityContext, inventory, recoveryRuntime, suppliedRuntimeOptions, installedB2Baseline) {
   const runtime = trustedCliRuntimeOptions(suppliedRuntimeOptions);
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
     printHelp(runtime.stdout);
@@ -9240,6 +9262,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
       manifest,
       adapterSourceSha256: sha256Hex(readFileSync(adapterPath)),
       authorityContext,
+      installedB2Baseline,
       requestedAt: runtime.now(),
     });
     if (manifest.resources?.web_control_centers_b2_transition) {
@@ -9407,6 +9430,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
       manifest,
       adapterSourceSha256: sha256Hex(readFileSync(adapterPath)),
       authorityContext,
+      installedB2Baseline,
       requestedAt: runtime.now(),
       functionDeploymentProof,
     });

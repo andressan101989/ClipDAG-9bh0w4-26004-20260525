@@ -1977,6 +1977,77 @@ test('Web Control Centers B1 baseline accepts canonical PostgreSQL type spelling
   assert.throws(() => adapter.buildProductionBaselineDigests({ evidence: b2State, policy: controlled, authorityContext: structuredClone(authorityContext) }));
   assert.throws(() => adapter.buildProductionBaselineDigests({ evidence: b2State, policy: controlled }));
 
+  // Once B2 is installed, the generic release must authenticate the exact
+  // predecessor postcheck and catalog instead of comparing against old B1.
+  const installed = structuredClone(controlled);
+  installed.baseline.latest_migration = '20261108061946_web_control_centers_b2_scheduled_publishing';
+  installed.baseline.state = 'verified';
+  installed.supabase.managed_functions = ['process-scheduled-publications'];
+  const successorCatalog = structuredClone(b2SyntheticCompleteSuccessorCatalog({ schemaVersion: 2 }));
+  for (const record of records) {
+    const index = successorCatalog.records.findIndex(item => item.kind === record.kind && item.identity === record.identity);
+    assert.notEqual(index, -1);
+    successorCatalog.records[index] = record;
+  }
+  const historicalAuthority = { approvedSha: installed.baseline.sha, successorCatalog };
+  const historicalPostcheck = {
+    schemaVersion: 1, result: 'POSTCHECK_VERIFIED', releaseId: 'nelyon-b2-v2-' + '1'.repeat(64),
+    materialSha256: '1'.repeat(64), approvedSha: installed.baseline.sha, approvedTreeSha: '5'.repeat(40), manifestSha256: '2'.repeat(64),
+    authoritySha256: sha256(canonicalJson({
+      schemaVersion: 2, kind: 'nelyon-b2-authority-checkpoint', releaseId: 'nelyon-b2-v2-' + '1'.repeat(64),
+      materialSha256: '1'.repeat(64), authority: historicalAuthority,
+    })),
+    database: { catalog: { count: 115, sha256: sha256(canonicalJson(successorCatalog.records.filter(row => row.kind !== 'function_inventory'))) } },
+  };
+  installed.baseline.prior_release = {
+    kind: 'post-release', release_id: historicalPostcheck.releaseId,
+    manifest_sha256: historicalPostcheck.manifestSha256, postcheck_evidence_sha256: sha256(canonicalJson(historicalPostcheck)),
+  };
+  const installedB2Baseline = { postcheck: historicalPostcheck, authority: historicalAuthority, baselinePolicy: installed };
+  const proof = adapter.verifyInstalledB2Baseline(installed, installedB2Baseline);
+  assert.equal(proof.catalog.count, 115);
+  const installedState = structuredClone(b2State);
+  installedState.migrations.items.push({ version: '20261107053930', name: 'web_control_centers_b1_qa_c3_draft_list_recovery' },
+    { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' });
+  installedState.migrations.count = installedState.migrations.items.length;
+  installedState.migrations.latest = installedState.migrations.items.at(-1);
+  installedState.migrations.sha256 = sha256(canonicalJson(installedState.migrations.items));
+  installedState.functions.items = [{ slug: 'process-scheduled-publications', status: 'ACTIVE', version: 1, verify_jwt: false, ezbr_sha256: '3'.repeat(64) }];
+  installedState.functions.count = 1;
+  installedState.functions.sha256 = sha256(canonicalJson(installedState.functions.items));
+  installedState.installed_b2_catalog = { ...proof.catalog, authority_sha256: proof.authoritySha256, postcheck_sha256: proof.postcheckSha256 };
+  assert.match(adapter.buildProductionBaselineDigests({ evidence: installedState, policy: installed, installedB2Baseline }).function_source_parity,
+    /^[0-9a-f]{64}$/u);
+  for (const alter of [
+    state => { delete state.installed_b2_catalog; },
+    state => { state.installed_b2_catalog.sha256 = '0'.repeat(64); },
+    state => { state.web_control_centers_b1_state.media_asset_links.entity_type_constraint = evidence.web_control_centers_b1_state.media_asset_links.entity_type_constraint; },
+    state => { state.web_control_centers_b1_state.media_asset_links.policies[0].qual += ' OR true'; },
+    state => { state.web_control_centers_b1_state.media_asset_links.indexes[0].definition_sha256 = '0'.repeat(64); },
+  ]) {
+    const drift = structuredClone(installedState);
+    alter(drift);
+    assert.throws(() => adapter.buildProductionBaselineDigests({ evidence: drift, policy: installed, installedB2Baseline }));
+  }
+  assert.throws(() => adapter.buildProductionBaselineDigests({ evidence: installedState, policy: installed }),
+    { code: 'REMOTE_BASELINE_MISMATCH' });
+  for (const alter of [
+    proof => { proof.postcheck.releaseId = 'another-release'; },
+    proof => { proof.postcheck.database.catalog.count--; },
+    proof => { proof.authority.successorCatalog.records[0].expectedSha256 = '0'.repeat(64); },
+  ]) {
+    const divergent = structuredClone(installedB2Baseline);
+    alter(divergent);
+    assert.throws(() => adapter.verifyInstalledB2Baseline(installed, divergent),
+      { code: 'REMOTE_BASELINE_MISMATCH' });
+  }
+  const nextPolicy = structuredClone(installed);
+  nextPolicy.baseline.reviewed_policy_sha256 = sha256(canonicalJson(installed));
+  nextPolicy.baseline.prior_release.release_id = 'successive-generic-release';
+  assert.deepEqual(adapter.verifyInstalledB2Baseline(nextPolicy, installedB2Baseline).catalog, proof.catalog);
+  nextPolicy.baseline.reviewed_policy_sha256 = '9'.repeat(64);
+  assert.throws(() => adapter.verifyInstalledB2Baseline(nextPolicy, installedB2Baseline), { code: 'REMOTE_BASELINE_MISMATCH' });
+
   for (const hostileType of ['date', 'timestamp  with time zone']) {
     const hostile = structuredClone(evidence);
     hostile.rpc_security.items.find(item => item.name === 'list_my_publication_drafts_v1')
@@ -7183,7 +7254,7 @@ test('Exact ai-handoff v42 adoption verifies the reviewed source and all provide
   assert.equal(sha256(canonicalJson(adoption)), adoptionSha256);
   const { projectRef, name, functionId, observedVersion, providerPackageSha256, providerSourceSha256 } = adoption;
   const files = adoption.files.map(file => {
-    const bytes = execFileSync('git', ['show', 'HEAD:' + file.path],
+    const bytes = execFileSync('git', ['--no-replace-objects', 'show', 'e84a10c6502e4b02a599bc70735a2174ac3f2662:' + file.path],
       { cwd: new URL('../', import.meta.url), maxBuffer: 8 * 1024 * 1024 });
     assert.equal(sha256(bytes), file.sha256);
     assert.equal(bytes.length, file.size);
