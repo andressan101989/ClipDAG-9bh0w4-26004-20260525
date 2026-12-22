@@ -81,6 +81,7 @@ import {
   createB2ReleaseEvidenceRenewal,
   readB2EdgeArchive,
   readSnapshotDiagnostic,
+  readSnapshotFailureCode,
   verifyB2AuthorityObservation,
   verifyB2FunctionBaselinePrestate,
   verifyFreshB2ReleaseEvidence,
@@ -1500,8 +1501,48 @@ async function readB2ReadinessCheckpoint(archive, material, stage, sha256) {
   return value;
 }
 
+const GENERIC_EDGE_DIAGNOSTIC_BOUNDARIES = new Set([
+  'HISTORICAL_POLICY', 'HISTORICAL_MATERIAL', 'JOURNAL_CONFIGURATION', 'JOURNAL_REFERENCE',
+  'ARCHIVED_OWNER_DECISION', 'JOURNAL_PROGRESS', 'CHECKPOINT_CHAIN', 'AUTHORITY_ARCHIVE',
+  'POSTCHECK_ARCHIVE', 'POSTCHECK_BINDING', 'INVOCATION_IDENTITY', 'MANIFEST_RUNTIME',
+  'GATE_BINDING', 'SNAPSHOT_CONFIGURATION', 'SNAPSHOT_CAPTURE', 'BASELINE_VERIFICATION', 'MIGRATION_PLAN',
+  'FUNCTION_STAGE', 'POST_SNAPSHOT_CAPTURE', 'POSTCHECK_VERIFICATION',
+]);
+const genericEdgeDiagnostics = new WeakMap();
+export function readGenericEdgeDiagnostic(error) { return genericEdgeDiagnostics.get(error); }
+
+async function genericEdgeDiagnosticScope(initialBoundary, operation) {
+  let boundary = initialBoundary;
+  try { return await operation(next => {
+    if (!GENERIC_EDGE_DIAGNOSTIC_BOUNDARIES.has(next)) throw new Error('invalid diagnostic boundary');
+    boundary = next;
+  }); } catch (source) {
+    if (genericEdgeDiagnostics.has(source)) throw source;
+    const snapshotCode = readSnapshotFailureCode(source);
+    const snapshot = readSnapshotDiagnostic(source);
+    const provider = readR2PrivateAuthorityReadDiagnostic(source);
+    const safeLabel = value => typeof value === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/u.test(value);
+    const blocked = new Error('Generic Edge operation blocked');
+    blocked.stack = 'Error: Generic Edge operation blocked';
+    genericEdgeDiagnostics.set(blocked, Object.freeze({
+      boundary,
+      ...(safeLabel(snapshotCode) ? { snapshotCode } : {}),
+      ...(safeLabel(snapshot?.phase) ? { snapshotPhase: snapshot.phase } : {}),
+      ...(safeLabel(snapshot?.category) ? { snapshotCategory: snapshot.category } : {}),
+      ...(safeLabel(provider?.phase) ? { providerPhase: provider.phase } : {}),
+      ...(Number.isInteger(provider?.httpStatus) && provider.httpStatus >= 100 && provider.httpStatus <= 599
+        ? { httpStatus: provider.httpStatus } : {}),
+    }));
+    throw Object.freeze(blocked);
+  }
+}
+
 /** Read the completed original B2 release as historical evidence only. */
-export async function loadInstalledB2Baseline({ policy, repositoryRoot, environment = process.env, fetchImpl = fetch }) {
+export function loadInstalledB2Baseline(options) {
+  return genericEdgeDiagnosticScope('HISTORICAL_POLICY', mark => loadInstalledB2BaselineInternal(options, mark));
+}
+
+async function loadInstalledB2BaselineInternal({ policy, repositoryRoot, environment = process.env, fetchImpl = fetch }, mark) {
   validatePolicy(policy);
   const reject = () => { throw new Error('blocked'); };
   const root = realpathSync(repositoryRoot);
@@ -1534,6 +1575,7 @@ export async function loadInstalledB2Baseline({ policy, repositoryRoot, environm
     || baselinePolicy.baseline.latest_migration !== policy.baseline.latest_migration
     || baselinePolicy.baseline.evidence_digests.migrations !== policy.baseline.evidence_digests.migrations
     || prior.kind !== 'post-release') reject();
+  mark('HISTORICAL_MATERIAL');
   const approvedSha = baselinePolicy.baseline.sha;
   const approvedTreeSha = git('rev-parse', approvedSha + '^{tree}').toString('utf8').trim();
   const material = prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha, approvedTreeSha,
@@ -1541,19 +1583,24 @@ export async function loadInstalledB2Baseline({ policy, repositoryRoot, environm
   const { schemaVersion, kind, owner, branch, operations, ...materialInput } = material.scope;
   if (material.releaseId !== prior.release_id || material.scope.manifestSha256 !== prior.manifest_sha256
     || material.scope.policySha256 !== baselinePolicy.baseline.reviewed_policy_sha256) reject();
+  mark('JOURNAL_CONFIGURATION');
   const { r2Config, store } = createProtectedB2JournalRuntime({ environment, fetchImpl });
   const control = createB2ReleaseConsentControl(store);
+  mark('JOURNAL_REFERENCE');
   const reference = await control.readObservationReference(materialInput);
   if (reference.environmentId !== environmentText(environment, 'NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID', /^[1-9][0-9]*$/u)
     || typeof reference.evidence !== 'string') reject();
+  mark('ARCHIVED_OWNER_DECISION');
   const { evidence, ...reviewReference } = reference;
   const approval = authenticateArchivedB2PersistentOwnerDecision({ materialInput, ...reviewReference,
     bytes: Buffer.from(evidence, 'base64'),
     dispatcherId: environmentText(environment, 'NELYON_RELEASE_DISPATCHER_ID', /^[1-9][0-9]*$/u),
     publicKeyDerBase64: environmentText(environment, 'NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY', /^[A-Za-z0-9+/=]{1,256}$/u) });
+  mark('JOURNAL_PROGRESS');
   const release = await control.readReleaseProgress(approval);
   if (release.status !== 'COMPLETED' || release.releaseId !== material.releaseId
     || release.materialSha256 !== material.sha256) reject();
+  mark('CHECKPOINT_CHAIN');
   const checkpoint = stage => {
     const row = release.checkpoints.find(item => item.stage === stage);
     if (row?.status !== 'VERIFIED') reject();
@@ -1565,6 +1612,7 @@ export async function loadInstalledB2Baseline({ policy, repositoryRoot, environm
   checkpoint('baseline');
   checkpoint('final-plan');
   const archive = createR2B2CheckpointArchive(r2Config);
+  mark('AUTHORITY_ARCHIVE');
   const authority = await readB2ReadinessCheckpoint(archive, material, 'authority', authorityPoint.expectedPostStateSha256);
   const binding = { releaseId: material.releaseId, materialSha256: material.sha256,
     approvedSha, approvedTreeSha, manifestSha256: material.scope.manifestSha256,
@@ -1572,7 +1620,9 @@ export async function loadInstalledB2Baseline({ policy, repositoryRoot, environm
     functionReceiptSha256s: material.manifest.functions.map(item => checkpoint('function:' + item.name).providerReceiptSha256),
     previous: {} };
   const expected = sha256Hex(b2ReadinessCheckpointBytes(material, 'postcheck', binding));
+  mark('POSTCHECK_ARCHIVE');
   const proof = await readB2TerminalReceipt({ archive, material, checkpoint: postcheckPoint, expected, binding });
+  mark('POSTCHECK_BINDING');
   const postcheck = Object.freeze({ result: B2_TERMINAL_RESULTS.postcheck, ...proof });
   if (sha256Hex(canonicalJson(postcheck)) !== prior.postcheck_evidence_sha256
     || postcheck.authoritySha256 !== authorityPoint.expectedPostStateSha256
@@ -1583,7 +1633,11 @@ export async function loadInstalledB2Baseline({ policy, repositoryRoot, environm
 }
 /** Same production gate, exact artifact, backup and provider readback for an ordinary
  * function-only release. Never mint a B2 migration authority for installed B2. */
-export async function executeProtectedGenericEdgeStage({ stage, environment = process.env, repositoryRoot, fetchImpl = fetch }) {
+export function executeProtectedGenericEdgeStage(options) {
+  return genericEdgeDiagnosticScope('INVOCATION_IDENTITY', mark => executeProtectedGenericEdgeStageInternal(options, mark));
+}
+
+async function executeProtectedGenericEdgeStageInternal({ stage, environment = process.env, repositoryRoot, fetchImpl = fetch }, mark) {
   const reject = () => { throw new Error('blocked'); };
   const root = realpathSync(repositoryRoot);
   if (root !== realpathSync(process.cwd()) || process.platform !== 'linux' || process.versions.node !== '24.21.0'
@@ -1608,6 +1662,7 @@ export async function executeProtectedGenericEdgeStage({ stage, environment = pr
     || env('GITHUB_TRIGGERING_ACTOR', /^[A-Za-z0-9-]{1,39}$/u) !== request.triggeringActor
     || execFileSync('git', ['--no-replace-objects', '-C', root, 'rev-parse', 'HEAD'],
       { encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== request.approvedSha) reject();
+  mark('MANIFEST_RUNTIME');
   const admin = jsonBytes(boundedRead(path.join(root, 'admin-release-artifact/admin-web-manifest.json'), 2 * 1024 * 1024));
   if (!isGenericHighEdgeRelease(manifest, admin.enabled) || request.mode !== 'release'
     || request.approvedSha !== manifest.identity.approved_sha
@@ -1618,6 +1673,7 @@ export async function executeProtectedGenericEdgeStage({ stage, environment = pr
   const policySha256 = env('NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u);
   const manifestDigest = inputs.manifestDigestBytes.toString('utf8').trim();
   if (sha256Hex(inputs.policyBytes) !== policySha256 || sha256Hex(inputs.manifestBytes) !== manifestDigest) reject();
+  mark('GATE_BINDING');
   const gate = jsonBytes(boundedRead(path.join(evidence, 'gate-proof.json'), 2 * 1024 * 1024));
   if (gate.result !== 'GATE_VERIFIED' || gate.approved_sha !== request.approvedSha
     || gate.manifest_sha256 !== manifestDigest || gate.policy_sha256 !== policySha256
@@ -1625,6 +1681,7 @@ export async function executeProtectedGenericEdgeStage({ stage, environment = pr
     || gate.release_id !== request.releaseId || gate.environment?.name !== policy.environment.name
     || String(gate.environment?.id) !== String(policy.environment.id)) reject();
   const installedB2Baseline = await loadInstalledB2Baseline({ policy, repositoryRoot: root, environment, fetchImpl });
+  mark('SNAPSHOT_CONFIGURATION');
   const token = env('SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
   const adapterSourceSha256 = sha256Hex(boundedRead(path.join(root, 'scripts/nelyon-production-snapshot-adapter.mjs'), 2 * 1024 * 1024));
   if (adapterSourceSha256 !== manifest.compiler.snapshot_adapter_sha256) reject();
@@ -1662,14 +1719,18 @@ export async function executeProtectedGenericEdgeStage({ stage, environment = pr
     return plan;
   };
   if (stage === 'pre') {
+    mark('SNAPSHOT_CAPTURE');
     const pre = await captureProductionSnapshot({ ...common, phase: 'pre' });
+    mark('BASELINE_VERIFICATION');
     const verified = verifyPre(pre);
     write('production-pre.json', pre);
     write('pre-snapshot-verification.json', { schema_version: 1, ...verified });
+    mark('MIGRATION_PLAN');
     write('migration-dry-run.json', { schema_version: 1, result: 'MIGRATION_DRY_RUN_VERIFIED', ...await readOnlyPlan() });
     return;
   }
   const pre = jsonBytes(boundedRead(prePath, 16 * 1024 * 1024));
+  mark('FUNCTION_STAGE');
   if (stage === 'functions') {
     verifyPre(pre);
     await readOnlyPlan(); // No SQL mutation is authorized for this manifest.
@@ -1722,10 +1783,12 @@ export async function executeProtectedGenericEdgeStage({ stage, environment = pr
     write('generic-function-readback.json', { schemaVersion: 1, manifestSha256: manifestDigest, proofs });
     return;
   }
+  mark('POST_SNAPSHOT_CAPTURE');
   const post = await captureProductionSnapshot({ ...common, phase: 'post' });
   write('production-post.json', post);
   write('generic-function-readback-observed.json', { schemaVersion: 1, manifestSha256: manifestDigest,
     inventory: post.functions.items.filter(row => manifest.resources.functions.includes(row.slug)) });
+  mark('POSTCHECK_VERIFICATION');
   verifyProductionSnapshotPair({ ...common, pre, post, requestedAt: new Date().toISOString() });
   const proof = jsonBytes(boundedRead(path.join(evidence, 'generic-function-readback.json'), 2 * 1024 * 1024));
   if (proof.schemaVersion !== 1 || proof.manifestSha256 !== manifestDigest

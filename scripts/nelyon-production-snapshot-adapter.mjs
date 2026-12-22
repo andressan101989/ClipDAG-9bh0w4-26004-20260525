@@ -29,13 +29,16 @@ import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2Recover
 // Only this module can mint a diagnostic. Readers never inspect thrown values.
 const snapshotErrors = new WeakSet();
 const snapshotDiagnostics = new WeakMap();
+const snapshotFailureCodes = new WeakMap();
 export function readSnapshotDiagnostic(error) { return snapshotDiagnostics.get(error); }
+export function readSnapshotFailureCode(error) { return snapshotFailureCodes.get(error); }
 
 function b2SnapshotReject(source, phase, category) {
   const error = new Error('B2 snapshot authority rejected');
   error.code = 'B2_SNAPSHOT_AUTHORITY_INVALID';
   error.stack = 'Error: B2 snapshot authority rejected';
   if (arguments.length === 0 || snapshotErrors.has(source)) snapshotErrors.add(error);
+  snapshotFailureCodes.set(error, snapshotFailureCodes.get(source) ?? 'B2_SNAPSHOT_AUTHORITY_INVALID');
   const diagnostic = readSnapshotDiagnostic(source)
     ?? (snapshotErrors.has(source) && phase ? Object.freeze({ phase, category }) : undefined);
   if (diagnostic) snapshotDiagnostics.set(error, diagnostic);
@@ -3060,6 +3063,7 @@ function fail(code, message, phase, category) {
   const error = new Error(`${code}: ${message}`);
   error.code = code;
   snapshotErrors.add(error);
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/u.test(code)) snapshotFailureCodes.set(error, code);
   if (phase) snapshotDiagnostics.set(error, Object.freeze({ phase, category }));
   throw error;
 }

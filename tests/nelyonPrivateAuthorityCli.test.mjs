@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createReleaseAuthorityContext, publicAuthorityReceipt } from '../scripts/nelyon-release-authority-context.mjs';
-import { captureB2AuthorityObservation } from '../scripts/nelyon-production-snapshot-adapter.mjs';
+import { captureB2AuthorityObservation, readSnapshotFailureCode, verifyInstalledB2Baseline } from '../scripts/nelyon-production-snapshot-adapter.mjs';
 import { syntheticVaultEdgeParity } from './fixtures/nelyonB2SyntheticVaultEdgeParity.mjs';
 
 const cliModule = await import('../scripts/nelyon-private-authority-cli.mjs').catch(error => {
@@ -1038,4 +1038,37 @@ test('CLI environment copy preserves unknown reserved keys for strict runtime re
   const environment = cliModule.copyProductionEnvironment({ NELYON_PRIVATE_AUTHORITY_UNEXPECTED: 'synthetic' });
   assert.equal(environment.NELYON_PRIVATE_AUTHORITY_UNEXPECTED, 'synthetic');
   assert.throws(() => readTrustedAuthorityEnvironment(environment), { code: 'PRIVATE_AUTHORITY_PROVIDER_INVALID' });
+});
+
+test('generic Edge diagnostics identify the first closed boundary without inspecting hostile errors', async () => {
+  const { loadInstalledB2Baseline, executeProtectedGenericEdgeStage, readGenericEdgeDiagnostic } = cliModule;
+  let providerCalls = 0;
+  const fetchImpl = async () => { providerCalls++; throw new Error(MARKER); };
+  for (const [invoke, boundary] of [
+    [() => loadInstalledB2Baseline({ policy: {}, repositoryRoot: process.cwd(), environment: {}, fetchImpl }), 'HISTORICAL_POLICY'],
+    [() => executeProtectedGenericEdgeStage({ stage: 'pre', repositoryRoot: process.cwd(), environment: {}, fetchImpl }), 'INVOCATION_IDENTITY'],
+  ]) {
+    await assert.rejects(invoke, error => {
+      const diagnostic = readGenericEdgeDiagnostic(error);
+      assert.deepEqual(diagnostic, { boundary });
+      assert.equal(Object.isFrozen(diagnostic), true);
+      assert.equal(error.message, 'Generic Edge operation blocked');
+      assert.doesNotMatch(JSON.stringify(diagnostic) + error.stack, new RegExp(MARKER));
+      return true;
+    });
+  }
+  assert.equal(providerCalls, 0);
+  const hostile = new Proxy({}, { get() { throw new Error(MARKER); } });
+  assert.equal(readGenericEdgeDiagnostic(hostile), undefined);
+  assert.equal(readSnapshotFailureCode(hostile), undefined);
+});
+
+test('snapshot diagnostic retains only the internally minted code, never mutable public error fields', () => {
+  const policy = JSON.parse(readFileSync(new URL('../.github/nelyon-production-release-policy.json', import.meta.url), 'utf8'));
+  assert.throws(() => verifyInstalledB2Baseline(policy, {}), error => {
+    assert.equal(readSnapshotFailureCode(error), 'REMOTE_BASELINE_MISMATCH');
+    error.code = MARKER;
+    assert.equal(readSnapshotFailureCode(error), 'REMOTE_BASELINE_MISMATCH');
+    return true;
+  });
 });
