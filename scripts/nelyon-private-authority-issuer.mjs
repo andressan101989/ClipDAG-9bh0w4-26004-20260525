@@ -356,6 +356,27 @@ function verifyBaselinePolicyBlob(blob, blobSha, policySha256) {
 }
 
 /** Read-only admission evidence for the exact policy PR on protected main. */
+async function readOwnerBaselineSquashSetting(fetchImpl, token, repo) {
+  // REST exposes merge-related settings only to contents-write credentials.
+  // GraphQL can attest the missing field with the same read-only owner observer.
+  // An explicit REST refusal is never overridden.
+  if (Object.hasOwn(repo, 'allow_squash_merge')) return repo.allow_squash_merge === true;
+  let response;
+  try {
+    response = await fetchImpl(API_ORIGIN + '/graphql', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+      headers: { accept: 'application/vnd.github+json', 'content-type': 'application/json',
+        authorization: 'Bearer ' + token, 'user-agent': 'nelyon-b2-authority-issuer-v1' },
+      body: JSON.stringify({ query: 'query { repository(owner:"andressan101989",name:"ClipDAG-9bh0w4-26004-20260525"){ nameWithOwner squashMergeAllowed viewerPermission } }' }),
+    });
+  } catch { reject(); }
+  const result = parseJson(await responseBytes(response, MAX_JSON_BYTES));
+  if (Object.hasOwn(result, 'errors') && (!Array.isArray(result.errors) || result.errors.length !== 0)) reject();
+  const observed = result.data?.repository;
+  return observed?.nameWithOwner === REPOSITORY && observed.viewerPermission === 'ADMIN'
+    && observed.squashMergeAllowed === true;
+}
+
 export function createB2BaselineMergePreflight(options) {
   exact(options, ['fetchImpl', 'githubToken']);
   const { fetchImpl, githubToken } = options;
@@ -380,7 +401,7 @@ export function createB2BaselineMergePreflight(options) {
     const ownerId = positiveIntegerString(repo.owner?.id);
     const requiredChecks = protection.required_status_checks;
     if (repo.full_name !== REPOSITORY || repo.owner?.login !== OWNER || user.login !== OWNER
-      || positiveIntegerString(user.id) !== ownerId || repo.allow_squash_merge !== true
+      || positiveIntegerString(user.id) !== ownerId
       || main.name !== 'main' || main.protected !== true || main.commit?.sha !== approvedSha
       || protection.enforce_admins?.enabled !== true || protection.required_linear_history?.enabled !== true
       || protection.allow_force_pushes?.enabled !== false || protection.allow_deletions?.enabled !== false
@@ -397,6 +418,7 @@ export function createB2BaselineMergePreflight(options) {
       || head.parents[0]?.sha !== approvedSha || head.files?.length !== 1
       || head.files[0]?.filename !== BASELINE_POLICY_PATH || head.files[0]?.status !== 'modified'
       || !SHA40.test(head.files[0]?.sha ?? '')) reject();
+    if (!await readOwnerBaselineSquashSetting(fetchImpl, githubToken, repo)) reject();
     const [blob, workflow] = await Promise.all([
       read(base + '/git/blobs/' + head.files[0].sha),
       read(base + '/actions/workflows/nelyon-main-base-verification.yml'),
@@ -1041,6 +1063,34 @@ function validateRuntimePostcheckRpcReference(row, reference) {
     || postcheckDispatchedAt !== checkpoint.dispatchedAt) reject();
 }
 
+function readyB2BaselineProviderRepair(row) {
+  const index = B2_RELEASE_STAGES.indexOf('baseline');
+  return row.checkpoints.length === index
+    && row.checkpoints.every(entry => entry.status === 'VERIFIED')
+    && row.checkpoints.at(-1)?.stage === 'postcheck';
+}
+
+function validateRuntimeBaselineProviderReference(row, reference) {
+  exact(reference, ['materialSha256', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'runtimeClosureSha256',
+    'approvalSha256', 'approvalReference', 'migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256',
+    'predecessorMaterialSha256', 'predecessorReviewedSourceSha', 'migrationVerifiedAt',
+    'functionStage', 'functionIntentId', 'functionFence', 'functionExpectedPostStateSha256', 'functionDispatchedAt',
+    'functionAdoptionSha256', 'postcheckStage', 'postcheckIntentId', 'postcheckFence',
+    'postcheckExpectedPostStateSha256', 'postcheckDispatchedAt', 'postcheckVerifiedAt', 'postcheckProviderReceiptSha256']);
+  const { postcheckStage, postcheckIntentId, postcheckFence, postcheckExpectedPostStateSha256,
+    postcheckDispatchedAt, postcheckVerifiedAt, postcheckProviderReceiptSha256, ...runtimeReference } = reference;
+  validateRuntimeReadbackReference(row, runtimeReference, row.runtimePostcheckRpcRepair, [
+    row.runtimeCorrection, row.runtimeSuccessor, row.runtimeReadbackSuccessor, row.runtimeReadbackRepair,
+    row.runtimeArchiveTransportRepair, row.runtimeArchiveEncodingRepair, row.runtimeProviderArchiveProof,
+  ], true);
+  const checkpoint = row.checkpoints.find(entry => entry.stage === 'postcheck');
+  if (postcheckStage !== 'postcheck' || !checkpoint || checkpoint.status !== 'VERIFIED' || checkpoint.dispatchedAt === null
+    || postcheckIntentId !== checkpoint.intentId || postcheckFence !== checkpoint.fence
+    || postcheckExpectedPostStateSha256 !== checkpoint.expectedPostStateSha256
+    || postcheckDispatchedAt !== checkpoint.dispatchedAt || postcheckVerifiedAt !== checkpoint.verifiedAt
+    || postcheckProviderReceiptSha256 !== checkpoint.providerReceiptSha256) reject();
+}
+
 function validateReleaseCheckpoints(row, revision, fences) {
   if (!Array.isArray(row.checkpoints) || row.checkpoints.length > B2_RELEASE_STAGES.length
     || (row.approvalSha256 === null && row.checkpoints.length !== 0)) reject();
@@ -1106,6 +1156,7 @@ function validateConsentState(state) {
     if (Object.hasOwn(row, 'runtimeArchiveEncodingRepair')) keys.push('runtimeArchiveEncodingRepair');
     if (Object.hasOwn(row, 'runtimeProviderArchiveProof')) keys.push('runtimeProviderArchiveProof');
     if (Object.hasOwn(row, 'runtimePostcheckRpcRepair')) keys.push('runtimePostcheckRpcRepair');
+    if (Object.hasOwn(row, 'runtimeBaselineProviderRepair')) keys.push('runtimeBaselineProviderRepair');
     exact(row, keys);
     if (typeof row.releaseId !== 'string' || typeof row.materialSha256 !== 'string'
       || !MATERIAL_RELEASE_ID.test(row.releaseId) || row.releaseId !== `nelyon-b2-v2-${row.materialSha256}`
@@ -1169,6 +1220,11 @@ function validateConsentState(state) {
       validateRuntimePostcheckRpcReference(row, row.runtimePostcheckRpcRepair);
       if (corrections.has(row.runtimePostcheckRpcRepair.materialSha256)) reject();
       corrections.add(row.runtimePostcheckRpcRepair.materialSha256);
+    }
+    if (keys.includes('runtimeBaselineProviderRepair')) {
+      validateRuntimeBaselineProviderReference(row, row.runtimeBaselineProviderRepair);
+      if (corrections.has(row.runtimeBaselineProviderRepair.materialSha256)) reject();
+      corrections.add(row.runtimeBaselineProviderRepair.materialSha256);
     }
     if (row.checkpoints.at(-1)?.status === 'PENDING') {
       if (pending !== null) reject();
@@ -1236,7 +1292,7 @@ export function validateB2JournalTransition(previous, next) {
         || Object.hasOwn(current, 'runtimeReadbackSuccessor') || Object.hasOwn(current, 'runtimeReadbackRepair')
         || Object.hasOwn(current, 'runtimeArchiveTransportRepair') || Object.hasOwn(current, 'runtimeArchiveEncodingRepair')
         || Object.hasOwn(current, 'runtimeProviderArchiveProof') || Object.hasOwn(current, 'runtimePostcheckRpcRepair')
-        || current.checkpoints.length !== 0 || !['OPEN', 'REVOKED'].includes(current.status)
+        || Object.hasOwn(current, 'runtimeBaselineProviderRepair') || current.checkpoints.length !== 0 || !['OPEN', 'REVOKED'].includes(current.status)
         || (current.status === 'REVOKED' && current.approvalSha256 !== null)) reject();
       return true;
     }
@@ -1290,6 +1346,11 @@ export function validateB2JournalTransition(previous, next) {
     if (!Object.hasOwn(prior, 'runtimePostcheckRpcRepair') && Object.hasOwn(current, 'runtimePostcheckRpcRepair')) {
       if (prior.status !== 'OPEN' || prior.runtimeProviderArchiveProof?.functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
         || !pendingB2Postcheck(prior) || !same(prior, except(current, ['runtimePostcheckRpcRepair']))) reject();
+      return true;
+    }
+    if (!Object.hasOwn(prior, 'runtimeBaselineProviderRepair') && Object.hasOwn(current, 'runtimeBaselineProviderRepair')) {
+      if (prior.status !== 'OPEN' || prior.runtimePostcheckRpcRepair?.functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
+        || !readyB2BaselineProviderRepair(prior) || !same(prior, except(current, ['runtimeBaselineProviderRepair']))) reject();
       return true;
     }
     if (!same(except(prior, ['status', 'revocationSha256', 'revocationReference', 'checkpoints']),
@@ -1544,6 +1605,32 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       functionAdoptionSha256, postcheckStage: checkpoint.stage, postcheckIntentId: checkpoint.intentId, postcheckFence: checkpoint.fence,
       postcheckExpectedPostStateSha256: checkpoint.expectedPostStateSha256, postcheckDispatchedAt: checkpoint.dispatchedAt });
   }
+  function runtimeBaselineProviderRepairFor(row, oldCapability, firstCapability, secondCapability, thirdCapability,
+    fourthCapability, fifthCapability, sixthCapability, seventhCapability, eighthCapability, ninthCapability,
+    evidence, functionAdoptionSha256) {
+    const eighth = row.runtimePostcheckRpcRepair;
+    if (!eighth || functionAdoptionSha256 !== B2_AI_HANDOFF_V42_ADOPTION_SHA256
+      || eighth.functionAdoptionSha256 !== functionAdoptionSha256
+      || canonicalJson(runtimePostcheckRpcRepairFor(row, oldCapability, firstCapability, secondCapability, thirdCapability,
+        fourthCapability, fifthCapability, sixthCapability, seventhCapability, eighthCapability,
+        Buffer.from(eighth.approvalReference.evidence, 'base64'), functionAdoptionSha256)) !== canonicalJson(eighth)) reject();
+    const next = runtimeCorrectionFor(row, oldCapability, ninthCapability, evidence);
+    const eighthDecision = capabilityState(persistentDecisionCapabilities, eighthCapability).decision;
+    const ninthDecision = capabilityState(persistentDecisionCapabilities, ninthCapability).decision;
+    const checkpoint = row.checkpoints.find(entry => entry.stage === 'postcheck');
+    if (!checkpoint || checkpoint.status !== 'VERIFIED' || checkpoint.dispatchedAt === null
+      || ninthDecision.recordedAt <= checkpoint.verifiedAt || ninthDecision.recordedAt <= eighthDecision.recordedAt
+      || [row.runtimeCorrection, row.runtimeSuccessor, row.runtimeReadbackSuccessor, row.runtimeReadbackRepair,
+        row.runtimeArchiveTransportRepair, row.runtimeArchiveEncodingRepair, row.runtimeProviderArchiveProof, eighth]
+        .some(previous => runtimeReferencesOverlap(next, previous))) reject();
+    return Object.freeze({ ...next, predecessorMaterialSha256: eighth.materialSha256,
+      predecessorReviewedSourceSha: eighth.reviewedSourceSha, migrationVerifiedAt: eighth.migrationVerifiedAt,
+      functionStage: eighth.functionStage, functionIntentId: eighth.functionIntentId, functionFence: eighth.functionFence,
+      functionExpectedPostStateSha256: eighth.functionExpectedPostStateSha256, functionDispatchedAt: eighth.functionDispatchedAt,
+      functionAdoptionSha256, postcheckStage: checkpoint.stage, postcheckIntentId: checkpoint.intentId, postcheckFence: checkpoint.fence,
+      postcheckExpectedPostStateSha256: checkpoint.expectedPostStateSha256, postcheckDispatchedAt: checkpoint.dispatchedAt,
+      postcheckVerifiedAt: checkpoint.verifiedAt, postcheckProviderReceiptSha256: checkpoint.providerReceiptSha256 });
+  }
   async function readReference(materialInput, predicate) {
     const { releaseId } = computeB2ReleaseMaterialScope(materialInput);
     const state = consentHeadState(await readHead());
@@ -1705,7 +1792,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeArchiveTransportRepair?.materialSha256 === correction.materialSha256
           || item.runtimeArchiveEncodingRepair?.materialSha256 === correction.materialSha256
           || item.runtimeProviderArchiveProof?.materialSha256 === correction.materialSha256
-          || item.runtimePostcheckRpcRepair?.materialSha256 === correction.materialSha256)) reject();
+          || item.runtimePostcheckRpcRepair?.materialSha256 === correction.materialSha256
+          || item.runtimeBaselineProviderRepair?.materialSha256 === correction.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeCorrection: correction });
       return correction;
     },
@@ -1737,7 +1825,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeArchiveTransportRepair?.materialSha256 === successor.materialSha256
           || item.runtimeArchiveEncodingRepair?.materialSha256 === successor.materialSha256
           || item.runtimeProviderArchiveProof?.materialSha256 === successor.materialSha256
-          || item.runtimePostcheckRpcRepair?.materialSha256 === successor.materialSha256)) reject();
+          || item.runtimePostcheckRpcRepair?.materialSha256 === successor.materialSha256
+          || item.runtimeBaselineProviderRepair?.materialSha256 === successor.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeSuccessor: successor });
       return successor;
     },
@@ -1770,7 +1859,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeArchiveTransportRepair?.materialSha256 === successor.materialSha256
           || item.runtimeArchiveEncodingRepair?.materialSha256 === successor.materialSha256
           || item.runtimeProviderArchiveProof?.materialSha256 === successor.materialSha256
-          || item.runtimePostcheckRpcRepair?.materialSha256 === successor.materialSha256)) reject();
+          || item.runtimePostcheckRpcRepair?.materialSha256 === successor.materialSha256
+          || item.runtimeBaselineProviderRepair?.materialSha256 === successor.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeReadbackSuccessor: successor });
       return successor;
     },
@@ -1803,7 +1893,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
           || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
           || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256
-          || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256)) reject();
+          || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256
+          || item.runtimeBaselineProviderRepair?.materialSha256 === repair.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeReadbackRepair: repair });
       return repair;
     },
@@ -1839,7 +1930,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
           || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
           || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256
-          || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256)) reject();
+          || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256
+          || item.runtimeBaselineProviderRepair?.materialSha256 === repair.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeArchiveTransportRepair: repair });
       return repair;
     },
@@ -1875,7 +1967,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
           || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
           || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256
-          || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256)) reject();
+          || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256
+          || item.runtimeBaselineProviderRepair?.materialSha256 === repair.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeArchiveEncodingRepair: repair });
       return repair;
     },
@@ -1911,7 +2004,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
           || item.runtimeArchiveTransportRepair?.materialSha256 === proof.materialSha256
           || item.runtimeArchiveEncodingRepair?.materialSha256 === proof.materialSha256
           || item.runtimeProviderArchiveProof?.materialSha256 === proof.materialSha256
-          || item.runtimePostcheckRpcRepair?.materialSha256 === proof.materialSha256)) reject();
+          || item.runtimePostcheckRpcRepair?.materialSha256 === proof.materialSha256
+          || item.runtimeBaselineProviderRepair?.materialSha256 === proof.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimeProviderArchiveProof: proof });
       return proof;
     },
@@ -1945,8 +2039,44 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
         || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
         || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256
-        || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256)) reject();
+        || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256
+        || item.runtimeBaselineProviderRepair?.materialSha256 === repair.materialSha256)) reject();
       await writeRow(current, state, { ...row, runtimePostcheckRpcRepair: repair });
+      return repair;
+    },
+    async readRuntimeBaselineProviderRepairReference(capability) {
+      const { row } = await readApproval(capability, ['OPEN', 'REVOKED', 'COMPLETED']);
+      return row.runtimeBaselineProviderRepair ? Object.freeze(row.runtimeBaselineProviderRepair) : null;
+    },
+    async verifyRuntimeBaselineProviderRepair(oldApproval, firstApproval, secondApproval, thirdApproval, fourthApproval,
+      fifthApproval, sixthApproval, seventhApproval, eighthApproval, ninthApproval, functionAdoptionSha256) {
+      const { row } = await readApproval(oldApproval, ['OPEN', 'REVOKED', 'COMPLETED']);
+      const repair = row.runtimeBaselineProviderRepair;
+      if (!repair || canonicalJson(runtimeBaselineProviderRepairFor(row, oldApproval, firstApproval, secondApproval, thirdApproval,
+        fourthApproval, fifthApproval, sixthApproval, seventhApproval, eighthApproval, ninthApproval,
+        Buffer.from(repair.approvalReference.evidence, 'base64'), functionAdoptionSha256)) !== canonicalJson(repair)) reject();
+      return Object.freeze(repair);
+    },
+    async recordRuntimeBaselineProviderRepair(oldApproval, firstApproval, secondApproval, thirdApproval, fourthApproval,
+      fifthApproval, sixthApproval, seventhApproval, eighthApproval, ninthApproval, evidence, functionAdoptionSha256) {
+      const { current, state, row } = await readApproval(oldApproval, ['OPEN']);
+      const repair = runtimeBaselineProviderRepairFor(row, oldApproval, firstApproval, secondApproval, thirdApproval,
+        fourthApproval, fifthApproval, sixthApproval, seventhApproval, eighthApproval, ninthApproval, evidence, functionAdoptionSha256);
+      if (row.runtimeBaselineProviderRepair) {
+        if (canonicalJson(row.runtimeBaselineProviderRepair) !== canonicalJson(repair)) reject();
+        return Object.freeze(row.runtimeBaselineProviderRepair);
+      }
+      if (!readyB2BaselineProviderRepair(row) || state.consents.some(item => item.materialSha256 === repair.materialSha256
+        || item.runtimeCorrection?.materialSha256 === repair.materialSha256
+        || item.runtimeSuccessor?.materialSha256 === repair.materialSha256
+        || item.runtimeReadbackSuccessor?.materialSha256 === repair.materialSha256
+        || item.runtimeReadbackRepair?.materialSha256 === repair.materialSha256
+        || item.runtimeArchiveTransportRepair?.materialSha256 === repair.materialSha256
+        || item.runtimeArchiveEncodingRepair?.materialSha256 === repair.materialSha256
+        || item.runtimeProviderArchiveProof?.materialSha256 === repair.materialSha256
+        || item.runtimePostcheckRpcRepair?.materialSha256 === repair.materialSha256
+        || item.runtimeBaselineProviderRepair?.materialSha256 === repair.materialSha256)) reject();
+      await writeRow(current, state, { ...row, runtimeBaselineProviderRepair: repair });
       return repair;
     },
     async admit(capability, input) {
@@ -2076,7 +2206,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         || row.runtimeArchiveTransportRepair?.materialSha256 === decision.materialSha256
         || row.runtimeArchiveEncodingRepair?.materialSha256 === decision.materialSha256
         || row.runtimeProviderArchiveProof?.materialSha256 === decision.materialSha256
-        || row.runtimePostcheckRpcRepair?.materialSha256 === decision.materialSha256))) reject();
+        || row.runtimePostcheckRpcRepair?.materialSha256 === decision.materialSha256
+        || row.runtimeBaselineProviderRepair?.materialSha256 === decision.materialSha256))) reject();
       const row = { releaseId: decision.releaseId, materialSha256: decision.materialSha256,
         status: approval ? 'OPEN' : 'REVOKED', reviewerId: decision.reviewer.id,
         approvalSha256: approval ? decisionSha256 : previous?.approvalSha256 ?? null,
@@ -2090,7 +2221,8 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         ...(previous?.runtimeArchiveTransportRepair ? { runtimeArchiveTransportRepair: previous.runtimeArchiveTransportRepair } : {}),
         ...(previous?.runtimeArchiveEncodingRepair ? { runtimeArchiveEncodingRepair: previous.runtimeArchiveEncodingRepair } : {}),
         ...(previous?.runtimeProviderArchiveProof ? { runtimeProviderArchiveProof: previous.runtimeProviderArchiveProof } : {}),
-        ...(previous?.runtimePostcheckRpcRepair ? { runtimePostcheckRpcRepair: previous.runtimePostcheckRpcRepair } : {}) };
+        ...(previous?.runtimePostcheckRpcRepair ? { runtimePostcheckRpcRepair: previous.runtimePostcheckRpcRepair } : {}),
+        ...(previous?.runtimeBaselineProviderRepair ? { runtimeBaselineProviderRepair: previous.runtimeBaselineProviderRepair } : {}) };
       const recorded = await writeRow(current, state, row);
       if (approval || !hasUnstampedReadiness(recorded)) return recorded;
 

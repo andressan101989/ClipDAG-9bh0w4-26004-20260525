@@ -2902,6 +2902,28 @@ export function verifyB2VaultEdgeParity(authorityContext, requestedAt) {
     ||at<b2ProofTime(parity.observedAt)||at>=b2ProofTime(parity.expiresAt))b2AuthorityReject();
 }
 
+/** Ordinary Edge-only HIGH releases use the canonical plan without a new B2 transition. */
+export function isGenericHighEdgeRelease(manifest, adminEnabled) {
+  const resources = manifest?.resources;
+  if (adminEnabled !== false || !Array.isArray(manifest?.blockers) || manifest.blockers.length !== 0
+    || !Array.isArray(manifest.delta?.files) || isB2Delta(manifest.delta.files)
+    || !resources || resources.config_changed !== false
+    || Object.keys(resources).sort().join(',') !== 'config_changed,function_contracts,functions,migrations'
+    || !Array.isArray(resources.migrations) || resources.migrations.length !== 0
+    || !Array.isArray(resources.functions) || !Array.isArray(resources.function_contracts)) return false;
+  if (manifest.identity?.mode === 'plan_only' && manifest.result === 'NO PRODUCTIVE CHANGES') {
+    return manifest.delta.productive_change_count === 0 && resources.functions.length === 0 && resources.function_contracts.length === 0;
+  }
+  return ['plan_only', 'gate_proof', 'release'].includes(manifest?.identity?.mode)
+    && manifest.result === 'PLAN READY' && manifest.risk?.level === 'HIGH'
+    && Number.isSafeInteger(manifest.delta.productive_change_count) && manifest.delta.productive_change_count > 0
+    && resources.functions.length > 0
+    && resources.functions.every(name => /^[a-z0-9][a-z0-9-]{0,62}$/u.test(name))
+    && new Set(resources.functions).size === resources.functions.length
+    && resources.function_contracts.length === resources.functions.length
+    && resources.functions.every(name => resources.function_contracts.some(contract => contract.name === name && contract.source_changed === true));
+}
+
 /** Protected callers supply a Task 2 minted context, never a candidate receipt. */
 export function verifyB2PreflightAuthority({ manifest, authorityContext, requestedAt }) {
   try {
@@ -5000,6 +5022,35 @@ export function verifyB2HistoricalIntegratedSource({ verifiedSource, historicalR
   } catch { b2RecoveryReject(); }
 }
 
+function requiresInstalledB2RuntimeClosure(policy, request) {
+  return policy.baseline?.state === 'verified'
+    && policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION
+    && ['plan_only', 'gate_proof', 'release'].includes(request.mode);
+}
+
+function compileReviewedRuntimeClosure(cwd, approvedSha) {
+  const repositoryRoot = resolve(cwd);
+  return buildPrivateRuntimeClosure({ repositoryRoot, readFile: absolutePath => {
+    const member = relative(repositoryRoot, absolutePath).replaceAll('\\', '/');
+    if (!member || member.startsWith('../') || isAbsolute(member)) b2Reject();
+    return execFileSync('git', ['--no-replace-objects', 'show', approvedSha + ':' + member], {
+      cwd: repositoryRoot, env: gitChildEnvironment(), stdio: 'pipe',
+    });
+  } });
+}
+
+function verifyInstalledB2RuntimeClosure({ cwd, policy, request, manifest, evidence }) {
+  if (!requiresInstalledB2RuntimeClosure(policy, request) || isB2Delta(manifest.delta?.files)) return;
+  const committed = compileReviewedRuntimeClosure(cwd, request.approvedSha);
+  const observed = buildPrivateRuntimeClosure({ repositoryRoot: resolve(cwd), readFile: readFileSync });
+  if (!manifest.runtime_closure || canonicalJson(manifest.runtime_closure) !== canonicalJson(committed)
+    || canonicalJson(observed) !== canonicalJson(committed)
+    || (evidence !== undefined && (!evidence.runtimeClosure || canonicalJson(evidence.runtimeClosure) !== canonicalJson(committed)))) {
+    deny('POST_APPROVAL_DRIFT', 'installed B2 release runtime differs from the reviewed Git closure');
+  }
+  b2AssertCompilerClosure(manifest.compiler, committed);
+}
+
 export function compileLocalEvidence({ cwd, policy, request, generatedAt = new Date().toISOString() }) {
   // Keep failing Git diagnostics captured: execFileSync otherwise echoes stderr
   // before callers can turn a private preparation failure into a generic result.
@@ -5148,9 +5199,12 @@ export function compileLocalEvidence({ cwd, policy, request, generatedAt = new D
   });
   const compilerPath = join(cwd, 'scripts', 'nelyon-production-release.mjs');
   const snapshotAdapterPath = join(cwd, 'scripts', 'nelyon-production-snapshot-adapter.mjs');
+  const runtimeClosure = requiresInstalledB2RuntimeClosure(policy, request)
+    ? compileReviewedRuntimeClosure(cwd, request.approvedSha) : undefined;
   return {
     gitState,
     classified,
+    ...(runtimeClosure ? { runtimeClosure } : {}),
     migrations: webControlCentersB1QaC3Transition.migrations,
     managedScopeTransition: transitionEvidence.attestation,
     financeAuthorityTransition: financeTransition.attestation,
@@ -5168,9 +5222,11 @@ export function compileLocalEvidence({ cwd, policy, request, generatedAt = new D
     risk,
     compiler: {
       path: 'scripts/nelyon-production-release.mjs',
-      sha256: sha256Hex(readFileSync(compilerPath)),
+      sha256: runtimeClosure ? runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-release.mjs').sha256
+        : sha256Hex(readFileSync(compilerPath)),
       snapshot_adapter_path: 'scripts/nelyon-production-snapshot-adapter.mjs',
-      snapshot_adapter_sha256: sha256Hex(readFileSync(snapshotAdapterPath)),
+      snapshot_adapter_sha256: runtimeClosure ? runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-snapshot-adapter.mjs').sha256
+        : sha256Hex(readFileSync(snapshotAdapterPath)),
     },
     generatedAt,
   };
@@ -5249,7 +5305,15 @@ export function buildManifest({
     || !/^[0-9a-f]{64}$/.test(compiler?.snapshot_adapter_sha256 ?? '')) {
     deny('INVALID_COMPILER_IDENTITY', 'compiler SHA-256 is invalid');
   }
-  if (b2Candidate || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure)) {
+  const installedB2Runtime = !b2Candidate && requiresInstalledB2RuntimeClosure(policy, request);
+  if (installedB2Runtime) {
+    try {
+      runtimeClosure = b2RuntimeClosure(runtimeClosure);
+      b2AssertCompilerClosure(compiler, runtimeClosure);
+    } catch {
+      deny('INVALID_COMPILER_IDENTITY', 'installed B2 release requires the exact reviewed runtime closure');
+    }
+  } else if (b2Candidate || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure)) {
     b2AssertCompilerClosure(compiler, runtimeClosure);
   }
   const contracts = (recoveryMode ? [] : [...(functionContracts ?? [])]).map(stableCopy).sort((left, right) => String(left.name).localeCompare(String(right.name)));
@@ -5781,7 +5845,7 @@ export function buildManifest({
       snapshot_adapter_path: compiler.snapshot_adapter_path,
       snapshot_adapter_sha256: compiler.snapshot_adapter_sha256,
     },
-    ...((b2Binding || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure))
+    ...((b2Binding || installedB2Runtime || pendingB2Recovery || (request.mode === 'admin_recovery' && runtimeClosure))
       ? { runtime_closure: runtimeClosure } : {}),
     result,
   };
@@ -8472,12 +8536,21 @@ export function verifyV2CronOperation(tick, { cron, after } = {}) {
  * below; snapshot adds the existing owner-baseline metadata. Neither workflow
  * completion nor a V1 receipt is accepted as a substitute for that poststate. */
 export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postcheck,
-  postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline, runtimeAnchorSha }) {
+  postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline, runtimeAnchorSha,
+  postcheckRuntimeAnchorSha }) {
   const code = 'INVALID_V2_BASELINE';
   try {
     assertV2MaterialForBaseline(material, code);
     const scope = material.scope;
     v2RuntimeAnchor(scope, runtimeAnchorSha, code);
+    // A reviewed baseline-only repair retains the already verified postcheck
+    // from its pinned predecessor. It does not invent a new postcheck receipt.
+    if (postcheckRuntimeAnchorSha !== undefined && (
+      scope.reviewedSourceSha !== 'e84a10c6502e4b02a599bc70735a2174ac3f2662'
+      || postcheckRuntimeAnchorSha !== '7e8ab28aed1f619f3791f3a9aa3b18efed5859e2'
+      || runtimeAnchorSha === undefined || runtimeAnchorSha === postcheckRuntimeAnchorSha)) {
+      deny(code, 'V2 historical postcheck runtime is not the pinned baseline-repair predecessor');
+    }
     if (owner !== policy.owner || owner !== 'andressan101989' || source !== 'owner-control-plane'
       || policy.baseline_authority?.owner !== owner || policy.baseline_authority.source !== source
       || policy.baseline_authority.workflow_may_promote !== false
@@ -8543,7 +8616,8 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
       }
     }
     assertV2NoChangePlan(postcheck.plan, { releaseId: material.releaseId,
-      approvedSha: scope.reviewedSourceSha, baselineSha: scope.reviewedSourceSha, currentSha: runtimeAnchorSha }, code);
+      approvedSha: scope.reviewedSourceSha, baselineSha: scope.reviewedSourceSha,
+      currentSha: postcheckRuntimeAnchorSha ?? runtimeAnchorSha }, code);
     const priorRelease = { kind: 'post-release', release_id: material.releaseId,
       manifest_sha256: scope.manifestSha256, postcheck_evidence_sha256: postcheckReceiptSha256 };
     if (snapshot.candidate_sha !== scope.reviewedSourceSha || snapshot.project_ref !== scope.projectRef
@@ -9038,7 +9112,7 @@ function printHelp(stdout) {
 
 // Protected controllers pass an already minted context and their fresh inventory
 // directly in memory. No command-line flag or evidence JSON can supply either.
-export async function runCli(argv, authorityContext, inventory, recoveryRuntime, suppliedRuntimeOptions) {
+export async function runCli(argv, authorityContext, inventory, recoveryRuntime, suppliedRuntimeOptions, installedB2Baseline) {
   const runtime = trustedCliRuntimeOptions(suppliedRuntimeOptions);
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
     printHelp(runtime.stdout);
@@ -9230,6 +9304,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
       manifest,
       adapterSourceSha256: sha256Hex(readFileSync(adapterPath)),
       authorityContext,
+      installedB2Baseline,
       requestedAt: runtime.now(),
     });
     if (manifest.resources?.web_control_centers_b2_transition) {
@@ -9333,6 +9408,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
         stdio: 'pipe', encoding: args.includes('-z') ? 'buffer' : 'utf8' }),
     });
     const evidence = JSON.parse(readFileSync(values['remote-evidence'], 'utf8'));
+    verifyInstalledB2RuntimeClosure({ cwd: process.cwd(), policy, request: releaseRequest, manifest: initialBundle.manifest, evidence });
     if (isB2Delta(gitState.changes)) {
       const localEvidence = compileLocalEvidence({ cwd: process.cwd(), policy, request: releaseRequest,
         generatedAt: evidence.generatedAt });
@@ -9397,6 +9473,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
       manifest,
       adapterSourceSha256: sha256Hex(readFileSync(adapterPath)),
       authorityContext,
+      installedB2Baseline,
       requestedAt: runtime.now(),
       functionDeploymentProof,
     });
@@ -9564,6 +9641,7 @@ export async function runCli(argv, authorityContext, inventory, recoveryRuntime,
       },
     });
     if (command === 'authorize-refresh' && releaseRequest.mode !== 'release') b2AuthorityReject();
+    verifyInstalledB2RuntimeClosure({ cwd: process.cwd(), policy, request: releaseRequest, manifest: verifiedBundle.manifest });
     const readOnlyProofMode = releaseRequest.mode === 'gate_proof';
     const authorityProof = (command === 'authorize-refresh' || readOnlyProofMode
       ? verifyB2PreflightAuthority : verifyB2ProtectedAuthority)({ manifest: verifiedBundle.manifest,

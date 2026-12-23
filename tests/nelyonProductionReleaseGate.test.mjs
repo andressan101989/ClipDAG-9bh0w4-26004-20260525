@@ -1225,13 +1225,36 @@ function asStoriesSafetyC2TransitionPolicy(policy) {
   return result;
 }
 
+// The historical transition fixtures predate the separately promoted B2 policy.
+// Read the exact prior reviewed policy from the Git object, never a projection
+// of today’s managed function inventory or adjusted baseline evidence.
+const REVIEWED_PRE_B2_POLICY_SHA = '1862cd098d1b0a7f30ffc2bc77f74a15a9fd6e1e6f319763069782b724cfa009';
+const reviewedPreB2PolicyBytes = execFileSync('git', ['--no-replace-objects', 'show',
+  'e84a10c6502e4b02a599bc70735a2174ac3f2662:.github/nelyon-production-release-policy.json'],
+  { cwd: new URL('..', import.meta.url), maxBuffer: 2 * 1024 * 1024 });
+assert.equal(sha256(reviewedPreB2PolicyBytes), REVIEWED_PRE_B2_POLICY_SHA, 'reviewed historical policy bytes');
+
 async function loadGateAndPolicy() {
   assert.ok(existsSync(policyUrl), 'release policy must exist');
   assert.ok(existsSync(gateUrl), 'release gate helper must exist');
   const gate = await import(`${gateUrl.href}?test=${Date.now()}-${Math.random()}`);
-  const policy = JSON.parse(readFileSync(policyUrl, 'utf8'));
+  const policy = JSON.parse(reviewedPreB2PolicyBytes.toString('utf8'));
   return { gate, policy };
 }
+
+test('current verified policy retains installed B2 scheduler and migration authority', async () => {
+  const { gate } = await loadGateAndPolicy();
+  const bytes = readFileSync(policyUrl);
+  const current = JSON.parse(bytes.toString('utf8'));
+  gate.validatePolicy(current);
+  assert.equal(current.baseline.state, 'verified');
+  assert.ok(current.baseline.latest_migration >= '20261108061946_web_control_centers_b2_scheduled_publishing');
+  assert.equal(current.supabase.managed_functions.filter(name => name === 'process-scheduled-publications').length, 1);
+  assert.equal(current.baseline.prior_release.kind, 'post-release');
+  assert.match(current.baseline.prior_release.manifest_sha256, /^[a-f0-9]{64}$/);
+  assert.match(current.baseline.prior_release.postcheck_evidence_sha256, /^[a-f0-9]{64}$/);
+  assert.equal(gate.verifyPolicyDigest({ policyBytes: bytes, expectedSha256: gate.sha256Hex(bytes) }), gate.sha256Hex(bytes));
+});
 
 const FINANCE_OFF_POLICY = Object.freeze({
   platform_fee_bps: 0,
@@ -5279,6 +5302,56 @@ function manifestInput(policy, overrides = {}) {
   return result;
 }
 
+test('installed B2 ordinary HIGH manifest binds the reviewed Git runtime closure and exact eight Edge dependents', async () => {
+  const { gate } = await loadGateAndPolicy();
+  const { buildPrivateRuntimeClosureFromExactBytes, privateRuntimeClosureMemberPaths } = await import('../scripts/nelyon-private-runtime-closure.mjs');
+  const source = '0e14535d68ebc3042698a6382d71d26fbfaf38ca';
+  const git = args => execFileSync('git', ['--no-replace-objects', ...args],
+    { cwd: new URL('..', import.meta.url), maxBuffer: 16 * 1024 * 1024 });
+  const committed = (sha, path) => git(['show', sha + ':' + path]);
+  const policy = JSON.parse(committed(source, '.github/nelyon-production-release-policy.json').toString('utf8'));
+  const runtimeClosure = buildPrivateRuntimeClosureFromExactBytes({ files: privateRuntimeClosureMemberPaths()
+    .map(path => ({ path, bytes: committed(source, path) })) });
+  const paths = git(['ls-tree', '-r', '--name-only', source, 'supabase/functions']).toString('utf8').trim().split('\n');
+  const graph = gate.buildFunctionGraph(Object.fromEntries(paths.map(path => [path, committed(source, path).toString('utf8')])));
+  const configBefore = gate.parseFunctionConfig(committed(policy.baseline.sha, 'supabase/config.toml').toString('utf8'));
+  const configAfter = gate.parseFunctionConfig(committed(source, 'supabase/config.toml').toString('utf8'));
+  const changes = [{ status: 'M', path: 'supabase/functions/_shared/r2.ts', fileType: 'file' }];
+  const affectedFunctions = gate.resolveAffectedFunctions({ changes, graph, managedFunctions: policy.supabase.managed_functions,
+    forbiddenFunctions: policy.supabase.forbidden_functions, configBefore, configAfter });
+  assert.deepEqual([...affectedFunctions].sort(), ['ai-handoff', 'cleanup-stale-media-uploads', 'content-safety-scan',
+    'create-media-upload', 'finalize-media-upload', 'get-media-url', 'process-scheduled-publications', 'video-semantic-index']);
+  const compiler = {
+    path: 'scripts/nelyon-production-release.mjs',
+    sha256: runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-release.mjs').sha256,
+    snapshot_adapter_path: 'scripts/nelyon-production-snapshot-adapter.mjs',
+    snapshot_adapter_sha256: runtimeClosure.files.find(item => item.path === 'scripts/nelyon-production-snapshot-adapter.mjs').sha256,
+  };
+  const input = manifestInput(policy, {
+    request: request({ approvedSha: source, mainSha: source }),
+    gitState: { baselineSha: policy.baseline.sha, approvedSha: source, originMainSha: source, changes },
+    classified: gate.classifyChangedPaths(changes), affectedFunctions,
+    functionContracts: gate.buildFunctionContracts({ affectedFunctions, graph, configBefore, configAfter, changes }),
+    reproducibility: gate.analyzeFunctionReproducibility({ affectedFunctions, graph }),
+    risk: gate.classifyRisk({ affectedFunctions, changedPaths: changes.map(item => item.path), configBefore, configAfter }),
+    compiler, runtimeClosure,
+  });
+  const manifest = gate.buildManifest(input);
+  assert.equal(manifest.result, 'PLAN READY');
+  assert.equal(manifest.risk.level, 'HIGH');
+  assert.equal(gate.isGenericHighEdgeRelease(manifest, false), true);
+  assert.equal(manifest.resources.migrations.length, 0);
+  assert.deepEqual(manifest.runtime_closure, runtimeClosure);
+  assertDenied(() => gate.buildManifest({ ...input, runtimeClosure: undefined }), 'INVALID_COMPILER_IDENTITY');
+  assertDenied(() => gate.buildManifest({ ...input, runtimeClosure: { ...runtimeClosure, closure_sha256: '0'.repeat(64) } }), 'INVALID_COMPILER_IDENTITY');
+  assertDenied(() => gate.buildManifest({ ...input, compiler: { ...compiler, sha256: '0'.repeat(64) } }), 'INVALID_COMPILER_IDENTITY');
+  const finalPlan = gate.buildManifest({ ...input, gitState: { ...input.gitState, changes: [] },
+    classified: gate.classifyChangedPaths([]), affectedFunctions: [], functionContracts: [] });
+  assert.equal(finalPlan.result, 'NO PRODUCTIVE CHANGES');
+  assert.deepEqual(finalPlan.runtime_closure, runtimeClosure);
+  assert.equal(gate.isGenericHighEdgeRelease(finalPlan, false), true);
+});
+
 test('release confirmation class must match the computed manifest risk', async () => {
   const { gate, policy: loadedPolicy } = await loadGateAndPolicy();
   const policy = asVerifiedCutoverPolicy(loadedPolicy);
@@ -6801,9 +6874,9 @@ function baselineSnapshot(policy, overrides = {}) {
   };
 }
 
-async function v2BaselineFixture() {
+async function v2BaselineFixture(sourceSha = 'a'.repeat(40)) {
   const { gate, policy } = await loadGateAndPolicy();
-  const sourceSha = 'a'.repeat(40), sourceTreeSha = 'b'.repeat(40);
+  const sourceTreeSha = 'b'.repeat(40);
   const before = baselineSnapshot(policy);
   before.finance.schema_sha256 = '4'.repeat(64);
   before.finance.reconciliation = Object.fromEntries(['account_balance_ledger_mismatch', 'completed_credit_account_mismatch',
@@ -7095,6 +7168,57 @@ test('V2 corrected runtime binds the exact baseline successor without changing p
     error => error.code === 'INVALID_V2_FINAL_PLAN');
 });
 
+test('V2 baseline-only repair retains the pinned historical postcheck and verifies the newest protected successor', async () => {
+  const original = 'e84a10c6502e4b02a599bc70735a2174ac3f2662';
+  const postcheckRuntimeAnchorSha = '7e8ab28aed1f619f3791f3a9aa3b18efed5859e2';
+  const runtimeAnchorSha = 'c'.repeat(40);
+  const fixture = await v2BaselineFixture(original);
+  const postcheck = structuredClone(fixture.postcheck);
+  postcheck.plan.baseline.origin_main_sha = postcheckRuntimeAnchorSha;
+  const postcheckReceiptSha256 = fixture.gate.sha256Hex(fixture.gate.canonicalJson(postcheck));
+  const snapshot = structuredClone(fixture.snapshot);
+  snapshot.prior_release.postcheck_evidence_sha256 = postcheckReceiptSha256;
+  const originalProposal = fixture.gate.proposeV2VerifiedBaseline({ ...fixture, postcheck,
+    postcheckReceiptSha256, snapshot, runtimeAnchorSha: postcheckRuntimeAnchorSha });
+  const corrected = { ...fixture, postcheck, postcheckReceiptSha256, snapshot,
+    runtimeAnchorSha, postcheckRuntimeAnchorSha };
+  const proposal = fixture.gate.proposeV2VerifiedBaseline(corrected);
+  assert.equal(proposal.digest, originalProposal.digest);
+  assert.equal(proposal.policy.baseline.sha, original);
+  const commit = { sha: 'd'.repeat(40), treeSha: 'e'.repeat(40), parentSha: runtimeAnchorSha,
+    changedPaths: ['.github/nelyon-production-release-policy.json'], protectedBranch: 'main',
+    source: 'owner-control-plane', verified: true };
+  const successor = { ...corrected, commit, currentBaseline: proposal.policy.baseline,
+    successorPolicyBytes: proposal.bytes };
+  const receipt = fixture.gate.verifyV2BaselineSuccessor(successor);
+  assert.equal(receipt.runtimeAnchorSha, runtimeAnchorSha);
+  assert.equal(receipt.postcheckReceiptSha256, postcheckReceiptSha256);
+  assert.equal(receipt.approvedSha, original);
+  const plan = structuredClone(postcheck.plan);
+  plan.identity.approved_sha = commit.sha;
+  plan.baseline.origin_main_sha = commit.sha;
+  assert.equal(fixture.gate.verifyV2FinalPlan({ material: fixture.material, postcheckReceiptSha256,
+    baselineReceipt: receipt, plan, policySha256: proposal.digest, currentSha: commit.sha,
+    currentTreeSha: commit.treeSha, runtimeAnchorSha }).result, 'FINAL_PLAN_VERIFIED');
+  for (const patch of [
+    { postcheckRuntimeAnchorSha: undefined },
+    { postcheckRuntimeAnchorSha: 'f'.repeat(40) },
+    { runtimeAnchorSha: postcheckRuntimeAnchorSha },
+    { runtimeAnchorSha: undefined },
+    { commit: { ...commit, parentSha: postcheckRuntimeAnchorSha } },
+  ]) assert.throws(() => fixture.gate.verifyV2BaselineSuccessor({ ...successor, ...patch }),
+    error => error.code === 'INVALID_V2_BASELINE');
+  const divergent = structuredClone(postcheck);
+  const arbitraryHistoricalAnchor = 'f'.repeat(40);
+  divergent.plan.baseline.origin_main_sha = arbitraryHistoricalAnchor;
+  const divergentReceipt = fixture.gate.sha256Hex(fixture.gate.canonicalJson(divergent));
+  const divergentSnapshot = structuredClone(snapshot);
+  divergentSnapshot.prior_release.postcheck_evidence_sha256 = divergentReceipt;
+  assert.throws(() => fixture.gate.proposeV2VerifiedBaseline({ ...corrected, postcheck: divergent,
+    postcheckReceiptSha256: divergentReceipt, snapshot: divergentSnapshot,
+    postcheckRuntimeAnchorSha: arbitraryHistoricalAnchor }), error => error.code === 'INVALID_V2_BASELINE');
+});
+
 test('candidate to verified requires exact migrations functions config finance cron and health evidence', async () => {
   const loaded = await loadGateAndPolicy();
   const { gate } = loaded;
@@ -7288,7 +7412,7 @@ test('environment policy digest must match exact reviewed policy bytes', async (
   const loaded = await loadGateAndPolicy();
   const { gate } = loaded;
   const policy = asCandidatePolicy(loaded.policy);
-  const exactPolicyBytes = readFileSync(policyUrl);
+  const exactPolicyBytes = Buffer.from(reviewedPreB2PolicyBytes);
   const exactDigest = gate.sha256Hex(exactPolicyBytes);
   const evidence = gate.buildBaselineEvidence(baselineSnapshot(policy, { reviewed_policy_sha256: exactDigest }));
   assert.equal(gate.verifyBaselineEvidence({
@@ -7827,6 +7951,13 @@ test('canonical workflow uses automatic Environment authorization without approv
   assert.doesNotMatch(deploy, /NELYON-APPROVE/);
 });
 
+function exactWorkflowStep(job, name) {
+  const start = job.indexOf('      - name: ' + name + '\n');
+  assert.notEqual(start, -1, 'missing ' + name);
+  const next = job.indexOf('\n      - name: ', start + 1);
+  return job.slice(start, next === -1 ? job.length : next);
+}
+
 test('protected gate consumes persistent OFF declaration without screenshot artifacts', () => {
   const text = workflowText();
   const plan = workflowJob(text, 'plan', 'private-authority-check');
@@ -7836,7 +7967,15 @@ test('protected gate consumes persistent OFF declaration without screenshot arti
   assert.match(gateProofStep, /--auto-deploy-expected "\$SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED"/);
   const releaseGateStep = deploy.slice(deploy.indexOf('name: Verify release gate'), deploy.indexOf('name: Set up pinned Supabase CLI'));
   assert.match(releaseGateStep, /--auto-deploy-expected "\$SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED"/);
-  assert.equal((deploy.match(/--auto-deploy-expected "\$SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED"/g) ?? []).length, 7);
+  const ordinaryGates = [
+    'Verify ordinary Edge read-only gate proof',
+    'Verify ordinary Edge protected release gate',
+  ].map(name => exactWorkflowStep(deploy, name));
+  const offDeclaration = /--auto-deploy-expected "\$SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED"/g;
+  for (const gate of ordinaryGates) assert.equal((gate.match(offDeclaration) ?? []).length, 1);
+  const inheritedGateSteps = ordinaryGates.reduce((text, gate) => text.replace(gate, ''), deploy);
+  assert.equal((inheritedGateSteps.match(offDeclaration) ?? []).length, 7);
+  assert.equal((deploy.match(offDeclaration) ?? []).length, 9);
   assert.doesNotMatch(plan, /NELYON_AUTO_DEPLOY_OFF_EVIDENCE_B64|auto-deploy-evidence\.json|base64 --decode/);
   assert.doesNotMatch(deploy, /NELYON_AUTO_DEPLOY_OFF_EVIDENCE_B64|auto-deploy-evidence\.json|base64 --decode|auto_deploy_max_age_seconds/);
 });
@@ -7875,8 +8014,32 @@ test('workflow routes postcheck_recovery through exact source artifacts and no m
   }
 });
 
-test('release path revalidates before secrets and before every mutation', () => {
-  const deploy = workflowJob(workflowText(), 'deploy');
+test('release paths revalidate before secrets and before every mutation', () => {
+  const job = workflowJob(workflowText(), 'deploy');
+  const ordinaryNames = [
+    'Revalidate ordinary Edge manifest after authorization',
+    'Verify ordinary Edge read-only gate proof',
+    'Verify ordinary Edge protected release gate',
+    'Capture and verify ordinary Edge pre-snapshot and zero pending migrations',
+    'Deploy exact ordinary Edge manifest with provider readback',
+    'Verify ordinary Edge production postcheck',
+  ];
+  const ordinary = ordinaryNames.map(name => exactWorkflowStep(job, name));
+  for (let index = 1; index < ordinary.length; index++) assert.ok(job.indexOf(ordinary[index]) > job.indexOf(ordinary[index - 1]));
+  const [ordinaryRevalidate, ordinaryProof, ordinaryGate, ordinaryPre, ordinaryDeploy, ordinaryPost] = ordinary;
+  assert.match(ordinaryRevalidate, /generic_edge_release == 'true'[\s\S]*revalidate/);
+  assert.match(ordinaryProof, /mode == 'gate_proof'[\s\S]*verify-gate/);
+  assert.doesNotMatch(ordinaryRevalidate + ordinaryProof, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|executeProtectedGenericEdgeStage/);
+  assert.match(ordinaryGate, /mode == 'release' && steps\.generic_revalidation\.outcome == 'success'/);
+  assert.match(ordinaryGate, /SUPABASE_ACCESS_TOKEN:[\s\S]*verify-gate/);
+  assert.doesNotMatch(ordinaryGate, /executeProtectedGenericEdgeStage|api\.supabase\.com|curl|supabase functions deploy/);
+  assert.match(ordinaryPre, /mode == 'release' && steps\.generic_gate\.outcome == 'success'/);
+  assert.match(ordinaryPre, /executeProtectedGenericEdgeStage\(\{ stage: 'pre'/);
+  assert.match(ordinaryDeploy, /mode == 'release' && steps\.generic_pre\.outcome == 'success'/);
+  assert.match(ordinaryDeploy, /git fetch --no-tags origin main[\s\S]*executeProtectedGenericEdgeStage\(\{ stage: 'functions'/);
+  assert.match(ordinaryPost, /mode == 'release' && steps\.generic_pre\.outcome == 'success'/);
+  assert.match(ordinaryPost, /executeProtectedGenericEdgeStage\(\{ stage: 'post'/);
+  const deploy = ordinary.reduce((text, step) => text.replace(step, ''), job);
   const revalidate = deploy.indexOf(' revalidate ');
   const verifyGate = deploy.indexOf(' verify-gate ');
   const secretReference = deploy.indexOf('secrets.SUPABASE_ACCESS_TOKEN');

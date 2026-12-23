@@ -151,7 +151,10 @@ jobs:
                 && "$ancestor" == bb4058d0188f7f114ca2633791018ebb3f5ab1b7 ]] && return 0
               [[ "$INPUT_APPROVED_SHA" == e84a10c6502e4b02a599bc70735a2174ac3f2662 \
                 && "$predecessor" == 609012d130fbe5919eb56bf66750f1cbff97cfeb \
-                && "$ancestor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7 ]]
+                && "$ancestor" == c43ff57cc2bf4721e362acc2aebe88e8f22cd4f7 ]] && return 0
+              [[ "$INPUT_APPROVED_SHA" == e84a10c6502e4b02a599bc70735a2174ac3f2662 \
+                && "$predecessor" == 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 \
+                && "$ancestor" == 609012d130fbe5919eb56bf66750f1cbff97cfeb ]]
             }
             parent="$(git show -s --format=%P "$GITHUB_SHA")"
             [[ "$parent" =~ ^[0-9a-f]{40}$ ]]
@@ -161,8 +164,10 @@ jobs:
                 is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_migrations|release_v2_functions)
                 [[ "$parent" != 609012d130fbe5919eb56bf66750f1cbff97cfeb ]]
+                [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_postcheck)
+                [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_baseline|release_v2_final_plan)
                 if [[ "$(git diff --name-only "$parent" "$GITHUB_SHA")" == .github/nelyon-production-release-policy.json ]]; then
@@ -396,9 +401,30 @@ jobs:
                             decision: 'approve', bytes: Buffer.from(seventhEvidence, 'base64'),
                             dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID,
                             publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
-                          runtime = await control.recordRuntimePostcheckRpcRepair(originalApproval, firstApproval, secondApproval,
-                            thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, attested, evidence,
-                            corrected.functionAdoptionSha256);
+                          if (corrected.eighthCorrectedMaterial) {
+                            const eighth = await control.readRuntimePostcheckRpcRepairReference(originalApproval);
+                            const eighthMaterial = corrected.eighthCorrectedMaterial;
+                            if (!eighth || eighth.reviewedSourceSha !== eighthMaterial.scope.reviewedSourceSha
+                              || eighth.reviewedSourceTreeSha !== eighthMaterial.scope.reviewedSourceTreeSha
+                              || eighth.runtimeClosureSha256 !== eighthMaterial.scope.runtimeClosureSha256
+                              || eighth.materialSha256 !== eighthMaterial.sha256
+                              || eighth.functionAdoptionSha256 !== corrected.functionAdoptionSha256
+                              || eighth.approvalReference.environmentId !== reference.environmentId
+                              || typeof eighth.approvalReference.evidence !== 'string') throw new Error('B2 eighth runtime differs');
+                            const { evidence: eighthEvidence, ...eighthReview } = eighth.approvalReference;
+                            const eighthApproval = authenticateArchivedB2PersistentOwnerDecision({
+                              materialInput: scopeInput(eighthMaterial.scope), ...eighthReview,
+                              decision: 'approve', bytes: Buffer.from(eighthEvidence, 'base64'),
+                              dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID,
+                              publicKeyDerBase64: env.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY });
+                            runtime = await control.recordRuntimeBaselineProviderRepair(originalApproval, firstApproval, secondApproval,
+                              thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, eighthApproval, attested,
+                              evidence, corrected.functionAdoptionSha256);
+                          } else {
+                            runtime = await control.recordRuntimePostcheckRpcRepair(originalApproval, firstApproval, secondApproval,
+                              thirdApproval, fourthApproval, fifthApproval, sixthApproval, seventhApproval, attested, evidence,
+                              corrected.functionAdoptionSha256);
+                          }
                         } else {
                           runtime = await control.recordRuntimeProviderArchiveProof(originalApproval, firstApproval, secondApproval,
                             thirdApproval, fourthApproval, fifthApproval, sixthApproval, attested, evidence, corrected.functionAdoptionSha256);
@@ -1264,6 +1290,7 @@ jobs:
       artifact_name: ${{ steps.expose.outputs.artifact_name }}
       recovery_release_artifact_name: ${{ steps.expose.outputs.recovery_release_artifact_name }}
       recovery_gate_artifact_name: ${{ steps.expose.outputs.recovery_gate_artifact_name }}
+      generic_edge_release: ${{ steps.expose.outputs.generic_edge_release }}
       admin_enabled: ${{ steps.expose.outputs.admin_enabled }}
       admin_digest: ${{ steps.expose.outputs.admin_digest }}
       admin_artifact_name: ${{ steps.expose.outputs.admin_artifact_name }}
@@ -1490,6 +1517,7 @@ jobs:
           set -euo pipefail
           node --input-type=module <<'NODE'
           import { appendFileSync, readFileSync } from 'node:fs';
+          import { isGenericHighEdgeRelease } from './scripts/nelyon-production-release.mjs';
           const manifest = JSON.parse(readFileSync('release-artifact/bundle/manifest.json', 'utf8'));
           const admin = JSON.parse(readFileSync('admin-release-artifact/admin-web-manifest.json', 'utf8'));
           const policy = JSON.parse(readFileSync('.github/nelyon-production-release-policy.json', 'utf8'));
@@ -1504,6 +1532,7 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `blocked=${manifest.result === 'DENY'}\n`);
           appendFileSync(process.env.GITHUB_OUTPUT, `compiler_sha256=${manifest.compiler.sha256}\n`);
           appendFileSync(process.env.GITHUB_OUTPUT, `artifact_name=nelyon-release-${process.env.RUN_ID}-${process.env.RUN_ATTEMPT}\n`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `generic_edge_release=${isGenericHighEdgeRelease(manifest, admin.enabled)}\n`);
           appendFileSync(process.env.GITHUB_OUTPUT, `admin_enabled=${admin.enabled}\n`);
           appendFileSync(process.env.GITHUB_OUTPUT, `admin_digest=${readFileSync('admin-release-artifact/admin-web-manifest.sha256', 'utf8').trim()}\n`);
           appendFileSync(process.env.GITHUB_OUTPUT, `admin_artifact_name=nelyon-admin-plan-${process.env.RUN_ID}-${process.env.RUN_ATTEMPT}\n`);
@@ -1821,7 +1850,8 @@ jobs:
         if: >-
           needs.plan.outputs.b2_recovery_pending != 'true' &&
           needs.plan.outputs.mode != 'admin_recovery' &&
-          needs.plan.outputs.mode != 'postcheck_recovery'
+          needs.plan.outputs.mode != 'postcheck_recovery' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env: &current_private_authority_env
           NELYON_PRIVATE_AUTHORITY_PROVIDER: ${{ vars.NELYON_PRIVATE_AUTHORITY_PROVIDER }}
           NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
@@ -2021,7 +2051,8 @@ jobs:
           (needs.plan.outputs.mode != 'postcheck_recovery' ||
            needs.plan.outputs.b2_recovery_pending == 'true') &&
           (needs.plan.outputs.mode != 'admin_recovery' ||
-           needs.plan.outputs.admin_recovery_b2_required == 'true')
+           needs.plan.outputs.admin_recovery_b2_required == 'true') &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env:
           EXPECTED_PRIVATE_AUTHORITY_RECEIPT: ${{ needs.private-authority-check.outputs.receipt }}
         run: |
@@ -2042,7 +2073,8 @@ jobs:
       - name: Resolve protected private authority before revalidation
         id: b2_revalidation_authority
         if: >-
-          needs.plan.outputs.mode == 'gate_proof'
+          needs.plan.outputs.mode == 'gate_proof' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_authority_env
         run: |
           set -euo pipefail
@@ -2054,7 +2086,7 @@ jobs:
 
       - name: Clean private authority scratch after revalidation
         id: b2_revalidation_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'gate_proof'
+        if: always() && needs.plan.outputs.mode == 'gate_proof' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - &b2_diagnostic_step_9
@@ -2065,7 +2097,7 @@ jobs:
       - &b2_diagnostic_step_26
         name: Preflight protected release manifest without Supabase access
         id: b2_release_preflight
-        if: needs.plan.outputs.mode == 'release'
+        if: needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         env: &current_private_preflight_env
           NELYON_PRIVATE_AUTHORITY_PROVIDER: ${{ vars.NELYON_PRIVATE_AUTHORITY_PROVIDER }}
           NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
@@ -2088,7 +2120,7 @@ jobs:
       - &b2_diagnostic_step_27
         name: Clean private authority scratch after protected release preflight
         id: b2_release_preflight_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - &b2_diagnostic_step_12
@@ -2139,7 +2171,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'gate_proof' &&
           steps.b2_revalidation_authority.outcome == 'success' &&
-          steps.b2_revalidation_authority_cleanup.outcome == 'success'
+          steps.b2_revalidation_authority_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/revalidation-receipt.json"
@@ -2164,7 +2197,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.b2_release_preflight.outcome == 'success' &&
-          steps.b2_release_preflight_cleanup.outcome == 'success'
+          steps.b2_release_preflight_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/release-preflight-receipt.json"
@@ -2237,6 +2271,38 @@ jobs:
             --manifest admin-release-artifact/admin-web-manifest.json \
             --digest admin-release-artifact/admin-web-manifest.sha256
 
+      - name: Revalidate ordinary Edge manifest after authorization
+        id: generic_revalidation
+        if: needs.plan.outputs.generic_edge_release == 'true' && (needs.plan.outputs.mode == 'gate_proof' || needs.plan.outputs.mode == 'release')
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          node "$NELYON_HELPER" revalidate --policy "$NELYON_POLICY" --request release-artifact/request.json --bundle release-artifact/bundle \
+            --compiler-sha256 "${{ needs.plan.outputs.compiler_sha256 }}" --remote-evidence release-artifact/remote-evidence.json \
+            --output gate-evidence/revalidation.json
+
+      - name: Verify ordinary Edge read-only gate proof
+        if: needs.plan.outputs.generic_edge_release == 'true' && needs.plan.outputs.mode == 'gate_proof' && steps.generic_revalidation.outcome == 'success'
+        run: |
+          set -euo pipefail
+          node "$NELYON_HELPER" verify-gate --policy "$NELYON_POLICY" --policy-sha256 "$NELYON_RELEASE_POLICY_SHA256" \
+            --request release-artifact/request.json --bundle release-artifact/bundle --compiler-sha256 "${{ needs.plan.outputs.compiler_sha256 }}" \
+            --environment gate-evidence/environment.json --branch-policies gate-evidence/branches.json --approvals gate-evidence/approvals.json \
+            --auto-deploy-expected "$SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED" --runs gate-evidence/runs.json --output gate-evidence/gate-proof.json
+          echo "GATE PROOF SUCCESS" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify ordinary Edge protected release gate
+        id: generic_gate
+        if: needs.plan.outputs.generic_edge_release == 'true' && needs.plan.outputs.mode == 'release' && steps.generic_revalidation.outcome == 'success'
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          node "$NELYON_HELPER" verify-gate --policy "$NELYON_POLICY" --policy-sha256 "$NELYON_RELEASE_POLICY_SHA256" \
+            --request release-artifact/request.json --bundle release-artifact/bundle --compiler-sha256 "${{ needs.plan.outputs.compiler_sha256 }}" \
+            --environment gate-evidence/environment.json --branch-policies gate-evidence/branches.json --approvals gate-evidence/approvals.json \
+            --auto-deploy-expected "$SUPABASE_GITHUB_AUTO_DEPLOY_EXPECTED" --runs gate-evidence/runs.json --output gate-evidence/gate-proof.json
+
       - name: Verify independent private runtime closure before gate proof
         if: needs.plan.outputs.mode == 'gate_proof'
         env:
@@ -2245,7 +2311,7 @@ jobs:
 
       - name: Resolve protected private authority for gate proof
         id: b2_gate_proof_authority
-        if: needs.plan.outputs.mode == 'gate_proof'
+        if: needs.plan.outputs.mode == 'gate_proof' && needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_authority_env
         run: |
           set -euo pipefail
@@ -2260,14 +2326,15 @@ jobs:
 
       - name: Clean private authority scratch after gate proof
         id: b2_gate_proof_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'gate_proof'
+        if: always() && needs.plan.outputs.mode == 'gate_proof' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Verify gate proof without deployment secrets
         if: >-
           needs.plan.outputs.mode == 'gate_proof' &&
           steps.b2_gate_proof_authority.outcome == 'success' &&
-          steps.b2_gate_proof_authority_cleanup.outcome == 'success'
+          steps.b2_gate_proof_authority_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/gate-proof-receipt.json"
@@ -2349,7 +2416,7 @@ jobs:
       - &b2_diagnostic_step_29
         name: Authorize protected read-only inventory refresh
         id: b2_release_refresh_authorization
-        if: needs.plan.outputs.mode == 'release' && steps.b2_release_preflight_receipt.outcome == 'success'
+        if: needs.plan.outputs.mode == 'release' && steps.b2_release_preflight_receipt.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_preflight_env
         run: |
           set -euo pipefail
@@ -2365,7 +2432,7 @@ jobs:
       - &b2_diagnostic_step_30
         name: Clean private authority scratch after read-only refresh authorization
         id: b2_release_refresh_authorization_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - &b2_diagnostic_step_31
@@ -2374,7 +2441,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.b2_release_refresh_authorization.outcome == 'success' &&
-          steps.b2_release_refresh_authorization_cleanup.outcome == 'success'
+          steps.b2_release_refresh_authorization_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/release-refresh-authorization-verification.json"
@@ -2387,7 +2455,7 @@ jobs:
       - &b2_diagnostic_step_10
         name: Revalidate protected release manifest after authorization
         id: b2_release_revalidation
-        if: needs.plan.outputs.mode == 'release' && steps.b2_release_refresh_authorization_receipt.outcome == 'success'
+        if: needs.plan.outputs.mode == 'release' && steps.b2_release_refresh_authorization_receipt.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         env: &current_private_release_env
           NELYON_PRIVATE_AUTHORITY_PROVIDER: ${{ vars.NELYON_PRIVATE_AUTHORITY_PROVIDER }}
           NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
@@ -2412,7 +2480,7 @@ jobs:
       - &b2_diagnostic_step_11
         name: Clean private authority scratch after protected release revalidation
         id: b2_release_revalidation_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - &b2_diagnostic_step_13
@@ -2421,7 +2489,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.b2_release_revalidation.outcome == 'success' &&
-          steps.b2_release_revalidation_cleanup.outcome == 'success'
+          steps.b2_release_revalidation_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/release-revalidation-receipt.json"
@@ -2430,7 +2499,7 @@ jobs:
       - &b2_diagnostic_step_16
         name: Resolve protected private authority for release gate
         id: b2_release_gate_authority
-        if: needs.plan.outputs.mode == 'release' && steps.b2_release_revalidation_receipt.outcome == 'success'
+        if: needs.plan.outputs.mode == 'release' && steps.b2_release_revalidation_receipt.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         env:
           NELYON_PRIVATE_AUTHORITY_PROVIDER: ${{ vars.NELYON_PRIVATE_AUTHORITY_PROVIDER }}
           NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
@@ -2457,17 +2526,18 @@ jobs:
       - &b2_diagnostic_step_17
         name: Clean private authority scratch after release gate
         id: b2_release_gate_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - &b2_diagnostic_step_18
         name: Verify release gate and required Environment secrets
         id: b2_release_gate_acceptance
         if: >-
-          (needs.plan.outputs.mode == 'release' &&
+          ((needs.plan.outputs.mode == 'release' &&
            steps.b2_release_gate_authority.outcome == 'success' &&
            steps.b2_release_gate_authority_cleanup.outcome == 'success') ||
-          (needs.plan.outputs.mode == 'admin_recovery' && needs.plan.outputs.admin_recovery_b2_required != 'true')
+          (needs.plan.outputs.mode == 'admin_recovery' && needs.plan.outputs.admin_recovery_b2_required != 'true')) &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: |
@@ -3222,6 +3292,68 @@ jobs:
         with:
           version: '2.120.0'
 
+      - name: Capture and verify ordinary Edge pre-snapshot and zero pending migrations
+        id: generic_pre
+        if: needs.plan.outputs.generic_edge_release == 'true' && needs.plan.outputs.mode == 'release' && steps.generic_gate.outcome == 'success'
+        env: &generic_edge_snapshot_env
+          NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256: ${{ vars.NELYON_PRIVATE_AUTHORITY_RUNTIME_CLOSURE_SHA256 }}
+          NELYON_RELEASE_POLICY_SHA256: ${{ vars.NELYON_RELEASE_POLICY_SHA256 }}
+          NELYON_APPROVED_SHA: ${{ needs.plan.outputs.approved_sha }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_BUCKET: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_BUCKET }}
+          NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_ACCESS_KEY_ID }}
+          NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY: ${{ secrets.NELYON_PRIVATE_AUTHORITY_R2_SECRET_ACCESS_KEY }}
+          NELYON_RELEASE_JOURNAL_GENESIS_SHA256: ${{ vars.NELYON_RELEASE_JOURNAL_GENESIS_SHA256 }}
+          NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN: ${{ secrets.NELYON_RELEASE_JOURNAL_LOCK_READ_TOKEN }}
+          NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY: ${{ vars.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY }}
+          NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
+          NELYON_RELEASE_DISPATCHER_ID: ${{ vars.NELYON_RELEASE_DISPATCHER_ID }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          NELYON_SUPABASE_CLI_SHA256: ${{ vars.NELYON_SUPABASE_CLI_SHA256 }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { executeProtectedGenericEdgeStage, readGenericEdgeDiagnostic } from './scripts/nelyon-private-authority-cli.mjs';
+          try { await executeProtectedGenericEdgeStage({ stage: 'pre', repositoryRoot: process.cwd() }); }
+          catch (error) {
+            console.error('GENERIC_EDGE_PRE_BLOCKED', JSON.stringify(readGenericEdgeDiagnostic(error) ?? { boundary: 'UNAVAILABLE' }));
+            process.exitCode = 2;
+          }
+          NODE
+
+      - name: Deploy exact ordinary Edge manifest with provider readback
+        id: generic_functions
+        if: needs.plan.outputs.generic_edge_release == 'true' && needs.plan.outputs.mode == 'release' && steps.generic_pre.outcome == 'success'
+        env: *generic_edge_snapshot_env
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          export NELYON_SUPABASE_CLI_SHIM="$(command -v supabase)"
+          node --input-type=module <<'NODE'
+          import { executeProtectedGenericEdgeStage, readGenericEdgeDiagnostic } from './scripts/nelyon-private-authority-cli.mjs';
+          try { await executeProtectedGenericEdgeStage({ stage: 'functions', repositoryRoot: process.cwd() }); }
+          catch (error) {
+            console.error('GENERIC_EDGE_FUNCTIONS_BLOCKED', JSON.stringify(readGenericEdgeDiagnostic(error) ?? { boundary: 'UNAVAILABLE' }));
+            process.exitCode = 2;
+          }
+          NODE
+
+      - name: Verify ordinary Edge production postcheck
+        id: generic_postcheck
+        if: always() && needs.plan.outputs.generic_edge_release == 'true' && needs.plan.outputs.mode == 'release' && steps.generic_pre.outcome == 'success'
+        env: *generic_edge_snapshot_env
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { executeProtectedGenericEdgeStage, readGenericEdgeDiagnostic } from './scripts/nelyon-private-authority-cli.mjs';
+          try { await executeProtectedGenericEdgeStage({ stage: 'post', repositoryRoot: process.cwd() }); }
+          catch (error) {
+            console.error('GENERIC_EDGE_POSTCHECK_BLOCKED', JSON.stringify(readGenericEdgeDiagnostic(error) ?? { boundary: 'UNAVAILABLE' }));
+            process.exitCode = 2;
+          }
+          NODE
+          echo "SUPABASE POSTCHECK SUCCESS" >> "$GITHUB_STEP_SUMMARY"
+
       - &b2_diagnostic_step_19
         name: Verify independent private runtime closure before pre-snapshot
         if: needs.plan.outputs.mode == 'release'
@@ -3235,7 +3367,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.b2_release_gate_acceptance.outcome == 'success' &&
-          steps.b2_release_revalidation_receipt.outcome == 'success'
+          steps.b2_release_revalidation_receipt.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env: &current_private_authority_supabase_env
           NELYON_PRIVATE_AUTHORITY_PROVIDER: ${{ vars.NELYON_PRIVATE_AUTHORITY_PROVIDER }}
           NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID: ${{ vars.NELYON_PRIVATE_AUTHORITY_R2_ACCOUNT_ID }}
@@ -3258,7 +3391,7 @@ jobs:
       - &b2_diagnostic_step_21
         name: Clean private authority scratch after pre-snapshot
         id: b2_pre_snapshot_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Capture immutable read-only production pre-snapshot
@@ -3266,7 +3399,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.b2_pre_snapshot_authority.outcome == 'success' &&
-          steps.b2_pre_snapshot_authority_cleanup.outcome == 'success'
+          steps.b2_pre_snapshot_authority_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           node --input-type=commonjs <<'NODE'
@@ -3288,7 +3422,7 @@ jobs:
       - &b2_diagnostic_step_23
         name: Resolve protected private authority and verify pre-snapshot
         id: b2_verify_pre_snapshot_authority
-        if: needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success'
+        if: needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_authority_supabase_env
         run: |
           set -euo pipefail
@@ -3302,7 +3436,7 @@ jobs:
       - &b2_diagnostic_step_24
         name: Clean private authority scratch after pre-snapshot verification
         id: b2_verify_pre_snapshot_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success'
+        if: always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Verify owner-reviewed production baseline before mutation
@@ -3310,7 +3444,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.b2_verify_pre_snapshot_authority.outcome == 'success' &&
-          steps.b2_verify_pre_snapshot_authority_cleanup.outcome == 'success'
+          steps.b2_verify_pre_snapshot_authority_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           node --input-type=commonjs <<'NODE'
@@ -3659,7 +3794,7 @@ jobs:
 
       - name: Resolve protected private authority for migration dry-run
         id: b2_migration_dry_run
-        if: needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success'
+        if: needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_release_env
         run: |
           set -euo pipefail
@@ -3674,7 +3809,7 @@ jobs:
 
       - name: Retain sanitized migration connection evidence before cleanup
         id: b2_migration_connection_evidence
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           for name in migration-dry-run.json migration-network-reconciliation-intent.json migration-network-reconciliation-result.json; do
@@ -3690,7 +3825,7 @@ jobs:
 
       - name: Clean private authority scratch after migration dry-run
         id: b2_migration_dry_run_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Verify exact remote migration dry-run before mutation
@@ -3699,7 +3834,8 @@ jobs:
           needs.plan.outputs.mode == 'release' &&
           steps.b2_migration_dry_run.outcome == 'success' &&
           steps.b2_migration_connection_evidence.outcome == 'success' &&
-          steps.b2_migration_dry_run_cleanup.outcome == 'success'
+          steps.b2_migration_dry_run_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/migration-dry-run-receipt.json"
@@ -3713,7 +3849,7 @@ jobs:
 
       - name: Resolve protected private authority before migrations
         id: b2_migration_authority
-        if: needs.plan.outputs.mode == 'release'
+        if: needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_release_env
         run: |
           set -euo pipefail
@@ -3725,7 +3861,7 @@ jobs:
 
       - name: Clean private authority scratch before migrations
         id: b2_migration_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: B2 protected migrations
@@ -3734,7 +3870,8 @@ jobs:
           needs.plan.outputs.mode == 'release' &&
           steps.migration_dry_run.outcome == 'success' &&
           steps.b2_migration_authority.outcome == 'success' &&
-          steps.b2_migration_authority_cleanup.outcome == 'success'
+          steps.b2_migration_authority_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_release_env
         run: |
           set -euo pipefail
@@ -3752,7 +3889,7 @@ jobs:
 
       - name: Clean private authority scratch after protected migrations
         id: apply_migrations_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Verify independent private runtime closure before function revalidation
@@ -3767,7 +3904,8 @@ jobs:
         if: >-
           needs.plan.outputs.mode == 'release' &&
           steps.apply_migrations.outcome == 'success' && steps.apply_migrations_cleanup.outcome == 'success' &&
-          steps.b2_function_revalidation_closure.outcome == 'success'
+          steps.b2_function_revalidation_closure.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_release_env
         run: |
           set -euo pipefail
@@ -3779,7 +3917,7 @@ jobs:
 
       - name: Clean private authority scratch after protected function revalidation
         id: b2_function_revalidation_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Accept protected release pre-function revalidation
@@ -3788,7 +3926,8 @@ jobs:
           needs.plan.outputs.mode == 'release' &&
           steps.apply_migrations.outcome == 'success' && steps.apply_migrations_cleanup.outcome == 'success' &&
           steps.b2_function_revalidation.outcome == 'success' &&
-          steps.b2_function_revalidation_cleanup.outcome == 'success'
+          steps.b2_function_revalidation_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/nelyon-private-authority-public/expected-receipt.json" "$RUNNER_TEMP/nelyon-private-authority-public/function-revalidation-receipt.json"
@@ -3801,7 +3940,8 @@ jobs:
           steps.apply_migrations.outcome == 'success' && steps.apply_migrations_cleanup.outcome == 'success' &&
           steps.b2_function_revalidation.outcome == 'success' &&
           steps.b2_function_revalidation_cleanup.outcome == 'success' &&
-          steps.b2_function_revalidation_receipt.outcome == 'success'
+          steps.b2_function_revalidation_receipt.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_release_env
         run: |
           set -euo pipefail
@@ -3817,12 +3957,12 @@ jobs:
 
       - name: Clean private authority scratch after protected functions
         id: deploy_functions_cleanup
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Retain public B2 mutation attempt proofs even after failure
         id: retain_b2_mutation_proofs
-        if: always() && needs.plan.outputs.mode == 'release'
+        if: always() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
@@ -3845,7 +3985,7 @@ jobs:
 
       - name: Resolve protected private authority and capture post-snapshot
         id: b2_post_snapshot_authority
-        if: always() && steps.b2_post_snapshot_closure.outcome == 'success' && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success'
+        if: always() && steps.b2_post_snapshot_closure.outcome == 'success' && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_authority_supabase_env
         run: |
           set -euo pipefail
@@ -3857,7 +3997,7 @@ jobs:
 
       - name: Clean private authority scratch after post-snapshot
         id: b2_post_snapshot_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success'
+        if: always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Capture immutable read-only production post-snapshot
@@ -3865,7 +4005,8 @@ jobs:
         if: >-
           always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' &&
           steps.b2_post_snapshot_authority.outcome == 'success' &&
-          steps.b2_post_snapshot_authority_cleanup.outcome == 'success'
+          steps.b2_post_snapshot_authority_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           node --input-type=commonjs <<'NODE'
@@ -3886,7 +4027,7 @@ jobs:
 
       - name: Resolve protected private authority and require postcheck
         id: b2_postcheck_authority
-        if: always() && steps.b2_postcheck_closure.outcome == 'success' && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && steps.post_snapshot.outcome == 'success'
+        if: always() && steps.b2_postcheck_closure.outcome == 'success' && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && steps.post_snapshot.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         env: *current_private_authority_supabase_env
         run: |
           set -euo pipefail
@@ -3901,7 +4042,7 @@ jobs:
 
       - name: Clean private authority scratch after postcheck
         id: b2_postcheck_authority_cleanup
-        if: always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && steps.post_snapshot.outcome == 'success'
+        if: always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && steps.post_snapshot.outcome == 'success' && needs.plan.outputs.generic_edge_release == 'false'
         run: node "$RUNNER_TEMP/nelyon-private-runtime-cleanup.cjs"
 
       - name: Require postcheck before release success
@@ -3909,7 +4050,8 @@ jobs:
         if: >-
           always() && needs.plan.outputs.mode == 'release' && steps.pre_snapshot.outcome == 'success' && steps.post_snapshot.outcome == 'success' &&
           steps.b2_postcheck_authority.outcome == 'success' &&
-          steps.b2_postcheck_authority_cleanup.outcome == 'success'
+          steps.b2_postcheck_authority_cleanup.outcome == 'success' &&
+          needs.plan.outputs.generic_edge_release == 'false'
         run: |
           set -euo pipefail
           node --input-type=commonjs <<'NODE'
@@ -4998,7 +5140,9 @@ jobs:
         id: release_complete
         if: >-
           always() && steps.b2_final_authority_cleanup.outcome == 'success' &&
-          ((needs.plan.outputs.mode == 'release' && steps.postcheck.outcome == 'success' &&
+          ((needs.plan.outputs.mode == 'release' && needs.plan.outputs.generic_edge_release == 'true' &&
+            steps.generic_pre.outcome == 'success' && steps.generic_functions.outcome == 'success' && steps.generic_postcheck.outcome == 'success') ||
+           (needs.plan.outputs.mode == 'release' && steps.postcheck.outcome == 'success' &&
             (needs.plan.outputs.admin_enabled != 'true' ||
              (steps.admin_finalize.outcome == 'success' &&
               steps.b2_admin_temp_urls_cleanup_authority.outcome == 'success' &&
@@ -5019,13 +5163,13 @@ jobs:
       - name: Record sanitized release observation
         if: always() && needs.plan.outputs.mode == 'release'
         env:
-          PRE_SNAPSHOT_OUTCOME: ${{ steps.pre_snapshot.outcome }}
-          PRE_VERIFY_OUTCOME: ${{ steps.verify_pre_snapshot.outcome }}
-          DRY_RUN_OUTCOME: ${{ steps.migration_dry_run.outcome }}
-          MIGRATION_OUTCOME: ${{ steps.apply_migrations.outcome }}
-          FUNCTIONS_OUTCOME: ${{ steps.deploy_functions.outcome }}
-          POST_SNAPSHOT_OUTCOME: ${{ steps.post_snapshot.outcome }}
-          POSTCHECK_OUTCOME: ${{ steps.postcheck.outcome }}
+          PRE_SNAPSHOT_OUTCOME: ${{ needs.plan.outputs.generic_edge_release == 'true' && steps.generic_pre.outcome || steps.pre_snapshot.outcome }}
+          PRE_VERIFY_OUTCOME: ${{ needs.plan.outputs.generic_edge_release == 'true' && steps.generic_pre.outcome || steps.verify_pre_snapshot.outcome }}
+          DRY_RUN_OUTCOME: ${{ needs.plan.outputs.generic_edge_release == 'true' && steps.generic_pre.outcome || steps.migration_dry_run.outcome }}
+          MIGRATION_OUTCOME: ${{ needs.plan.outputs.generic_edge_release == 'true' && 'skipped' || steps.apply_migrations.outcome }}
+          FUNCTIONS_OUTCOME: ${{ needs.plan.outputs.generic_edge_release == 'true' && steps.generic_functions.outcome || steps.deploy_functions.outcome }}
+          POST_SNAPSHOT_OUTCOME: ${{ needs.plan.outputs.generic_edge_release == 'true' && steps.generic_postcheck.outcome || steps.post_snapshot.outcome }}
+          POSTCHECK_OUTCOME: ${{ needs.plan.outputs.generic_edge_release == 'true' && steps.generic_postcheck.outcome || steps.postcheck.outcome }}
           RELEASE_COMPLETE_OUTCOME: ${{ steps.release_complete.outcome }}
           ADMIN_ENABLED: ${{ needs.plan.outputs.admin_enabled }}
           ADMIN_BUILD_OUTCOME: ${{ steps.admin_build.outcome }}
@@ -5151,6 +5295,7 @@ jobs:
             gate-evidence/migration-connection-diagnostic.json
             gate-evidence/protected-stage-proofs.json
             gate-evidence/function-deployment-proof.json
+            gate-evidence/generic-function-readback*.json
             gate-evidence/pre-migration-revalidation.json
             gate-evidence/pre-function-revalidation.json
             gate-evidence/postcheck-result.json

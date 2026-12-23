@@ -46,7 +46,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const canonicalBytes = value => Buffer.from(`${canonicalJson(value)}\n`, 'utf8');
 
 test('reviewed material resolves before an observation and matches the material of two fresh observations', () => {
-  const repo = createCandidateRepositoryFixture();
+  const repo = createCandidateRepositoryFixture({ historical: true });
   try {
     const input = { repositoryRoot: repo.repositoryRoot, approvedSha: repo.approvedSha,
       approvedTreeSha: repo.approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA };
@@ -277,8 +277,13 @@ function baselineMergeFixture() {
     assert.equal(origin, 'https://api.github.com');
     const pathName = pathname.replace('/repos/' + REPOSITORY, '') + search;
     assert.equal(init.redirect, 'error');
-    assert.equal(init.method, 'GET');
     assert.equal(init.headers.authorization, 'Bearer synthetic-owner-only');
+    if (pathName === '/graphql') {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers['content-type'], 'application/json');
+      assert.ok(init.signal instanceof AbortSignal);
+      assert.deepEqual(JSON.parse(init.body), { query: 'query { repository(owner:"andressan101989",name:"ClipDAG-9bh0w4-26004-20260525"){ nameWithOwner squashMergeAllowed viewerPermission } }' });
+    } else assert.equal(init.method, 'GET');
     return routes.has(pathName) ? Response.json(routes.get(pathName)) : new Response(null, { status: 404 });
   };
   const input = { approvedSha: SHA, pullRequestNumber: '201', expectedHeadSha: head,
@@ -321,6 +326,40 @@ test('owner baseline preflight authenticates an exact signed policy-only PR with
   await assert.rejects(() => verify({ ...input, policySha256: '0'.repeat(64) }));
   await assert.rejects(() => verify({ ...input, authorId: '9000' }));
   routes.get('/pulls/201').user.id = OWNER_ID;
+  await assert.rejects(() => verify(input));
+});
+
+test('owner baseline preflight proves omitted squash setting with exact read-only GraphQL provider evidence', async () => {
+  const { input, options, routes } = baselineMergeFixture();
+  const verify = issuerModule.createB2BaselineMergePreflight(options);
+  const repo = routes.get('');
+  const proof = { data: { repository: {
+    nameWithOwner: REPOSITORY, squashMergeAllowed: true, viewerPermission: 'ADMIN',
+  } } };
+  routes.set('/graphql', proof);
+
+  // An explicitly false or invalid REST setting must never use GraphQL to override it.
+  for (const invalid of [false, null, 'true', 1]) {
+    repo.allow_squash_merge = invalid;
+    await assert.rejects(() => verify(input));
+  }
+  delete repo.allow_squash_merge;
+  assert.deepEqual(await verify(input), { ...input, ownerId: String(OWNER_ID), checkWorkflowRunId: '491', checkRunId: '492' });
+  for (const invalid of [
+    { ...proof, errors: [{ message: 'denied' }] },
+    { ...proof, errors: null }, { data: { repository: null } }, {},
+    { data: { repository: { ...proof.data.repository, nameWithOwner: 'another/repo' } } },
+    { data: { repository: { ...proof.data.repository, squashMergeAllowed: false } } },
+    { data: { repository: { ...proof.data.repository, squashMergeAllowed: 'true' } } },
+    { data: { repository: { ...proof.data.repository, viewerPermission: 'WRITE' } } },
+  ]) {
+    routes.set('/graphql', invalid);
+    await assert.rejects(() => verify(input));
+  }
+  routes.delete('/graphql');
+  await assert.rejects(() => verify(input));
+  routes.set('/graphql', proof);
+  routes.get('/branches/main').commit.sha = 'f'.repeat(40);
   await assert.rejects(() => verify(input));
 });
 
@@ -1315,6 +1354,52 @@ test('persistent consent requires the exact protected review and remains revocab
     const latePostcheckStore = makeStore(latePostcheck);
     await assert.rejects(recordPostcheck(issuerModule.createB2ReleaseConsentControl(latePostcheckStore.store)));
     assert.equal(latePostcheckStore.writes(), 0);
+
+    const baselineMaterial = { ...postcheckMaterial, reviewedSourceSha: '12'.repeat(20),
+      reviewedSourceTreeSha: '34'.repeat(20), publicContractSha256: '12'.repeat(32), runtimeClosureSha256: '34'.repeat(32) };
+    const baselineReview = { reviewId: '9127', recordedAt: '2026-12-20T13:00:00Z' };
+    const baselineApproval = await reviewCorrected(baselineMaterial, baselineReview);
+    const baselineInitial = postcheckStore.state();
+    const baselineStore = makeStore(baselineInitial);
+    const baselineControl = issuerModule.createB2ReleaseConsentControl(baselineStore.store);
+    const recordBaseline = (control, approval = baselineApproval, adoptionHash = B2_AI_HANDOFF_V42_ADOPTION_SHA256) =>
+      control.recordRuntimeBaselineProviderRepair(original.capability, corrected.capability, next.capability,
+        adoption.capability, repair.capability, archiveRepair.capability, encoding.capability, providerProof.capability,
+        postcheckApproval.capability, approval.capability, approval.bytes, adoptionHash);
+    const verifyBaseline = control => control.verifyRuntimeBaselineProviderRepair(original.capability, corrected.capability,
+      next.capability, adoption.capability, repair.capability, archiveRepair.capability, encoding.capability,
+      providerProof.capability, postcheckApproval.capability, baselineApproval.capability, B2_AI_HANDOFF_V42_ADOPTION_SHA256);
+    assert.equal(await baselineControl.readRuntimeBaselineProviderRepairReference(original.capability), null);
+    await assert.rejects(verifyBaseline(baselineControl));
+    await assert.rejects(recordBaseline(issuerModule.createB2ReleaseConsentControl(makeStore(postcheckInitial).store)));
+    await assert.rejects(recordBaseline(baselineControl, postcheckApproval));
+    await assert.rejects(recordBaseline(baselineControl, baselineApproval, '0'.repeat(64)));
+    await assert.rejects(recordBaseline(baselineControl, await reviewCorrected(baselineMaterial,
+      { ...baselineReview, recordedAt: '2026-12-20T12:00:01Z' })));
+    await assert.rejects(recordBaseline(baselineControl, await reviewCorrected(
+      { ...baselineMaterial, manifestSha256: 'c'.repeat(64) }, baselineReview)));
+    const reservedBaseline = structuredClone(baselineInitial);
+    reservedBaseline.consents[0].checkpoints.push({ stage: 'baseline', fence: ++reservedBaseline.revision,
+      status: 'PENDING', runId: '9910', runAttempt: 1, enteredAt: '2026-12-20T12:02:00.000Z',
+      dispatchedAt: null, verifiedAt: null, intentId: hash('intent:baseline'),
+      evidenceSha256: hash('evidence:baseline'), expectedPostStateSha256: hash('expected:baseline') });
+    const reservedBaselineStore = makeStore(reservedBaseline);
+    await assert.rejects(recordBaseline(issuerModule.createB2ReleaseConsentControl(reservedBaselineStore.store)));
+    assert.equal(reservedBaselineStore.writes(), 0);
+    assert.equal(baselineStore.writes(), 0);
+    const baselineReference = await recordBaseline(baselineControl);
+    assert.equal(baselineReference.predecessorMaterialSha256, postcheckReference.materialSha256);
+    assert.equal(baselineReference.postcheckVerifiedAt, verifiedPostcheck.verifiedAt);
+    assert.equal(baselineReference.postcheckProviderReceiptSha256, verifiedPostcheck.providerReceiptSha256);
+    assert.equal(baselineReference.postcheckIntentId, verifiedPostcheck.intentId);
+    const { runtimeBaselineProviderRepair, ...preservedBaseline } = baselineStore.state().consents[0];
+    assert.deepEqual(runtimeBaselineProviderRepair, baselineReference);
+    assert.deepEqual(preservedBaseline, baselineInitial.consents[0]);
+    assert.deepEqual(await recordBaseline(baselineControl), baselineReference);
+    assert.deepEqual(await verifyBaseline(baselineControl), baselineReference);
+    assert.deepEqual(await baselineControl.readRuntimeBaselineProviderRepairReference(original.capability), baselineReference);
+    await assert.rejects(baselineControl.record(baselineApproval.capability, baselineApproval.bytes));
+    assert.equal(baselineStore.writes(), 1);
 
     const providerLate = providerStore.state();
     delete providerLate.consents[0].runtimeProviderArchiveProof;

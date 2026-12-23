@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   canonicalJson,
   classifyAdminRecoveryAuthorityPlane,
+  isGenericHighEdgeRelease,
   sha256Hex,
   writeManifestBundle,
 } from '../scripts/nelyon-production-release.mjs';
@@ -361,8 +362,12 @@ test('provider configuration is step-scoped only to closed private runtime invoc
         assert.match(owningStep, /inputs\.mode == 'release_v2_journal_initialize'[\s\S]*initializeProtectedB2JournalGenesis\(/u);
         assert.doesNotMatch(owningStep, /SUPABASE_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|NELYON_RELEASE_OWNER_EVIDENCE_SIGNER|executeB2ProtectedMutation/u);
       } else {
-        assert.match(owningStep, /- name: (?:Verify exact B2 migration plan with persistent consent|Verify protected R2 runtime access|Issue exact immutable B2 private authority|Resolve protected private authority|Revalidate protected release|Preflight protected release|Stage exact protected B2 recovery source|Verify B2 Admin recovery gate)/);
+        assert.match(owningStep, /- name: (?:Verify exact B2 migration plan with persistent consent|Verify protected R2 runtime access|Issue exact immutable B2 private authority|Resolve protected private authority|Revalidate protected release|Preflight protected release|Stage exact protected B2 recovery source|Verify B2 Admin recovery gate|Capture and verify ordinary Edge pre-snapshot and zero pending migrations)/);
         assert.match(owningStep, /nelyon-private-authority-cli\.mjs/);
+        if (owningStep.includes('generic_pre')) {
+          assert.match(owningStep, /generic_edge_release == 'true'.*mode == 'release'.*generic_gate\.outcome == 'success'/);
+          assert.match(owningStep, /executeProtectedGenericEdgeStage\(\{ stage: 'pre'/);
+        }
       }
       assert.doesNotMatch(owningStep, /npm ci|build:deployment|supabase\s+(?:db\s+push|functions\s+deploy)|versions (?:upload|deploy)|triggers deploy/);
     }
@@ -708,7 +713,7 @@ test('retained evidence uses exact public allowlists and never uploads private r
 // Evaluate the actual workflow admission expressions for this bounded subset.
 // No run body, secret, endpoint or checkout module is executed. GitHub inserts
 // success() unless a status function is present; always() explicitly bypasses it.
-function admitted(body, { mode, b2 = 'true', b2RecoveryPending = 'false', outcomes = {}, priorFailed = true }) {
+function admitted(body, { mode, b2 = 'true', b2RecoveryPending = 'false', genericEdge = 'false', outcomes = {}, priorFailed = true }) {
   const field = body.match(/^        if: ([^\n]*)(?:\n((?:          [^\n]*\n)*))?/m);
   assert.ok(field, 'step must declare its admission condition');
   const expression = field[1] === '>-' ? field[2].trim().replace(/\s+/g, ' ') : field[1];
@@ -716,7 +721,7 @@ function admitted(body, { mode, b2 = 'true', b2RecoveryPending = 'false', outcom
   if (!status && priorFailed) return false;
   const steps = new Proxy({}, { get: (_, id) => ({ outcome: outcomes[id] ?? 'success' }) });
   const needs = { plan: { outputs: { mode, admin_enabled: 'true', admin_recovery_b2_required: b2,
-    b2_recovery_pending: b2RecoveryPending } } };
+    b2_recovery_pending: b2RecoveryPending, generic_edge_release: genericEdge } } };
   return Boolean(Function('steps', 'needs', 'always', 'success', 'failure', 'cancelled',
     `return (${expression});`)(steps, needs, () => true, () => !priorFailed, () => priorFailed, () => false));
 }
@@ -968,4 +973,35 @@ test('migration and Edge stages resolve independently pinned Linux ELF instead o
  const assignments=workflow.match(/^\s+NELYON_(?:MIGRATION|FUNCTION)_BINARY=.*$/gm)??[];
  assert.equal(assignments.length,3);
  for(const assignment of assignments) assert.ok(assignment.endsWith('"$(command -v supabase)")"'),assignment);
+});
+
+test('ordinary Edge selector admits only exact no-migration HIGH manifests or a no-change plan', () => {
+  const m = { identity: { mode: 'release' }, result: 'PLAN READY', risk: { level: 'HIGH' }, blockers: [],
+    delta: { productive_change_count: 1, files: [{ path: 'supabase/functions/_shared/r2.ts', status: 'M' }] },
+    resources: { config_changed: false, migrations: [], functions: ['process-scheduled-publications'],
+      function_contracts: [{ name: 'process-scheduled-publications', source_changed: true }] } };
+  assert.equal(isGenericHighEdgeRelease(m, false), true);
+  assert.equal(isGenericHighEdgeRelease(m, true), false);
+  for (const resources of [{ ...m.resources, migrations: [{}] }, { ...m.resources, config_changed: undefined },
+    { ...m.resources, web_control_centers_b2_transition: {} }]) assert.equal(isGenericHighEdgeRelease({ ...m, resources }, false), false);
+  assert.equal(isGenericHighEdgeRelease({ ...m, delta: { ...m.delta, files: [{ path: 'supabase/functions/process-scheduled-publications/index.ts' }] } }, false), false);
+  assert.equal(isGenericHighEdgeRelease({ ...m, identity: { mode: 'plan_only' }, result: 'NO PRODUCTIVE CHANGES',
+    delta: { productive_change_count: 0, files: [] }, resources: { config_changed: false, migrations: [], functions: [], function_contracts: [] } }, false), true);
+});
+
+test('ordinary Edge branch requires native gate, preverification and no SQL mutation; gate proof stays tokenless', () => {
+  const text = workflowText();
+  const deploy = workflowJob(text, 'deploy');
+  const pre = step(deploy, 'Capture and verify ordinary Edge pre-snapshot and zero pending migrations');
+  const fn = step(deploy, 'Deploy exact ordinary Edge manifest with provider readback');
+  const gate = step(deploy, 'Verify ordinary Edge read-only gate proof');
+  for (const mode of ['plan_only', 'gate_proof', 'release']) {
+    assert.equal(admitted(pre, { mode, genericEdge: 'true', priorFailed: false }), mode === 'release');
+    assert.equal(admitted(fn, { mode, genericEdge: 'true', priorFailed: false }), mode === 'release');
+  }
+  assert.equal(admitted(pre, { mode: 'release', genericEdge: 'true', priorFailed: false, outcomes: { generic_gate: 'failure' } }), false);
+  assert.equal(admitted(fn, { mode: 'release', genericEdge: 'true', priorFailed: false, outcomes: { generic_pre: 'skipped' } }), false);
+  assert.equal(admitted(step(deploy, 'B2 protected migrations'), { mode: 'release', genericEdge: 'true', priorFailed: false }), false);
+  assert.doesNotMatch(gate, /SUPABASE_ACCESS_TOKEN|executeProtectedGenericEdgeStage/);
+  assert.match(step(deploy, 'Upload sanitized gate evidence'), /generic-function-readback\*\.json/);
 });

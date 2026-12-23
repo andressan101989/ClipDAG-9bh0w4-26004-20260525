@@ -29,13 +29,16 @@ import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2Recover
 // Only this module can mint a diagnostic. Readers never inspect thrown values.
 const snapshotErrors = new WeakSet();
 const snapshotDiagnostics = new WeakMap();
+const snapshotFailureCodes = new WeakMap();
 export function readSnapshotDiagnostic(error) { return snapshotDiagnostics.get(error); }
+export function readSnapshotFailureCode(error) { return snapshotFailureCodes.get(error); }
 
 function b2SnapshotReject(source, phase, category) {
   const error = new Error('B2 snapshot authority rejected');
   error.code = 'B2_SNAPSHOT_AUTHORITY_INVALID';
   error.stack = 'Error: B2 snapshot authority rejected';
   if (arguments.length === 0 || snapshotErrors.has(source)) snapshotErrors.add(error);
+  snapshotFailureCodes.set(error, snapshotFailureCodes.get(source) ?? 'B2_SNAPSHOT_AUTHORITY_INVALID');
   const diagnostic = readSnapshotDiagnostic(source)
     ?? (snapshotErrors.has(source) && phase ? Object.freeze({ phase, category }) : undefined);
   if (diagnostic) snapshotDiagnostics.set(error, diagnostic);
@@ -3060,6 +3063,7 @@ function fail(code, message, phase, category) {
   const error = new Error(`${code}: ${message}`);
   error.code = code;
   snapshotErrors.add(error);
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/u.test(code)) snapshotFailureCodes.set(error, code);
   if (phase) snapshotDiagnostics.set(error, Object.freeze({ phase, category }));
   throw error;
 }
@@ -4152,39 +4156,157 @@ export function validateWebControlCentersB1InstalledState(snapshot, transition) 
   return true;
 }
 
+const B2_INSTALLED_MIGRATION = '20261108061946_web_control_centers_b2_scheduled_publishing';
+
+/** The owner-reviewed baseline pins historical B2 evidence, never mutation authority.
+ * Successive baseline policies preserve the preceding policy digest, allowing
+ * an authenticated history to retain this proof without new consent. */
+export function verifyInstalledB2Baseline(policy, installedB2Baseline) {
+  if (String(policy?.baseline?.latest_migration ?? '') < B2_INSTALLED_MIGRATION) {
+    if (installedB2Baseline !== undefined) fail('REMOTE_BASELINE_MISMATCH', 'B2 installed evidence is unexpected');
+    return null;
+  }
+  const reject = () => fail('REMOTE_BASELINE_MISMATCH', 'installed B2 catalog does not match the owner-reviewed baseline');
+  const { postcheck, authority, baselinePolicy } = installedB2Baseline ?? {};
+  if (!postcheck || !authority || policy?.baseline?.state !== 'verified'
+    || policy.supabase?.project_ref !== PRODUCTION_PROJECT_REF
+    || !policy.supabase?.managed_functions?.includes('process-scheduled-publications')) reject();
+  let anchor = policy;
+  const history = baselinePolicy === undefined ? [] : (Array.isArray(baselinePolicy) ? baselinePolicy : [baselinePolicy]);
+  for (const previous of history) {
+    if (!previous) reject();
+    if (canonicalJson(previous) === canonicalJson(anchor)) continue;
+    if (sha256(canonicalJson(previous)) !== anchor.baseline?.reviewed_policy_sha256
+      || previous.baseline?.state !== 'verified' || previous.supabase?.project_ref !== PRODUCTION_PROJECT_REF
+      || previous.owner !== policy.owner || previous.repository !== policy.repository) reject();
+    anchor = previous;
+  }
+  const prior = anchor.baseline?.prior_release;
+  if (anchor.baseline?.latest_migration !== B2_INSTALLED_MIGRATION
+    || prior?.kind !== 'post-release'
+    || postcheck.schemaVersion !== 1 || postcheck.result !== 'POSTCHECK_VERIFIED'
+    || postcheck.releaseId !== prior.release_id || postcheck.approvedSha !== anchor.baseline.sha
+    || postcheck.releaseId !== 'nelyon-b2-v2-' + postcheck.materialSha256
+    || !/^[0-9a-f]{40}$/u.test(postcheck.approvedSha ?? '')
+    || !/^[0-9a-f]{40}$/u.test(postcheck.approvedTreeSha ?? '')
+    || !HASH_PATTERN.test(postcheck.manifestSha256 ?? '')
+    || postcheck.manifestSha256 !== prior.manifest_sha256
+    || sha256(canonicalJson(postcheck)) !== prior.postcheck_evidence_sha256
+    || !HASH_PATTERN.test(postcheck.materialSha256 ?? '')
+    || authority.approvedSha !== postcheck.approvedSha) reject();
+  const authoritySha256 = sha256(canonicalJson({
+    schemaVersion: 2, kind: 'nelyon-b2-authority-checkpoint', releaseId: postcheck.releaseId,
+    materialSha256: postcheck.materialSha256, authority,
+  }));
+  const successorCatalog = authority.successorCatalog;
+  if (authoritySha256 !== postcheck.authoritySha256 || successorCatalog?.schemaVersion !== 2
+    || !Array.isArray(successorCatalog.records)
+    || successorCatalog.records.length !== B2_AUTHORITY_CATALOG_RECORD_COUNT_V2) reject();
+  const records = successorCatalog.records.filter(row => row.kind !== 'function_inventory');
+  const catalog = { count: records.length, sha256: sha256(canonicalJson(records)) };
+  if (catalog.count !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2
+    || canonicalJson(catalog) !== canonicalJson(postcheck.database?.catalog)) reject();
+  return { records, successorCatalog, catalog, authoritySha256, postcheckSha256: prior.postcheck_evidence_sha256 };
+}
+
+function installedB2CatalogReceipt(installed, catalog) {
+  if (!installed || canonicalJson(catalog) !== canonicalJson(installed.catalog)) {
+    fail('REMOTE_BASELINE_MISMATCH', 'installed B2 database catalog differs from the reviewed proof');
+  }
+  return { ...catalog, authority_sha256: installed.authoritySha256, postcheck_sha256: installed.postcheckSha256 };
+}
+
+function verifyInstalledB2SnapshotCatalog(evidence, installed) {
+  if (!installed) return;
+  if (evidence?.migrations?.items?.filter(row => baselineMigrationName(row) === B2_INSTALLED_MIGRATION).length !== 1
+    || canonicalJson(evidence.installed_b2_catalog) !== canonicalJson(installedB2CatalogReceipt(installed, installed.catalog))) {
+    fail('REMOTE_BASELINE_MISMATCH', 'installed B2 migration or catalog receipt is missing or divergent');
+  }
+}
+
+// The installed B2 archive uses PostgreSQL's empty search_path deparser.
+// Keep all unaffected B1 inventory fields in the original legacy projection.
+export const INSTALLED_B2_MEDIA_POLICY_SQL = `with canonical_context as materialized (
+  select pg_catalog.set_config('search_path','',true) search_path
+)
+select n.nspname schema,c.relname as "table",p.polname name,
+  case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end permissive,
+  (select pg_catalog.jsonb_agg(case when r=0 then 'public' else pg_catalog.pg_get_userbyid(r) end order by r)
+    from pg_catalog.unnest(p.polroles) r) roles,
+  case p.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE'
+    when 'd' then 'DELETE' else 'ALL' end command,
+  pg_catalog.pg_get_expr(p.polqual,p.polrelid) qual,
+  pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid) with_check
+from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid=p.polrelid
+join pg_catalog.pg_namespace n on n.oid=c.relnamespace cross join canonical_context
+where n.nspname='public' and c.relname='media_asset_links'
+  and p.polname in ('media_asset_links_owner_read','media_asset_links_public_read')
+order by p.polname`;
+
+function installedB2CatalogQueries() {
+  return [
+    { id: 'nelyon-installed-b2-catalog-v2', sha256: sha256(B2_CATALOG_SQL_V2) },
+    { id: 'nelyon-installed-b2-rpc-v2', sha256: sha256(RPC_SECURITY_ATTESTATION_SQL) },
+    { id: 'nelyon-installed-b2-relation-acl-v2', sha256: sha256(B2_RELATION_ACL_SQL_V2) },
+    { id: 'nelyon-installed-b2-media-policies-v2', sha256: sha256(INSTALLED_B2_MEDIA_POLICY_SQL) },
+  ];
+}
+
 export function validateB2InstalledB1State(snapshot, transition, authorityContext, phase) {
   try {
     publicAuthorityReceipt(authorityContext);
     if (phase === 'pre') return validateWebControlCentersB1InstalledState(snapshot, transition);
     if (!['post', 'recovery'].includes(phase)) b2SnapshotReject();
-    const state = normalizeWebControlCentersB1State(snapshot);
-    const baseline = transition.catalog.media_asset_links;
-    const successorConstraint = baseline.entity_type_constraint.replace("'publication_draft'::text",
-      "'publication_draft'::text, 'publication_schedule'::text");
-    if (successorConstraint === baseline.entity_type_constraint
-      || state.media_asset_links.entity_type_constraint !== successorConstraint) b2SnapshotReject();
-    const records = authorityContext.privateAuthority.successorCatalog.records;
-    for (const name of ['media_asset_links_owner_read', 'media_asset_links_public_read']) {
-      const rows = state.media_asset_links.policies.filter(row => row.name === name);
-      const identity = `public.media_asset_links.${name}`;
-      const record = records.find(item => item.kind === 'policy' && item.identity === identity);
-      if (rows.length !== 1 || !record) b2SnapshotReject();
-      const row = rows[0];
-      if (row.schema !== 'public' || row.table !== 'media_asset_links' || row.permissive !== 'PERMISSIVE'
-        || canonicalJson({ identity, relation: 'public.media_asset_links', command: row.command,
-          roles: row.roles, usingSha256: row.qual === null ? null : sha256(Buffer.from(row.qual, 'utf8')),
-          checkSha256: row.with_check === null ? null : sha256(Buffer.from(row.with_check, 'utf8'))
-        }).trimEnd() !== record.expectedCanonicalJson) b2SnapshotReject();
-    }
-    // Only the three exact B2 replacements are restored for the predecessor
-    // comparison. Every unaffected relation/helper/RPC/index/trigger remains
-    // byte-for-byte governed by the installed B1 authority.
-    const comparison = { ...state, media_asset_links: { ...state.media_asset_links,
-      entity_type_constraint: baseline.entity_type_constraint,
-      policies: state.media_asset_links.policies.map(row => ['media_asset_links_owner_read', 'media_asset_links_public_read'].includes(row.name)
-        ? baseline.policies.find(expected => expected.name === row.name) : row) } };
-    return validateWebControlCentersB1InstalledState(comparison, transition);
+    return validateB2InstalledB1Records(snapshot, transition, authorityContext.privateAuthority.successorCatalog.records);
   } catch (error) { b2SnapshotReject(error); }
+}
+
+/** Reconcile only the two policy rows with the independently verified B2
+ * canonical representation. Never rewrite another B1 field or policy. */
+export function projectInstalledB2CanonicalB1Policies({ state, canonicalRows, transition, records }) {
+  const legacy = normalizeWebControlCentersB1State(state);
+  const projected = normalizeWebControlCentersB1State({ ...legacy, media_asset_links: {
+    ...legacy.media_asset_links, policies: canonicalRows,
+  } });
+  const names = ['media_asset_links_owner_read', 'media_asset_links_public_read'];
+  const metadata = ({ qual, with_check, ...row }) => ({ ...row,
+    qualPresent: qual !== null, checkPresent: with_check !== null });
+  if (canonicalJson(legacy.media_asset_links.policies.map(row => row.name)) !== canonicalJson(names)
+    || canonicalJson(projected.media_asset_links.policies.map(row => row.name)) !== canonicalJson(names)
+    || canonicalJson(legacy.media_asset_links.policies.map(metadata)) !== canonicalJson(projected.media_asset_links.policies.map(metadata))) {
+    fail('WEB_CONTROL_CENTERS_B1_POSTCHECK_FAILED', 'installed B2 policy projection metadata differs');
+  }
+  validateB2InstalledB1Records(projected, transition, records);
+  return projected;
+}
+
+function validateB2InstalledB1Records(snapshot, transition, records) {
+  const state = normalizeWebControlCentersB1State(snapshot);
+  const baseline = transition.catalog.media_asset_links;
+  const successorConstraint = baseline.entity_type_constraint.replace("'publication_draft'::text",
+    "'publication_draft'::text, 'publication_schedule'::text");
+  if (successorConstraint === baseline.entity_type_constraint
+    || state.media_asset_links.entity_type_constraint !== successorConstraint) b2SnapshotReject();
+  for (const name of ['media_asset_links_owner_read', 'media_asset_links_public_read']) {
+    const rows = state.media_asset_links.policies.filter(row => row.name === name);
+    const identity = `public.media_asset_links.${name}`;
+    const record = records.find(item => item.kind === 'policy' && item.identity === identity);
+    if (rows.length !== 1 || !record) b2SnapshotReject();
+    const row = rows[0];
+    if (row.schema !== 'public' || row.table !== 'media_asset_links' || row.permissive !== 'PERMISSIVE'
+      || canonicalJson({ identity, relation: 'public.media_asset_links', command: row.command,
+        roles: row.roles, usingSha256: row.qual === null ? null : sha256(Buffer.from(row.qual, 'utf8')),
+        checkSha256: row.with_check === null ? null : sha256(Buffer.from(row.with_check, 'utf8'))
+      }).trimEnd() !== record.expectedCanonicalJson) b2SnapshotReject();
+  }
+  // Only the three exact B2 replacements are restored for the predecessor
+  // comparison. Every unaffected relation/helper/RPC/index/trigger remains
+  // byte-for-byte governed by the installed B1 authority.
+  const comparison = { ...state, media_asset_links: { ...state.media_asset_links,
+    entity_type_constraint: baseline.entity_type_constraint,
+    policies: state.media_asset_links.policies.map(row => ['media_asset_links_owner_read', 'media_asset_links_public_read'].includes(row.name)
+      ? baseline.policies.find(expected => expected.name === row.name) : row) } };
+  return validateWebControlCentersB1InstalledState(comparison, transition);
 }
 
 function validateWebControlCentersB1PreState(snapshot, transition) {
@@ -4392,7 +4514,7 @@ function resolveAdminRecoveryInfrastructureTransition({ migrations, policy, tran
   return exactCandidates[0];
 }
 
-export function verifyAdminRecoveryInfrastructurePostState({ post, policy, transitionKey }) {
+export function verifyAdminRecoveryInfrastructurePostState({ post, policy, transitionKey, installedB2Baseline }) {
   const code = 'ADMIN_RECOVERY_POSTCHECK_FAILED';
   if (!post) fail(code, 'Admin recovery infrastructure evidence is unavailable');
   const resolvedTransitionKey = resolveAdminRecoveryInfrastructureTransition({
@@ -4435,7 +4557,7 @@ export function verifyAdminRecoveryInfrastructurePostState({ post, policy, trans
     };
     const reconstructedDigests = calculateProductionBaselineDigests({
       evidence: baselineEvidence,
-      policy,
+      policy, installedB2Baseline,
     });
     if (canonicalJson(reconstructedDigests) !== canonicalJson(policy.baseline.evidence_digests)) {
       fail(code, 'Admin recovery PERF C1 state drifted from the reviewed baseline');
@@ -4514,7 +4636,7 @@ export function verifyAdminRecoveryInfrastructurePostState({ post, policy, trans
       },
     },
   };
-  const reconstructedDigests = calculateProductionBaselineDigests({ evidence: baselineEvidence, policy });
+  const reconstructedDigests = calculateProductionBaselineDigests({ evidence: baselineEvidence, policy, installedB2Baseline });
   if (canonicalJson(reconstructedDigests) !== canonicalJson(policy.baseline.evidence_digests)) {
     fail(code, 'Admin recovery migrations, Edge, cron, Advisor, or Finance drifted from the reviewed baseline');
   }
@@ -5349,8 +5471,9 @@ function validateFinanceEvidenceCoverage(finance, financeAuthority, financeFacts
   }
 }
 
-function validateCapturedEvidence({ evidence, phase, policy, request, manifest, adapterSourceSha256, authorityContext, recoveryAuthorization, requestedAt = new Date().toISOString() }) {
+function validateCapturedEvidence({ evidence, phase, policy, request, manifest, adapterSourceSha256, authorityContext, recoveryAuthorization, installedB2Baseline, requestedAt = new Date().toISOString() }) {
   const b2 = isB2Snapshot(manifest, authorityContext);
+  const installed = b2 ? null : verifyInstalledB2Baseline(policy, installedB2Baseline);
   if (b2) requireB2Captured(evidence, phase === 'pre' ? 'pre_snapshot' : phase === 'post' ? 'post_snapshot' : 'recovery',
     { manifest, authorityContext, requestedAt, request, policy, recoveryAuthorization });
   validateManifestAdapterIdentity(manifest, adapterSourceSha256);
@@ -5406,6 +5529,7 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
     'health', 'identity', 'migrations', 'observed_at', 'phase', 'premium_state', 'project_ref',
     'requests', 'rpc_security', 'schema_version',
     ...(b2 ? ['authority_verification'] : []),
+    ...(installed ? ['installed_b2_catalog'] : []),
     ...(requireFinanceAuthority ? ['finance_authority','finance_facts'] : []),
     ...(requireStoriesB1 ? ['stories_b1_state'] : []),
     ...(requireStoriesSafetyC1 ? ['stories_safety_c1_state'] : []),
@@ -5469,6 +5593,7 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
       id: webB1QaC3Requirement.query_id,
       sha256: sha256(webB1QaC3Requirement.query),
     }] : []),
+    ...(installed ? installedB2CatalogQueries() : []),
   ];
   if (b2 && phase !== 'pre') expectedQueries.push({ id: 'nelyon-b2-catalog-v1', sha256: sha256(B2_CATALOG_SQL) });
   const b2DatabaseFunctions = b2 && phase !== 'pre' && authorityContext.privateAuthority.successorCatalog.records.some(row => row.kind === 'function');
@@ -5504,6 +5629,7 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
   if (requirePerfC1) expectedRequests.push(['POST', `${base}/database/query/read-only`, 201]);
   if (requireWebB1) expectedRequests.push(['POST', `${base}/database/query/read-only`, 201]);
   if (requireWebB1QaC3) expectedRequests.push(['POST', `${base}/database/query/read-only`, 201]);
+  if (installed) expectedRequests.push(...installedB2CatalogQueries().map(() => ['POST', `${base}/database/query/read-only`, 201]));
   if (b2 && phase !== 'pre') expectedRequests.push(['POST', `${base}/database/query/read-only`, 201],
     ['GET', `${base}/advisors/security`, 200]);
   if (b2DatabaseFunctions) expectedRequests.push(['POST', `${base}/database/query/read-only`, 201]);
@@ -5533,6 +5659,7 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
   validateNormalizedHealth(evidence.health);
   validateNormalizedBackup(evidence.backup, evidence.observed_at, policy.supabase.backup);
   validateNormalizedMigrations(evidence.migrations);
+  verifyInstalledB2SnapshotCatalog(evidence, installed);
   validateNormalizedFunctions(evidence.functions);
   exactKeys(evidence.cron_security, ['advisors', 'complete', 'cron'], 'INVALID_REMOTE_INVENTORY');
   if (evidence.cron_security.complete !== true) fail('INVALID_REMOTE_INVENTORY', 'cron/security evidence is incomplete');
@@ -5627,6 +5754,8 @@ function validateCapturedEvidence({ evidence, phase, policy, request, manifest, 
     if (webB1Requirement.installed) {
       if (b2) validateB2InstalledB1State(evidence.web_control_centers_b1_state,
         policy?.web_control_centers_b1_transition, authorityContext, phase);
+      else if (installed) validateB2InstalledB1Records(evidence.web_control_centers_b1_state,
+        policy?.web_control_centers_b1_transition, installed.records);
       else validateWebControlCentersB1InstalledState(evidence.web_control_centers_b1_state, policy?.web_control_centers_b1_transition);
     } else {
       validateWebControlCentersB1PreState(
@@ -5861,11 +5990,12 @@ export function projectProductionBaselineFinance(finance, latestMigration) {
   };
 }
 
-export function buildProductionBaselineDigests({ evidence, policy, managedFunctions, authorityContext, requestedAt = new Date().toISOString() }) {
+export function buildProductionBaselineDigests({ evidence, policy, managedFunctions, authorityContext, installedB2Baseline, requestedAt = new Date().toISOString() }) {
   // Baseline promotion is a separate protected operation. Its caller must
   // resolve the same private version again; a retained receipt is insufficient.
   if (authorityContext || evidence?.authority_verification || b2FreshCaptures.has(evidence)
-    || evidence?.migrations?.items?.some(row => `${row.version}_${row.name}` === '20261108061946_web_control_centers_b2_scheduled_publishing')) {
+    || (String(policy?.baseline?.latest_migration ?? '') < B2_INSTALLED_MIGRATION
+      && evidence?.migrations?.items?.some(row => baselineMigrationName(row) === B2_INSTALLED_MIGRATION))) {
     try {
       const receipt = publicAuthorityReceipt(authorityContext);
       const captured = b2FreshCaptures.get(evidence);
@@ -5879,11 +6009,13 @@ export function buildProductionBaselineDigests({ evidence, policy, managedFuncti
       validateNormalizedBackup(evidence.backup, requestedAt, policy.supabase.backup);
     } catch (error) { b2SnapshotReject(error); }
   }
-  return calculateProductionBaselineDigests({ evidence, policy, managedFunctions, authorityContext });
+  return calculateProductionBaselineDigests({ evidence, policy, managedFunctions, authorityContext, installedB2Baseline });
 }
 
-function calculateProductionBaselineDigests({ evidence, policy, managedFunctions, authorityContext }) {
+function calculateProductionBaselineDigests({ evidence, policy, managedFunctions, authorityContext, installedB2Baseline }) {
+  const installed = authorityContext ? null : verifyInstalledB2Baseline(policy, installedB2Baseline);
   validateNormalizedMigrations(evidence?.migrations);
+  verifyInstalledB2SnapshotCatalog(evidence, installed);
   validateNormalizedFunctions(evidence?.functions);
   validateNormalizedAdvisors(evidence?.cron_security?.advisors);
   validateCronSnapshot(evidence?.cron_security?.cron);
@@ -5960,6 +6092,8 @@ function calculateProductionBaselineDigests({ evidence, policy, managedFunctions
   if (webB1Requirement.required) {
     if (authorityContext) validateB2InstalledB1State(evidence.web_control_centers_b1_state,
       policy?.web_control_centers_b1_transition, authorityContext, 'post');
+    else if (installed) validateB2InstalledB1Records(evidence.web_control_centers_b1_state,
+      policy?.web_control_centers_b1_transition, installed.records);
     else validateWebControlCentersB1InstalledState(evidence.web_control_centers_b1_state, policy?.web_control_centers_b1_transition);
   }
   const attestedRpcIdentities = new Set((evidence.rpc_security?.items ?? []).map(rpcIdentity));
@@ -6012,14 +6146,14 @@ function calculateProductionBaselineDigests({ evidence, policy, managedFunctions
 }
 
 export function verifyProductionPreSnapshot(options) { return b2Guard(options, verifyProductionPreSnapshotInternal); }
-function verifyProductionPreSnapshotInternal({ pre, policy, request, manifest, adapterSourceSha256, authorityContext, requestedAt = new Date().toISOString() }) {
+function verifyProductionPreSnapshotInternal({ pre, policy, request, manifest, adapterSourceSha256, authorityContext, installedB2Baseline, requestedAt = new Date().toISOString() }) {
   const b2 = isB2Snapshot(manifest, authorityContext);
+  const installed = b2 ? null : verifyInstalledB2Baseline(policy, installedB2Baseline);
   if (b2) requireB2Captured(pre, 'pre_snapshot', { manifest, authorityContext, requestedAt, request, policy });
-  validateCapturedEvidence({ evidence: pre, phase: 'pre', policy, request, manifest, adapterSourceSha256, authorityContext, requestedAt });
-  validateRpcSecurityAttestations(pre.rpc_security, advisorExceptionsForPhase(policy, manifest, 'pre', {
-    request,
-    migrations: pre.migrations,
-  }));
+  validateCapturedEvidence({ evidence: pre, phase: 'pre', policy, request, manifest, adapterSourceSha256, authorityContext, installedB2Baseline, requestedAt });
+  const rpcExceptions = advisorExceptionsForPhase(policy, manifest, 'pre', { request, migrations: pre.migrations });
+  validateRpcSecurityAttestations(pre.rpc_security,
+    installed ? rpcExceptionsWithB2Successors(rpcExceptions, installed.records, 'post') : rpcExceptions);
   const storiesTransition = storiesB1Transition(policy, manifest);
   if (storiesTransition) {
     const stories = normalizeStoriesB1State(pre.stories_b1_state);
@@ -6095,6 +6229,7 @@ function verifyProductionPreSnapshotInternal({ pre, policy, request, manifest, a
     evidence: pre,
     policy,
     managedFunctions: baselineManagedFunctions,
+    installedB2Baseline,
   });
   if (canonicalJson(digests) !== canonicalJson(baseline.evidence_digests)) {
     fail('REMOTE_BASELINE_MISMATCH', 'remote baseline section digests differ from owner-reviewed evidence');
@@ -6161,21 +6296,23 @@ export function verifyB2FunctionDeploymentPostcheck({ manifest, functionDeployme
 
 export function verifyProductionSnapshotPair(options) { return b2Guard(options, verifyProductionSnapshotPairInternal); }
 function verifyProductionSnapshotPairInternal({ pre, post, policy, request, manifest, adapterSourceSha256, authorityContext,
-  functionDeploymentProof, requestedAt = new Date().toISOString() }) {
+  functionDeploymentProof, installedB2Baseline, requestedAt = new Date().toISOString() }) {
   const b2 = isB2Snapshot(manifest, authorityContext);
+  const installed = b2 ? null : verifyInstalledB2Baseline(policy, installedB2Baseline);
   if (b2) {
     requireB2Captured(pre, 'pre_snapshot', { manifest, authorityContext, requestedAt, request, policy });
     requireB2Captured(post, 'post_snapshot', { manifest, authorityContext, requestedAt, request, policy });
     assertAuthorityReceiptMatch(pre.authority_verification.receipt, post.authority_verification.receipt);
   }
-  verifyProductionPreSnapshot({ pre, policy, request, manifest, adapterSourceSha256, authorityContext, requestedAt });
-  validateCapturedEvidence({ evidence: post, phase: 'post', policy, request, manifest, adapterSourceSha256, authorityContext, requestedAt });
+  verifyProductionPreSnapshot({ pre, policy, request, manifest, adapterSourceSha256, authorityContext, installedB2Baseline, requestedAt });
+  validateCapturedEvidence({ evidence: post, phase: 'post', policy, request, manifest, adapterSourceSha256, authorityContext, installedB2Baseline, requestedAt });
   const postRpcExceptions = advisorExceptionsForPhase(policy, manifest, 'post', {
     request,
     migrations: post.migrations,
   });
   if (b2) validateB2RpcSecurityAttestations(post.rpc_security, postRpcExceptions, authorityContext, 'post');
-  else validateRpcSecurityAttestations(post.rpc_security, postRpcExceptions);
+  else validateRpcSecurityAttestations(post.rpc_security,
+    installed ? rpcExceptionsWithB2Successors(postRpcExceptions, installed.records, 'post') : postRpcExceptions);
   const financeTransition = activeFinanceAuthorityTransition(policy, manifest);
   const storiesTransition = storiesB1Transition(policy, manifest);
   if (storiesTransition) {
@@ -6278,6 +6415,8 @@ function verifyProductionSnapshotPairInternal({ pre, post, policy, request, mani
   }).required) {
     if (b2) validateB2InstalledB1State(post.web_control_centers_b1_state,
       policy?.web_control_centers_b1_transition, authorityContext, 'post');
+    else if (installed) validateB2InstalledB1Records(post.web_control_centers_b1_state,
+      policy?.web_control_centers_b1_transition, installed.records);
     else validateWebControlCentersB1InstalledState(post.web_control_centers_b1_state, policy?.web_control_centers_b1_transition);
   }
   const webB1QaC3Transition = webControlCentersB1QaC3Transition(policy, manifest);
@@ -6505,8 +6644,9 @@ function verifyProductionSnapshotPairInternal({ pre, post, policy, request, mani
 }
 
 export function verifyProductionRecoverySnapshot(options) { return b2Guard(options, verifyProductionRecoverySnapshotInternal); }
-function verifyProductionRecoverySnapshotInternal({ recovery, policy, request, manifest, adapterSourceSha256, authorityContext, recoveryAuthorization, requestedAt = new Date().toISOString() }) {
+function verifyProductionRecoverySnapshotInternal({ recovery, policy, request, manifest, adapterSourceSha256, authorityContext, recoveryAuthorization, installedB2Baseline, requestedAt = new Date().toISOString() }) {
   const b2 = isB2Snapshot(manifest, authorityContext);
+  const installed = b2 ? null : verifyInstalledB2Baseline(policy, installedB2Baseline);
   if (b2) requireB2Captured(recovery, 'recovery', { manifest, authorityContext, requestedAt, request, policy, recoveryAuthorization });
   validateCapturedEvidence({
     evidence: recovery,
@@ -6515,14 +6655,15 @@ function verifyProductionRecoverySnapshotInternal({ recovery, policy, request, m
     request,
     manifest,
     adapterSourceSha256,
-    authorityContext, recoveryAuthorization, requestedAt,
+    authorityContext, recoveryAuthorization, installedB2Baseline, requestedAt,
   });
   const phaseExceptions = advisorExceptionsForPhase(policy, manifest, 'recovery', {
     request,
     migrations: recovery.migrations,
   });
   if (b2) validateB2RpcSecurityAttestations(recovery.rpc_security, phaseExceptions, authorityContext, 'recovery');
-  else validateRpcSecurityAttestations(recovery.rpc_security, phaseExceptions);
+  else validateRpcSecurityAttestations(recovery.rpc_security,
+    installed ? rpcExceptionsWithB2Successors(phaseExceptions, installed.records, 'post') : phaseExceptions);
   validatePremiumPostcheckState(recovery.premium_state);
   if (storiesB1StateRequirement(policy, manifest, 'recovery', {
     request,
@@ -6560,6 +6701,8 @@ function verifyProductionRecoverySnapshotInternal({ recovery, policy, request, m
   }).required) {
     if (b2) validateB2InstalledB1State(recovery.web_control_centers_b1_state,
       policy?.web_control_centers_b1_transition, authorityContext, 'recovery');
+    else if (installed) validateB2InstalledB1Records(recovery.web_control_centers_b1_state,
+      policy?.web_control_centers_b1_transition, installed.records);
     else validateWebControlCentersB1InstalledState(recovery.web_control_centers_b1_state, policy?.web_control_centers_b1_transition);
   }
   if (b2) return b2Verification('recovery', publicAuthorityReceipt(authorityContext));
@@ -6579,7 +6722,7 @@ function verifyProductionAdminRecoverySnapshotInternal({
   manifest,
   adapterSourceSha256,
   transitionKey,
-  authorityContext, recoveryAuthorization, requestedAt = new Date().toISOString(),
+  authorityContext, recoveryAuthorization, installedB2Baseline, requestedAt = new Date().toISOString(),
 }) {
   if (isB2Snapshot(manifest, authorityContext)) {
     try {
@@ -6601,12 +6744,13 @@ function verifyProductionAdminRecoverySnapshotInternal({
     })) {
     fail(code, 'Admin recovery request or manifest is not exact and read-only');
   }
-  validateCapturedEvidence({ evidence: post, phase: 'post', policy, request, manifest, adapterSourceSha256 });
-  validateRpcSecurityAttestations(post.rpc_security, advisorExceptionsForPhase(policy, manifest, 'post', {
-    request, migrations: post.migrations,
-  }));
+  const installed = verifyInstalledB2Baseline(policy, installedB2Baseline);
+  validateCapturedEvidence({ evidence: post, phase: 'post', policy, request, manifest, adapterSourceSha256, installedB2Baseline });
+  const rpcExceptions = advisorExceptionsForPhase(policy, manifest, 'post', { request, migrations: post.migrations });
+  validateRpcSecurityAttestations(post.rpc_security,
+    installed ? rpcExceptionsWithB2Successors(rpcExceptions, installed.records, 'post') : rpcExceptions);
   validatePremiumPostcheckState(post.premium_state);
-  const baselineDigests = verifyAdminRecoveryInfrastructurePostState({ post, policy, transitionKey });
+  const baselineDigests = verifyAdminRecoveryInfrastructurePostState({ post, policy, transitionKey, installedB2Baseline });
   if (canonicalJson({
     platform_fee_bps: post.finance?.policy?.platform_fee_bps,
     purchase_enabled: post.finance?.policy?.purchase_enabled,
@@ -7879,7 +8023,7 @@ export async function captureB2ReleaseCronOperation({ token, fetchImpl, cron, af
 
 /** Compare the installed database with the reviewed successor independently of
  * the later Edge deployment. */
-async function captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCatalog }) {
+async function captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCatalog, receipts }) {
   try {
     b2Exact(successorCatalog, ['schemaVersion', 'records']);
     const version = successorCatalog.schemaVersion;
@@ -7902,6 +8046,7 @@ async function captureReviewedB2MigrationCatalog({ token, fetchImpl, successorCa
         method: 'POST', body: { query, ...(parameters ? { parameters } : {}) },
         expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label });
       if (!Array.isArray(result.body)) b2SnapshotReject();
+      if (receipts) receipts.push(result.receipt);
       return result.body;
     };
     const catalog = await read(version === 2 ? B2_CATALOG_SQL_V2 : B2_CATALOG_SQL, 'B2 migration catalog');
@@ -9624,8 +9769,10 @@ async function captureLegacyProductionSnapshot({
   observedAt = new Date().toISOString(),
   adapterSourceSha256,
   authorityContext,
+  installedB2Baseline,
   healthRetryWait = defaultHealthRetryWait,
 }) {
+  const installed = isB2Snapshot(manifest, authorityContext) ? null : verifyInstalledB2Baseline(policy, installedB2Baseline);
   const identity = validateIdentity({ phase, policy, request, manifest, token, observedAt, adapterSourceSha256 });
   const validateStage = authorityContext
     ? (category, operation) => b2SnapshotCaptureStage(phase, category, operation)
@@ -9767,7 +9914,7 @@ async function captureLegacyProductionSnapshot({
     ? await validateAsyncStage('SUPERUSER_QA_PERF_C1_NORMALIZATION', async () => singleSnapshot(
       await sql(perfC1Requirement.query, null, 'Superuser QA PERF C1 authority state'),
       normalizeSuperuserQaPerfC1State, 'Superuser QA PERF C1 authority state')) : null;
-  const webControlCentersB1State = webB1Requirement.required
+  let webControlCentersB1State = webB1Requirement.required
     ? await validateAsyncStage('WEB_CONTROL_CENTERS_B1_NORMALIZATION', async () => singleSnapshot(
       await sql(webB1Requirement.query, null, 'Web Control Centers B1 authority state'),
       normalizeWebControlCentersB1State, 'Web Control Centers B1 authority state')) : null;
@@ -9780,12 +9927,22 @@ async function captureLegacyProductionSnapshot({
     validateRpcIdentitySet(normalized, phaseExceptions);
     return normalized;
   });
+  const installedCatalog = installed ? installedB2CatalogReceipt(installed, await captureReviewedB2MigrationCatalog({
+    token, fetchImpl, successorCatalog: installed.successorCatalog, receipts: calls,
+  })) : null;
+  if (installed) {
+    assertReadOnlySql(INSTALLED_B2_MEDIA_POLICY_SQL.replace(/'(?:''|[^'])*'/gu, "''"));
+    const canonicalRows = await sql(INSTALLED_B2_MEDIA_POLICY_SQL, null, 'installed B2 canonical media policies');
+    webControlCentersB1State = projectInstalledB2CanonicalB1Policies({ state: webControlCentersB1State,
+      canonicalRows, transition: policy.web_control_centers_b1_transition, records: installed.records });
+  }
   const evidence = {
     schema_version: 1,
     complete: true,
     phase,
     project_ref: PRODUCTION_PROJECT_REF,
     identity,
+    ...(installedCatalog ? { installed_b2_catalog: installedCatalog } : {}),
     adapter: {
       source_sha256: adapterSourceSha256,
       queries: [
@@ -9828,6 +9985,7 @@ async function captureLegacyProductionSnapshot({
           id: webB1QaC3Requirement.query_id,
           sha256: sha256(webB1QaC3Requirement.query),
         }] : []),
+        ...(installed ? installedB2CatalogQueries() : []),
       ],
     },
     observed_at: new Date(observedAt).toISOString(),
