@@ -1,0 +1,422 @@
+import assert from 'node:assert/strict';
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { posix } from 'node:path';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const hex32 = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+const qaProject = 'https://nelyonqaproof.supabase.co';
+const owner = '11111111-1111-4111-8111-111111111111';
+const assetId = '54000000-0000-4000-8000-000000000002';
+const draftId = '54000000-0000-4000-8000-000000000099';
+const publicPath = post => qaProject + '/functions/v1/get-published-reel-playback/' + post;
+const apiClientModule = 'https://esm.sh/@supabase/supabase-js@2.106.1';
+
+function secret(environment, name) {
+  const value = environment['NELYON_CREATOR_QA_STREAM_' + name]?.trim();
+  assert.ok(value, 'QA provider input missing: ' + name);
+  return value;
+}
+
+function parseJsonScalar(value) {
+  return value == null || value === '' || value === 'null' ? null : JSON.parse(value);
+}
+
+function sqlLiteral(value) {
+  if (typeof value === 'number') {
+    assert.ok(Number.isSafeInteger(value));
+    return String(value);
+  }
+  assert.ok(typeof value === 'string' && /^[a-z0-9_-]{1,100}$/i.test(value));
+  return "'" + value + "'";
+}
+
+// Only adapter transport is synthetic. All owner/visibility decisions execute
+// the actual migrations inside the already isolated disposable PostgreSQL.
+function localEdgeHandlers({ read, roleScalar, first, otherOwner, customerCode, keyId, jwkB64 }) {
+  const sourceDigests = {};
+  const modules = new Map();
+  const handlers = {};
+  let active;
+  const localAnonKey = 'synthetic-local-anon';
+  const localServiceKey = 'synthetic-local-service';
+  const principals = new Map([['Bearer qa-owner', first.actor], ['Bearer qa-other', otherOwner]]);
+  const allowedTables = {
+    video_assets: new Set(['id','owner_id','provider','purpose','visibility','status','deleted_at','cloudflare_uid','hls_url','dash_url','thumbnail_url','provider_metadata','duration_seconds']),
+    video_asset_links: new Set(['asset_id','owner_id','entity_type','entity_id','slot','position']),
+  };
+  function createClient(url, key, options) {
+    assert.ok(url === qaProject && (key === localAnonKey || key === localServiceKey));
+    const actor = principals.get(options?.global?.headers?.Authorization);
+    const role = key === localServiceKey ? 'service_role' : actor ? 'authenticated' : 'anon';
+    return {
+      auth: { async getUser() { return { data: { user: actor ? { id: actor } : null } }; } },
+      async rpc(name, args) {
+        try {
+          const field = name === 'get_published_reel_playback_v1' ? 'p_video_id'
+            : name === 'get_my_publication_draft_v1' ? 'p_draft_id' : null;
+          assert.ok(field && Object.keys(args).length === 1 && uuid(args[field]));
+          assert.ok(role !== 'service_role');
+          const result = roleScalar(role, 'select public.' + name + '(' + sqlLiteral(args[field]) + ')', actor);
+          return { data: parseJsonScalar(result), error: null };
+        } catch {
+          return { data: null, error: { code: 'fixture_rpc_denied' } };
+        }
+      },
+      from(table) {
+        assert.ok(role === 'service_role' && Object.hasOwn(allowedTables, table));
+        let columns, maximum = 2;
+        const filters = [];
+        function rows() {
+          assert.ok(columns && filters.length > 0);
+          const query = 'select coalesce(jsonb_agg(row),' + "'[]'::jsonb) from (select " + columns
+            + ' from public.' + table + ' where ' + filters.join(' and ') + ' limit ' + maximum + ') row';
+          return parseJsonScalar(roleScalar(role, query));
+        }
+        const chain = {
+          select(value) {
+            assert.ok(value === '*' || value.split(',').every(column => allowedTables[table].has(column)));
+            columns = value;
+            return chain;
+          },
+          eq(field, value) {
+            assert.ok(allowedTables[table].has(field));
+            filters.push(field + '=' + sqlLiteral(value));
+            return chain;
+          },
+          async limit(value) {
+            assert.equal(value, 2);
+            maximum = value;
+            const data = rows();
+            return { data, error: null };
+          },
+          async maybeSingle() {
+            const data = rows();
+            assert.ok(data.length <= 1);
+            return { data: data[0] ?? null, error: null };
+          },
+        };
+        return chain;
+      },
+    };
+  }
+  const env = {
+    SUPABASE_URL: qaProject, SUPABASE_ANON_KEY: localAnonKey, SUPABASE_SERVICE_ROLE_KEY: localServiceKey,
+    STREAM_CUSTOMER_CODE: customerCode, STREAM_SIGNING_KEY_ID: keyId, STREAM_SIGNING_KEY_JWK_B64: jwkB64,
+  };
+  const context = vm.createContext({
+    Request, Response, Headers, URL, Date, crypto: globalThis.crypto, TextEncoder, TextDecoder,
+    btoa, atob, AbortSignal,
+    // Edge source must not make provider requests directly during this proof.
+    // All billable delivery is explicitly bounded below by the harness.
+    fetch() { throw new Error('Unexpected Edge transport'); },
+    Deno: { env: { get: name => env[name] }, serve(handler) {
+      assert.ok(active && !handlers[active]);
+      handlers[active] = handler;
+    } },
+  });
+  function load(path) {
+    const cached = modules.get(path);
+    if (cached) return cached.exports;
+    assert.match(path, /^supabase\/functions\/(?:_shared\/[a-zA-Z0-9_-]+\.ts|(?:get-published-reel-playback|get-stream-playback)\/index\.ts)$/);
+    const source = read(path);
+    sourceDigests[path] = sha256(source);
+    const transpiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+    const module = { exports: {} };
+    modules.set(path, module);
+    const execute = vm.runInContext('(function(module,exports,require){' + transpiled + '\n})', context, { filename: path });
+    execute(module, module.exports, name => {
+      if (name === apiClientModule) return { createClient };
+      assert.ok(name.startsWith('./') || name.startsWith('../'));
+      return load(posix.normalize(posix.join(posix.dirname(path), name)));
+    });
+    return module.exports;
+  }
+  active = 'public';
+  load('supabase/functions/get-published-reel-playback/index.ts');
+  active = 'authenticated';
+  load('supabase/functions/get-stream-playback/index.ts');
+  active = null;
+  return {
+    sourceDigests,
+    public(post, kind = 'manifest.m3u8', forged = false) {
+      return handlers.public(new Request(publicPath(post) + '/' + kind,
+        forged ? { headers: { Authorization: 'Bearer qa-owner' } } : {}));
+    },
+    authenticated(body, who) {
+      assert.ok(who === 'owner' || who === 'other');
+      return handlers.authenticated(new Request(qaProject + '/functions/v1/get-stream-playback', {
+        method: 'POST', headers: { Authorization: 'Bearer qa-' + who, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }));
+    },
+  };
+}
+
+async function boundedRead(response, maximum) {
+  assert.ok(response.ok && response.body);
+  const declared = response.headers.get('Content-Length');
+  if (declared !== null) assert.ok(Number(declared) <= maximum);
+  const chunks = [];
+  let size = 0;
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      assert.ok(size <= maximum, 'QA response size limit');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  assert.ok(size > 0);
+  return Buffer.concat(chunks, size);
+}
+
+async function expectDenied(response) {
+  assert.ok([401,403,404].includes(response.status) && !response.headers.get('Location'));
+  await response.body?.cancel();
+  return response.status;
+}
+
+async function expectGrant(response) {
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('Cache-Control') ?? '', /no-store/);
+  const value = await response.json();
+  assert.ok(value.success === true && value.data);
+  return value.data;
+}
+
+export async function prepareSignedReelLiveProviderProof({ read, environment = process.env, fetchImpl }) {
+  // Injected transports are strictly test-only. Their result can never be a
+  // live-provider proof or an activation input.
+  const liveTransport = fetchImpl === undefined;
+  const providerTransport = fetchImpl ?? globalThis.fetch;
+  const account = secret(environment,'ACCOUNT_ID'), token = secret(environment,'TOKEN');
+  const uid = secret(environment,'UID'), keyId = secret(environment,'SIGNING_KEY_ID');
+  const jwkB64 = secret(environment,'SIGNING_KEY_JWK_B64');
+  const expectedName = secret(environment,'NAME');
+  const clipBytes = Number(secret(environment,'CLIP_BYTES'));
+  const clipSha256 = secret(environment,'CLIP_SHA256');
+  assert.ok(hex32(account) && hex32(uid) && hex32(keyId));
+  assert.match(expectedName,/^nelyon-creator-qa-[0-9a-f-]{36}(?:\.[a-z0-9]+)?$/i);
+  assert.ok(Number.isSafeInteger(clipBytes) && clipBytes > 0 && clipBytes <= 200000000 && /^[0-9a-f]{64}$/.test(clipSha256));
+  const {kty,n,e}=JSON.parse(Buffer.from(jwkB64,'base64').toString('utf8'));
+  const publicKey=createPublicKey({key:{kty,n,e},format:'jwk'});
+  // One exact UID GET; never list videos or mutate provider state.
+  const evidence = {
+    version: 1, runtime: 'actual_edge_source_node_vm_with_disposable_postgres',
+    hostedEdgeObserved: false, actualCloudflareStream: liveTransport, syntheticOnly: true,
+    uidSha256: sha256(uid), uploadInputSha256:clipSha256, uploadInputBytes:clipBytes, receipts: {}, deliveries: {},
+  };
+  const apiUrl = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/stream/' + uid;
+  async function providerMetadata() {
+    const response = await providerTransport(apiUrl, {
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000), redirect: 'error',
+    });
+    assert.equal(response.status, 200);
+    const payload = JSON.parse((await boundedRead(response, 262144)).toString('utf8'));
+    const result = payload.result;
+    assert.ok(payload.success === true && result?.uid === uid && result.readyToStream === true
+      && result.requireSignedURLs === true && result.status?.state === 'ready');
+    assert.ok(result.creator === owner && result.meta?.asset_id === assetId && result.meta?.draft_id === draftId);
+    assert.ok(result.meta?.environment === 'development' && result.meta?.purpose === 'publication_draft_video'
+      && result.meta?.name===expectedName);
+    const duration = Number(result.duration);
+    assert.ok(Number.isFinite(duration) && duration > 0 && duration <= 8.5);
+    const stream = new URL(result.playback.hls);
+    assert.ok(stream.protocol === 'https:' && /^customer-[a-z0-9]{3,128}\.cloudflarestream\.com$/.test(stream.hostname)
+      && stream.pathname === '/' + uid + '/manifest/video.m3u8' && stream.port === '' && !stream.search && !stream.hash);
+    const size=Number(result.size);
+    if(Number.isFinite(size)&&size>0) assert.equal(size,clipBytes,'Provider-uploaded size differs from input');
+    return { duration, size:Number.isFinite(size)&&size>0?size:null, host: stream.hostname };
+  }
+
+  const meta = await providerMetadata();
+  const customerCode = meta.host.slice('customer-'.length,-'.cloudflarestream.com'.length);
+  if (environment.NELYON_CREATOR_QA_STREAM_CUSTOMER_CODE) {
+    assert.ok(customerCode === environment.NELYON_CREATOR_QA_STREAM_CUSTOMER_CODE.trim().toLowerCase()
+      .replace(/^customer-/,'').replace(/\.cloudflarestream\.com$/,''));
+  }
+  evidence.durationSeconds = meta.duration;
+  evidence.providerReportedBytes=meta.size;
+  evidence.providerReady = true;
+  evidence.providerSignedOnly = true;
+  function streamUrl(url) {
+    const parsed = new URL(url);
+    assert.ok(parsed.protocol === 'https:' && parsed.hostname === meta.host && parsed.port === ''
+      && !parsed.username && !parsed.password && !parsed.hash);
+    return parsed;
+  }
+  function checkToken(tokenValue) {
+    const parts=tokenValue.split('.');
+    assert.ok(parts.length===3 && parts.every(part=>/^[A-Za-z0-9_-]+$/.test(part)));
+    const claims=JSON.parse(Buffer.from(parts[1],'base64url').toString('utf8'));
+    const header=JSON.parse(Buffer.from(parts[0],'base64url').toString('utf8'));
+    assert.ok(header.alg==='RS256' && header.kid===keyId && claims.sub===uid && claims.kid===keyId);
+    assert.ok(Number.isSafeInteger(claims.exp) && claims.exp>Date.now()/1000 && claims.exp<=Date.now()/1000+301);
+    assert.ok(verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),publicKey,Buffer.from(parts[2],'base64url')));
+  }
+  function authorizedResource(url, type) {
+    const parsed=streamUrl(url);
+    assert.ok(!parsed.pathname.includes('%'));
+    const parts=parsed.pathname.slice(1).split('/');
+    const first=parts.shift();
+    assert.ok(parts.length>=2 && parts.every(part=>/^[A-Za-z0-9_.-]+$/.test(part)));
+    checkToken(first);
+    if(type==='manifest') assert.ok(parts[0]==='manifest' && /\.m3u8$/.test(parts.at(-1)));
+    else if(type==='segment') assert.ok(['manifest','segments'].includes(parts[0]) && /\.(?:m4s|ts|mp4|aac)$/.test(parts.at(-1)));
+    else if(type==='thumbnail') assert.ok(parts.join('/')==='thumbnails/thumbnail.jpg');
+    else assert.fail('Invalid resource class');
+    return parsed;
+  }
+  async function providerFetch(url,type) {
+    if(type==='unsigned') {
+      const parsed=streamUrl(url);
+      assert.ok(parsed.pathname==='/'+uid+'/manifest/video.m3u8' && !parsed.search);
+    } else authorizedResource(url,type);
+    return providerTransport(url, { signal: AbortSignal.timeout(15_000), redirect: 'error' });
+  }
+  async function unsignedCheck() {
+    const response = await providerFetch('https://' + meta.host + '/' + uid + '/manifest/video.m3u8','unsigned');
+    assert.ok([400,401,403,404].includes(response.status), 'Unsigned Stream manifest did not fail closed');
+    await response.body?.cancel();
+    return response.status;
+  }
+
+  evidence.unsignedBeforeStatus = await unsignedCheck();
+  let edge;
+  let stage = 'provider_ready';
+  function checkSignedUrl(value, suffix) {
+    const parsed = streamUrl(value);
+    const match = /^\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\//.exec(parsed.pathname);
+    assert.ok(match && parsed.pathname.endsWith(suffix) && !parsed.search);
+    checkToken(match[1]);
+  }
+  async function signedManifest(url, tag) {
+    const response = await providerFetch(url,'manifest');
+    assert.equal(response.status, 200);
+    const bytes = await boundedRead(response, 262144);
+    const playlist = bytes.toString('utf8');
+    assert.match(playlist, /^#EXTM3U/);
+    evidence.deliveries[tag] = { status: response.status, bytes: bytes.length, sha256: sha256(bytes) };
+    return playlist;
+  }
+  async function postMedia(url) {
+    // At most two nested playlist reads, one segment and one thumbnail read.
+    let playlist = await signedManifest(url,'publishedManifest');
+    let playlistUrl = url;
+    for (let depth=0; playlist.includes('#EXT-X-STREAM-INF:') && depth<2; depth++) {
+      const lines = playlist.split(/\r?\n/).map(line=>line.trim());
+      const marker = lines.findIndex(line=>line.startsWith('#EXT-X-STREAM-INF:'));
+      const uri = lines.slice(marker+1).find(line=>line && !line.startsWith('#'));
+      assert.ok(uri);
+      playlistUrl = streamUrl(new URL(uri,playlistUrl)).href;
+      playlist = await signedManifest(playlistUrl,'variantManifest'+depth);
+    }
+    const lines = playlist.split(/\r?\n/).map(line=>line.trim());
+    const marker = lines.findIndex(line=>line.startsWith('#EXTINF:'));
+    assert.ok(marker>=0);
+    const advertisedSeconds = Number(lines[marker].slice(8).split(',')[0]);
+    assert.ok(Number.isFinite(advertisedSeconds) && advertisedSeconds > 0 && advertisedSeconds <= 8.5);
+    const segment = lines.slice(marker+1).find(line=>line && !line.startsWith('#'));
+    assert.ok(segment);
+    const response = await providerFetch(streamUrl(new URL(segment, playlistUrl)).href,'segment');
+    assert.equal(response.status, 200);
+    const bytes = await boundedRead(response, 16 * 1024 * 1024);
+    assert.ok(bytes[0]===0x47 || ['styp','moof','ftyp','sidx'].includes(bytes.subarray(4,8).toString('ascii')),
+      'Provider segment was not an MPEG-TS or fMP4 media segment');
+    evidence.deliveries.videoSegment = { status: response.status, advertisedSeconds, bytes: bytes.length, sha256: sha256(bytes) };
+  }
+  async function checkPublicDenied(post, label) {
+    evidence.receipts[label] = await expectDenied(await edge.public(post,'manifest.m3u8',true));
+  }
+  function bind(context) {
+    assert.equal(context.first.actor,owner);
+    stage = 'draft_authorization';
+    edge = localEdgeHandlers({ read, ...context, customerCode, keyId, jwkB64 });
+    evidence.exactEdgeSourceSha256 = edge.sourceDigests;
+  }
+
+  return {
+    asset: {
+      uid, durationSeconds: meta.duration, assetId, draftId,
+      sizeBytes: clipBytes,
+    },
+    stage: () => stage,
+    async beforeCommit(context) {
+      bind(context);
+      const { first } = context;
+      await checkPublicDenied(first.draft.id, 'preCommitPublicDenied');
+      evidence.receipts.nonOwnerDraftDenied = await expectDenied(await edge.authenticated({draft_id:first.draft.id},'other'));
+      const grant = await expectGrant(await edge.authenticated({draft_id:first.draft.id},'owner'));
+      assert.ok(grant.draftId===first.draft.id && grant.assetId===first.asset);
+      checkSignedUrl(grant.hlsUrl,'/manifest/video.m3u8');
+      await signedManifest(grant.hlsUrl,'ownerDraftManifest');
+      evidence.receipts.ownerDraftAuthorized = true;
+    },
+    async afterCommit({ post, first, roleScalar }) {
+      stage = 'published_provider_playback';
+      const receipt = parseJsonScalar(roleScalar('anon',"select public.get_published_reel_playback_v1('"+post+"')"));
+      assert.ok(receipt?.post_id===post && receipt.asset_id===first.asset && receipt.owner_id===first.actor);
+      evidence.receiptSha256 = sha256(JSON.stringify(receipt));
+      const response = await edge.public(post);
+      assert.equal(response.status,307);
+      assert.match(response.headers.get('Cache-Control')??'',/no-store/);
+      const url = response.headers.get('Location');
+      checkSignedUrl(url,'/manifest/video.m3u8');
+      await postMedia(url);
+      const thumbnail = await edge.public(post,'thumbnail.jpg');
+      assert.equal(thumbnail.status,307);
+      assert.match(thumbnail.headers.get('Cache-Control')??'',/no-store/);
+      const thumbnailUrl=thumbnail.headers.get('Location');
+      checkSignedUrl(thumbnailUrl,'/thumbnails/thumbnail.jpg');
+      const thumbnailResponse=await providerFetch(thumbnailUrl,'thumbnail');
+      assert.equal(thumbnailResponse.status,200);
+      const thumbnailBytes=await boundedRead(thumbnailResponse,4*1024*1024);
+      assert.ok(thumbnailBytes[0]===0xff && thumbnailBytes[1]===0xd8);
+      evidence.deliveries.thumbnail={status:thumbnailResponse.status,bytes:thumbnailBytes.length,sha256:sha256(thumbnailBytes)};
+      const grant=await expectGrant(await edge.authenticated({post_id:post},'other'));
+      assert.ok(grant.postId===post);
+      checkSignedUrl(grant.hlsUrl,'/manifest/video.m3u8');
+      evidence.receipts.publicRedirect = response.status;
+      evidence.receipts.authenticatedPostAuthorized = true;
+      const rechecked=await providerMetadata();
+      assert.ok(rechecked.duration===meta.duration && rechecked.host===meta.host && rechecked.size===meta.size);
+      evidence.unsignedAfterStatus=await unsignedCheck();
+    },
+    async afterPrivate({post}) {
+      stage='private_profile_authorization';
+      await checkPublicDenied(post,'privateProfilePublicDenied');
+      evidence.receipts.privateProfileNonFollowerDenied=await expectDenied(await edge.authenticated({post_id:post},'other'));
+    },
+    async afterFollow({post}) {
+      stage='follower_authorization';
+      const grant=await expectGrant(await edge.authenticated({post_id:post},'other'));
+      assert.ok(grant.postId===post);
+      checkSignedUrl(grant.hlsUrl,'/manifest/video.m3u8');
+      evidence.receipts.followerAuthorized=true;
+    },
+    async afterBlock({post}) {
+      stage='blocked_viewer_authorization';
+      evidence.receipts.blockedViewerDenied=await expectDenied(await edge.authenticated({post_id:post},'other'));
+    },
+    async afterModeration({post}) {
+      stage='moderation_authorization';
+      await checkPublicDenied(post,'moderatedPublicDenied');
+      evidence.receipts.moderatedOwnerDenied=await expectDenied(await edge.authenticated({post_id:post},'owner'));
+    },
+    finish({checks}) {
+      stage='final';
+      evidence.sqlChecks=checks;
+      evidence.providerWrites=0;
+      evidence.providerVideoSegmentsFetched=1;
+      return { ...evidence, evidenceSha256:sha256(JSON.stringify(evidence)) };
+    },
+  };
+}

@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { createWebControlDisposablePostgres } from './web-control-centers-disposable-postgres.mjs';
 
 const repo=resolve(import.meta.dirname,'..');
-const database=createWebControlDisposablePostgres('c2real');
+let database;
 
 const read=relative=>readFileSync(join(repo,relative),'utf8');
 const oneMigration=suffix=>{
@@ -53,13 +53,23 @@ const streamMatch=/const streamSetup=`([\s\S]*?)`;/.exec(c1Proof);
 assert.ok(streamMatch,'C1 effective Stream predecessor schema unavailable');
 const streamSetup=streamMatch[1].replace('${storyCleanupWrapper}',()=>storyCleanupWrapper);
 
-let failure,checks=0;
+const liveRequested=process.argv.includes('--live-provider');
+let liveProvider, failure,checks=0;
 const sql=(source,allow=false)=>database.sql(source,allow);
 const scalar=source=>sql(source).stdout.trim();
 const asRole=(role,source,actor=null,allow=false)=>sql(`begin;set local role ${role};${actor?`select pg_catalog.set_config('request.jwt.claim.sub','${actor}',true);`:''}${source};commit;`,allow);
 const roleScalar=(role,source,actor=null)=>asRole(role,source,actor).stdout.trim().split(/\r?\n/).filter(line=>line!==actor).at(-1);
 const denied=(role,source,pattern,actor=null)=>{const result=asRole(role,source,actor,true);assert.notEqual(result.status,0);assert.match(result.stderr,new RegExp(pattern,'i'));checks++;};
 try{
+  if(liveRequested) {
+    const {prepareSignedReelLiveProviderProof}=await import('./prove-web-control-centers-signed-reel-live-provider.mjs');
+    try { liveProvider=await prepareSignedReelLiveProviderProof({read}); } finally {
+      for(const name of Object.keys(process.env)) {
+        if(name.startsWith('NELYON_CREATOR_QA_STREAM_')) delete process.env[name];
+      }
+    }
+  }
+  database=createWebControlDisposablePostgres('c2real');
   await database.start();
   sql(setup);
   sql(read('supabase/migrations/20261102065812_web_control_centers_b1_publication_drafts.sql'));
@@ -71,9 +81,19 @@ try{
   sql(read(c1Path));
   sql('create table private.content_safety_scans(id uuid primary key default gen_random_uuid())');
   sql(read(c2Path));
-  checks+=proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owner,otherOwner});
+  checks+=await proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owner,otherOwner,liveProvider});
 }catch(error){failure=error;}finally{
-  database.stop();
+  database?.stop();
 }
-if(failure) throw failure;
-console.log('SIGNED_REEL_CANDIDATE_DISPOSABLE_PASS '+JSON.stringify({checks,runtime:'docker-postgres17',containerRemoved:true}));
+if(failure) {
+  if(!liveRequested) throw failure;
+  // Never expose raw provider URLs, JWK, token, UID, SQL or SDK errors.
+  console.error('SIGNED_REEL_LIVE_PROVIDER_FAIL '+JSON.stringify({stage:liveProvider?.stage()??'provider_setup',containerRemoved:true}));
+  process.exitCode=1;
+} else if(liveProvider) {
+  const evidence=liveProvider.finish({checks});
+  const marker=evidence.actualCloudflareStream?'SIGNED_REEL_LIVE_PROVIDER_PASS':'SIGNED_REEL_SIMULATED_TRANSPORT_PASS';
+  console.log(marker+' '+JSON.stringify({...evidence,containerRemoved:true}));
+} else {
+  console.log('SIGNED_REEL_CANDIDATE_DISPOSABLE_PASS '+JSON.stringify({checks,runtime:'docker-postgres17',containerRemoved:true}));
+}

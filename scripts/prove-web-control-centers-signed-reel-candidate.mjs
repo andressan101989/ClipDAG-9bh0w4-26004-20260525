@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 
 // Executed only inside the existing disposable C2 predecessor-chain proof.
-// Postgres is real; no provider, pg_net transport, or cron engine is contacted.
-export function proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owner,otherOwner}) {
+// PostgreSQL is real. Default proof does not contact a provider, pg_net or cron.
+// The explicitly requested provider proof additionally verifies one synthetic video.
+export async function proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owner,otherOwner,liveProvider=null}) {
   const draftCommandPrefix='54000000-0000-4000-8000-';
   let next=0,checks=0;
   const command=()=>draftCommandPrefix+String(++next).padStart(12,'0');
@@ -32,11 +33,21 @@ export function proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owne
     "create function private.reconcile_committed_signed_reel_analysis_v1(p_post_id uuid) returns void language plpgsql set search_path='' as $$"+
     "begin if private.committed_signed_reel_asset_v1(p_post_id) is null then raise exception 'uncommitted reel'; end if;"+
     "insert into private.signed_reel_proof_analysis values(p_post_id); end;$$;");
-  function newReel(actor,name) {
+  function newReel(actor,name,providerAsset=null) {
+    if(providerAsset)sql("alter table private.publication_drafts alter column id set default '"+providerAsset.draftId+"'::uuid");
     const draft=JSON.parse(roleScalar('authenticated',"select public.create_my_publication_draft_v1('"+command()+"','reel','"+name+"','Sin musica','{}','{}'::uuid[])",actor));
     const asset=command();
-    assert.match(scalar("select private.reserve_publication_draft_video_upload_v1('"+actor+"','"+draft.id+"','"+asset+"','video/mp4',1048576,'draft.mp4',null,1)"),/created|reserved/);
-    sql("update public.video_assets set cloudflare_uid='synthetic-"+asset+"',status='ready',duration_seconds=59,ready_at=clock_timestamp(),provider_status='ready',provider_metadata=provider_metadata||'{\"require_signed_urls\":true}'::jsonb where id='"+asset+"'");
+    if(providerAsset) {
+      sql('alter table private.publication_drafts alter column id set default gen_random_uuid()');
+      assert.ok(draft.id===providerAsset.draftId && asset===providerAsset.assetId);
+    }
+    const size=providerAsset?.sizeBytes??1048576;
+    const uid=providerAsset?.uid??'synthetic-'+asset;
+    const duration=providerAsset?.durationSeconds??59;
+    assert.ok(/^[0-9a-f-]{36}$/.test(draft.id)&&/^[a-zA-Z0-9_-]{1,128}$/.test(uid));
+    assert.ok(Number.isFinite(duration)&&duration>0&&duration<=60&&Number.isSafeInteger(size)&&size>0&&size<=200000000);
+    assert.match(scalar("select private.reserve_publication_draft_video_upload_v1('"+actor+"','"+draft.id+"','"+asset+"','video/mp4',"+size+",'draft.mp4',null,1)"),/created|reserved/);
+    sql("update public.video_assets set cloudflare_uid='"+uid+"',status='ready',duration_seconds="+duration+",ready_at=clock_timestamp(),provider_status='ready',provider_metadata=provider_metadata||'{\"require_signed_urls\":true}'::jsonb where id='"+asset+"'");
     return {draft,asset,actor};
   }
   const due="(pg_catalog.clock_timestamp() at time zone 'UTC'+interval '1 day')::timestamp";
@@ -55,7 +66,25 @@ export function proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owne
 
   assert.equal(roleScalar('authenticated','select public.get_my_publication_reel_schedule_capability_v1()',owner),'f');
   assert.equal(scalar("select publication_boundary_enabled::text from private.publication_reel_schedule_policy"),'false');
-  const first=newReel(owner,'first');
+  async function withSupabaseServiceRole(action) {
+    // The predecessor fixture intentionally has NOBYPASSRLS. Reproduce the
+    // hosted Supabase service role attribute during Edge transport only.
+    assert.equal(scalar("select rolbypassrls from pg_roles where rolname='service_role'"),'f');
+    sql('alter role service_role bypassrls');
+    try { return await action(); } finally { sql('alter role service_role nobypassrls'); }
+  }
+  const first=newReel(owner,'first',liveProvider?.asset??null);
+  if(liveProvider) {
+    const analysis=read('supabase/migrations/20261221195114_web_control_centers_signed_reel_content_analysis.sql');
+    sql("create or replace function auth.role() returns text language sql stable as $$ select current_setting('request.jwt.claim.role',true) $$;");
+    sql(extract(analysis,'create function public.is_committed_signed_reel_source_v1(', '$$'));
+    sql('alter function public.is_committed_signed_reel_source_v1(uuid,uuid,text) owner to postgres;'+
+      'revoke all on function public.is_committed_signed_reel_source_v1(uuid,uuid,text) from public,anon,authenticated,service_role;'+
+      'grant execute on function public.is_committed_signed_reel_source_v1(uuid,uuid,text) to service_role;');
+    const sourceGuard="select set_config('request.jwt.claim.role','service_role',true);select public.is_committed_signed_reel_source_v1('"+first.draft.id+"','"+first.asset+"','"+liveProvider.asset.uid+"')";
+    denied('service_role',sourceGuard,'signed_reel_source_not_committed');checks++;
+    await withSupabaseServiceRole(()=>liveProvider.beforeCommit({first,owner,otherOwner,roleScalar}));
+  }
   denied('authenticated',scheduleSql(first),'publication_reel_schedule_not_proven',owner);
   assert.equal(scalar("select count(*) from private.publication_schedules"),'0');checks++;
 
@@ -89,6 +118,14 @@ export function proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owne
   assert.equal(scalar("select private.committed_signed_reel_asset_v1('"+post+"')"),first.asset);
   const visible=JSON.parse(roleScalar('anon',"select public.get_published_reel_playback_v1('"+post+"')"));
   assert.deepEqual(visible,{post_id:post,asset_id:first.asset,owner_id:owner});checks+=4;
+  if(liveProvider) {
+    const sourceGuard="select set_config('request.jwt.claim.role','service_role',true);select public.is_committed_signed_reel_source_v1('"+post+"','"+first.asset+"','"+liveProvider.asset.uid+"')";
+    assert.equal(roleScalar('service_role',sourceGuard),'t');
+    denied('authenticated',sourceGuard,'permission denied',otherOwner);
+    const wrongUid=liveProvider.asset.uid.replace(/^./,character=>character==='0'?'1':'0');
+    denied('service_role',sourceGuard.replace(liveProvider.asset.uid,wrongUid),'video_analysis_source_unavailable');checks++;
+    await withSupabaseServiceRole(()=>liveProvider.afterCommit({post,first,roleScalar}));
+  }
 
   sql("update private.publication_schedules set claim_expires_at=clock_timestamp()-interval '1 second' where id='"+s1.id+"'");
   assert.deepEqual(publish(c1),posted);
@@ -99,11 +136,14 @@ export function proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owne
   sql("update public.user_profiles set is_private=true where id='"+owner+"'");
   assert.equal(roleScalar('anon',"select public.get_published_reel_playback_v1('"+post+"') is null"),'t');
   assert.equal(roleScalar('authenticated',"select public.get_published_reel_playback_v1('"+post+"') is null",otherOwner),'t');
+  if(liveProvider) await withSupabaseServiceRole(()=>liveProvider.afterPrivate({post}));
   sql("insert into public.follows values('"+otherOwner+"','"+owner+"')");
   assert.equal(JSON.parse(roleScalar('authenticated',"select public.get_published_reel_playback_v1('"+post+"')",otherOwner)).asset_id,first.asset);
+  if(liveProvider) await withSupabaseServiceRole(()=>liveProvider.afterFollow({post}));
   sql("insert into public.blocked_users values('"+owner+"','"+otherOwner+"')");
   assert.equal(roleScalar('authenticated',"select public.get_published_reel_playback_v1('"+post+"') is null",otherOwner),'t');
   assert.equal(roleScalar('authenticated','select public.get_my_publication_reel_schedule_capability_v1()',owner),'f');
+  if(liveProvider) await withSupabaseServiceRole(()=>liveProvider.afterBlock({post}));
   const privateDraft=newReel(owner,'private-owner');
   denied('authenticated',scheduleSql(privateDraft),'content_blocked',owner);
   sql("update public.user_profiles set is_private=false where id='"+owner+"'");checks+=3;
@@ -112,6 +152,7 @@ export function proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owne
   sql("insert into private.admin_content_moderation_state values('video','"+post+"','hidden')");
   assert.equal(roleScalar('anon',"select public.get_published_reel_playback_v1('"+post+"') is null"),'t');
   assert.equal(roleScalar('authenticated',"select public.get_published_reel_playback_v1('"+post+"') is null",owner),'t');
+  if(liveProvider) await withSupabaseServiceRole(()=>liveProvider.afterModeration({post}));
   sql("delete from private.admin_content_moderation_state where target_id='"+post+"'");checks++;
 
   const cancellable=newReel(owner,'cancelled'),s2=schedule(cancellable),c2=claim(s2);
