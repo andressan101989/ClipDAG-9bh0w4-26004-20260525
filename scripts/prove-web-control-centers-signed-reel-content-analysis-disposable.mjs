@@ -2,44 +2,26 @@
 // The fixture supplies explicit receipt-authority results and stub existing external
 // reconciliation consumers; no production URL, data or credential is accepted.
 import assert from 'node:assert/strict';
-import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { readFileSync, readdirSync } from 'node:fs';
+import { createWebControlDisposablePostgres } from './web-control-centers-disposable-postgres.mjs';
 
 const repo=resolve(import.meta.dirname,'..');
-const scratch='D:/CodexTemp/web-control-centers-signed-reel-analysis';
-const pgBin='D:/CodexTemp/postgres-17.11-disposable/pgsql/bin';
 const sourceNames=readdirSync(join(repo,'supabase/migrations')).filter(name=>name.endsWith('_web_control_centers_signed_reel_content_analysis.sql'));
 assert.equal(sourceNames.length,1);
-assert.ok(existsSync(join(pgBin,'postgres.exe')));
-mkdirSync(scratch,{recursive:true});
-const cluster=mkdtempSync(join(scratch,'cluster-'));
-const socket=createServer();await new Promise((resolve,reject)=>socket.once('error',reject).listen(0,'127.0.0.1',resolve));
-const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));
-const environment={...process.env,TEMP:scratch,TMP:scratch};
-for(const key of Object.keys(environment))if(/^(PG|SUPABASE|CLOUDFLARE|GITHUB)/i.test(key))delete environment[key];
-Object.assign(environment,{PGHOST:'127.0.0.1',PGHOSTADDR:'127.0.0.1',PGCONNECT_TIMEOUT:'3',PGSSLMODE:'disable'});
-const psqlArgs=['-h','127.0.0.1','-p',String(port),'-U','postgres','-d','postgres','-X','-qAt','-v','ON_ERROR_STOP=1'];
-const run=(tool,args,source)=> {
-  const output=spawnSync(join(pgBin,tool+'.exe'),args,{input:source,encoding:'utf8',timeout:60000,windowsHide:true,maxBuffer:1024*1024,env:environment,stdio:tool==='pg_ctl'?'ignore':'pipe'});
-  if(output.error||output.status!==0)throw Error(tool+' failed: '+(output.error?.message??output.stderr));
-  return (output.stdout??'').trim();
-};
-const sql=source=>run('psql',psqlArgs,source);
+const database=createWebControlDisposablePostgres('postgres');
+const sql=source=>database.sql(source).stdout.trim();
 const file=path=>readFileSync(join(repo,path),'utf8');
 const id=(type,n)=>type+'0000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const owner=id('a',1),posts=[1,2,3,4].map(n=>id('b',n)),assets=[1,2,3,4,5].map(n=>id('c',n));
 const uid=n=>String(n).repeat(32);
 const scalar=source=>sql(source);
-let checks=0,started=false;
+let checks=0;
 const expect=(value,expected)=>{assert.equal(value,expected);checks++;};
 const throws=source=>{assert.throws(()=>sql(source),/psql failed/);checks++;};
 
 try {
-  run('initdb',['-D',cluster,'-U','postgres','-A','trust','--no-locale','--encoding=UTF8','--no-sync']);
-  started=true;
-  run('pg_ctl',['-D',cluster,'-l',join(cluster,'server.log'),'-o','-h 127.0.0.1 -p '+port+' -c fsync=off -c synchronous_commit=off -c full_page_writes=off','-w','-t','30','start']);
+  await database.start();
   sql(file('tests/fixtures/web-control-centers-signed-reel-content-analysis-disposable.sql'));
   const envSql=file('supabase/migrations/'+sourceNames[0]);
   sql(envSql);
@@ -88,9 +70,7 @@ try {
   throws("set role service_role;set request.jwt.claim.role='service_role';"+permitted);
   expect(scalar("select private.content_safety_visual_source('video','"+posts[0]+"')->>'kind'"),'not_configured');
   throws("select private.reconcile_committed_signed_reel_analysis_v1('"+posts[0]+"')");
-  console.log(JSON.stringify({result:'PASS',checks,fixture:'postgres-17: real successor SQL / isolated committed-link and consumer fixtures',productionCalls:0}));
 } finally {
-  if(started)run('pg_ctl',['-D',cluster,'-w','-t','30','stop','-m','fast']);
-  const real=realpathSync(cluster),parent=realpathSync(scratch);
-  if(resolve(real,'..')===parent && real.slice(parent.length+1).startsWith('cluster-'))rmSync(cluster,{recursive:true,force:true});
+  database.stop();
 }
+console.log(JSON.stringify({result:'PASS',checks,fixture:'docker-postgres17: real successor SQL / isolated committed-link and consumer fixtures',productionCalls:0,containerRemoved:true}));

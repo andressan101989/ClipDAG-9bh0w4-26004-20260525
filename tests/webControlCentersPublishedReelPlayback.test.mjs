@@ -174,3 +174,157 @@ test('native marker and returned grant require exact project, row, signed token 
   const native=read('components/feature/VideoCard.native.tsx');
   assert.match(native,/const videoUrl = publishedReel\.scheduled \? publishedReel\.grant\?\.hlsUrl \?\? '' : originalVideoUrl/);
 });
+
+test('scheduled Reel locator is recognized in owner content tabs and profile video badges',()=>{
+  const api=execute('services/publishedReelPlayback.ts',{'@/template':{getSupabaseClient:()=>({})}});
+  assert.equal(api.isPublishedReelLocatorPath(project+path),true);
+  assert.equal(api.isPublishedReelLocatorPath(project+path.replace('/manifest.m3u8','/thumbnail.jpg')),false);
+  assert.equal(api.isPublishedReelLocatorPath('https://media.example.com/photo.jpg'),false);
+  assert.equal(api.isPublishedReelLocatorPath(null),false);
+  const content=read('app/my-content.tsx');
+  const profile=read('app/(tabs)/profile.tsx');
+  assert.match(content,/const isVideo = !!\(isPublishedReelLocatorPath\(video\.videoUrl\) \|\|/);
+  assert.match(content,/return isPublishedReelLocatorPath\(url\) \|\| url\.match/);
+  assert.match(content,/const isVid = isPublishedReelLocatorPath\(url\) \|\| url\.match/);
+  assert.match(content,/return !isVid \|\| isCarousel/);
+  assert.match(profile,/\(isPublishedReelLocatorPath\(video\.videoUrl\) \|\| video\.videoUrl\?\.match/);
+});
+
+test('only explicit transport errors are transient and viewer identity must still match',async()=>{
+  let currentViewer=viewerId;
+  let invocationError;
+  let changeViewer=false;
+  const client={
+    auth:{async getSession(){return {data:{session:{user:{id:currentViewer}}},error:null};}},
+    functions:{async invoke(){
+      if(changeViewer)currentViewer=ownerId;
+      if(invocationError)return {data:null,error:invocationError};
+      return {data:{success:true,data:{postId,...grant}},error:null};
+    }},
+  };
+  const api=execute('services/publishedReelPlayback.ts',{'@/template':{getSupabaseClient:()=>client}});
+  for(const error of [
+    {name:'FunctionsFetchError'},
+    {name:'FunctionsHttpError',context:{status:408}},
+    {name:'FunctionsHttpError',context:{status:429}},
+    {name:'FunctionsHttpError',context:{status:503}},
+    {name:'FunctionsRelayError',context:{status:502}},
+  ]){
+    invocationError=error;
+    await assert.rejects(api.getPublishedReelPlayback(postId,viewerId),error=>error instanceof api.PublishedReelPlaybackTransientError);
+  }
+  for(const error of [
+    {name:'FunctionsHttpError',context:{status:401}},
+    {name:'FunctionsHttpError',context:{status:403}},
+    {name:'FunctionsHttpError',context:{status:404}},
+    {name:'FunctionsRelayError',context:{status:403}},
+    {name:'UnexpectedError',context:{status:503}},
+  ]){
+    invocationError=error;
+    await assert.rejects(api.getPublishedReelPlayback(postId,viewerId),error=>!(error instanceof api.PublishedReelPlaybackTransientError));
+  }
+  invocationError={name:'FunctionsFetchError'};
+  changeViewer=true;
+  await assert.rejects(api.getPublishedReelPlayback(postId,viewerId),error=>
+    error.message==='published_reel_viewer_changed'&&!(error instanceof api.PublishedReelPlaybackTransientError));
+});
+
+function playbackHook(outcomes) {
+  const service=execute('services/publishedReelPlayback.ts',{'@/template':{getSupabaseClient:()=>({})}});
+  let time=0,calls=0,bound=null,cleanup;
+  let nextTimer=0;
+  const timers=new Map();
+  const fakeDate=class extends Date { static now(){return time;} };
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  const api=execute('components/feature/usePublishedReelMedia.ts',{
+    'react':{
+      useState(){return [bound,value=>{bound=value;}];},
+      useEffect(effect){cleanup=effect();},
+    },
+    '@/services/publishedReelPlayback':{
+      ...service,
+      isPublishedReelLocator:()=>true,
+      async getPublishedReelPlayback(id,viewer){
+        assert.equal(id,postId);assert.equal(viewer,viewerId);
+        const outcome=outcomes[calls++];
+        if(outcome==='transient')throw new service.PublishedReelPlaybackTransientError();
+        if(outcome==='denied')throw new Error('published_reel_unavailable');
+        if(typeof outcome==='function')return outcome();
+        assert.equal(typeof outcome,'number','unexpected playback request');
+        return {postId,...grant,expiresAt:new Date(time+outcome).toISOString()};
+      },
+    },
+  },{
+    Date:fakeDate,
+    setTimeout(callback,delay){
+      const id=++nextTimer;timers.set(id,{at:time+delay,callback});return id;
+    },
+    clearTimeout(id){timers.delete(id);},
+  });
+  async function advance(ms){
+    const until=time+ms;
+    while(true){
+      const next=[...timers.entries()].filter(([,timer])=>timer.at<=until)
+        .sort(([,a],[,b])=>a.at-b.at)[0];
+      if(!next)break;
+      const [id,timer]=next;timers.delete(id);time=timer.at;
+      timer.callback();await settle();
+    }
+    time=until;await settle();
+  }
+  api.usePublishedReelMedia(project+path,postId,viewerId,true);
+  return {settle,advance,bound:()=>bound,calls:()=>calls,timers:()=>timers.size,cleanup:()=>cleanup()};
+}
+
+test('a transient initial grant failure retries and then plays',async()=>{
+  const hook=playbackHook(['transient',60_000]);
+  await hook.settle();
+  assert.equal(hook.bound(),null);
+  assert.equal(hook.calls(),1);
+  await hook.advance(1_000);
+  assert.equal(hook.calls(),2);
+  assert.equal(hook.bound().grant.postId,postId);
+  hook.cleanup();assert.equal(hook.timers(),0);
+});
+
+test('a transient refresh preserves a valid grant but a subsequent denial clears it',async()=>{
+  const hook=playbackHook([40_000,'transient','denied']);
+  await hook.settle();
+  const active=hook.bound();
+  await hook.advance(10_000);
+  assert.equal(hook.calls(),2);
+  assert.equal(hook.bound(),active);
+  await hook.advance(1_000);
+  assert.equal(hook.calls(),3);
+  assert.equal(hook.bound(),null);
+  assert.equal(hook.timers(),0);
+  hook.cleanup();
+});
+
+test('refresh retries are bounded and grant expires even when refresh stays unavailable',async()=>{
+  const hook=playbackHook([40_000,'transient','transient','transient','transient']);
+  await hook.settle();
+  const active=hook.bound();
+  await hook.advance(39_999);
+  assert.equal(hook.calls(),5);
+  assert.equal(hook.bound(),active);
+  await hook.advance(1);
+  assert.equal(hook.bound(),null);
+  assert.equal(hook.timers(),0);
+  hook.cleanup();
+});
+
+test('the prior grant expires during a pending refresh and stale replies cannot revive a disposed hook',async()=>{
+  let finish;
+  const pending=new Promise(resolve=>{finish=resolve;});
+  const hook=playbackHook([40_000,()=>pending]);
+  await hook.settle();
+  await hook.advance(40_000);
+  assert.equal(hook.calls(),2);
+  assert.equal(hook.bound(),null);
+  hook.cleanup();
+  finish({postId,...grant,expiresAt:new Date(100_000).toISOString()});
+  await hook.settle();
+  assert.equal(hook.bound(),null);
+  assert.equal(hook.timers(),0);
+});

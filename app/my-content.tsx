@@ -24,6 +24,7 @@ import type {
   ReschedulePublicationInput, PublicationScheduleCommand,
 } from '@/services/publicationScheduleService';
 import { getMediaUrl } from '@/services/mediaService';
+import { isPublishedReelLocatorPath } from '@/services/publishedReelPlayback';
 
 const { width: SCREEN_W } = Dimensions.get('window');
 const GRID_GAP = 2;
@@ -130,7 +131,7 @@ interface ContentItemProps {
 }
 
 const ContentItem = React.memo(function ContentItem({ video, onPress, onLongPress }: ContentItemProps) {
-  const isVideo = !!(video.videoUrl?.match(/\.(mp4|mov|avi|mkv|webm)$/i) ||
+  const isVideo = !!(isPublishedReelLocatorPath(video.videoUrl) || video.videoUrl?.match(/\.(mp4|mov|avi|mkv|webm)$/i) ||
     video.videoUrl?.includes('gtv-videos-bucket') ||
     video.videoUrl?.includes('/videos/'));
   const isCarousel = Array.isArray((video as any).mediaUrls) && (video as any).mediaUrls.length > 1;
@@ -594,7 +595,7 @@ export default function MyContentScreen() {
 
   const myReels = useMemo(() => myVideos.filter(v => {
     const url = v.videoUrl || '';
-    return url.match(/\.(mp4|mov|avi|mkv|webm)$/i) ||
+    return isPublishedReelLocatorPath(url) || url.match(/\.(mp4|mov|avi|mkv|webm)$/i) ||
       url.includes('gtv-videos-bucket') ||
       url.includes('/videos/');
   }), [myVideos]);
@@ -602,7 +603,7 @@ export default function MyContentScreen() {
   const myPosts = useMemo(() => myVideos.filter(v => {
     const url = v.videoUrl || '';
     const isCarousel = Array.isArray((v as any).mediaUrls) && (v as any).mediaUrls.length > 1;
-    const isVid = url.match(/\.(mp4|mov|avi|mkv|webm)$/i) ||
+    const isVid = isPublishedReelLocatorPath(url) || url.match(/\.(mp4|mov|avi|mkv|webm)$/i) ||
       url.includes('gtv-videos-bucket') || url.includes('/videos/');
     return !isVid || isCarousel;
   }), [myVideos]);

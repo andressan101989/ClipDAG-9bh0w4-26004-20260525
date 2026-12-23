@@ -36,6 +36,7 @@ import {
 } from '@/services/mediaService';
 import type { VideoWithMeta } from '@/contexts/FeedContext';
 import { fetchCreatorVideoFeed } from '@/services/creatorService';
+import { isPublishedReelLocatorPath } from '@/services/publishedReelPlayback';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const GRID_GAP = 2;
@@ -577,7 +578,7 @@ export default function ProfileScreen() {
                       </View>
                     </LinearGradient>
                     {/* Type badge */}
-                    {video.videoUrl?.match(/\.(mp4|mov|avi|mkv)$/i) ? (
+                    {(isPublishedReelLocatorPath(video.videoUrl) || video.videoUrl?.match(/\.(mp4|mov|avi|mkv)$/i)) ? (
                       <View style={styles.gridTypeBadge}>
                         <MaterialCommunityIcons name="play" size={9} color="#fff" />
                       </View>

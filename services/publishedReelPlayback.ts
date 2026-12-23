@@ -6,6 +6,10 @@ const tokenPattern=/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 export type PublishedReelGrant = { postId:string; hlsUrl:string; dashUrl:string; thumbnailUrl:string; expiresAt:string };
 
+export class PublishedReelPlaybackTransientError extends Error {
+  constructor() { super('published_reel_temporarily_unavailable'); }
+}
+
 /** Distinguish a scheduled media locator from the existing public Stream and
  * legacy URLs. Malformed locators must not fall back to a direct request. */
 export function isPublishedReelLocatorPath(value:unknown):boolean {
@@ -60,8 +64,18 @@ export async function getPublishedReelPlayback(postId:string,viewerId:string):Pr
   }
   await verifyViewer();
   const {data,error}=await client.functions.invoke('get-stream-playback',{body:{post_id:postId}});
-  if(error||data?.success!==true) throw new Error('published_reel_unavailable');
-  const grant=parsePublishedReelGrant(data.data,postId);
+  // A transient response is retryable only while this is still the same viewer.
   await verifyViewer();
-  return grant;
+  if(error) {
+    const candidate=error as { name?:string; context?:{status?:number} };
+    const status=candidate.context?.status;
+    if(candidate.name==='FunctionsFetchError'
+      || ((candidate.name==='FunctionsHttpError'||candidate.name==='FunctionsRelayError')
+        && typeof status==='number'&&(status===408||status===429||(status>=500&&status<=599)))) {
+      throw new PublishedReelPlaybackTransientError();
+    }
+    throw new Error('published_reel_unavailable');
+  }
+  if(data?.success!==true) throw new Error('published_reel_unavailable');
+  return parsePublishedReelGrant(data.data,postId);
 }

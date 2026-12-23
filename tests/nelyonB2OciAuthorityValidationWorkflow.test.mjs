@@ -56,6 +56,58 @@ const expectedPaths = [
   'tests/nelyonProductionSnapshotAdapter.test.mjs',
   'tests/webControlCentersB2ScheduledPublishing.test.mjs',
   'tests/webControlCentersB2Worker.test.mjs',
+  'apps/business-web/package.json',
+  'apps/business-web/package-lock.json',
+  'apps/business-web/src/main.tsx',
+  'apps/business-web/src/creator/**',
+  'apps/public-web/src/data/productPages.ts',
+  'apps/public-web/src/lib/publicCtas.ts',
+  'apps/public-web/src/lib/routeContract.mjs',
+  'apps/public-web/tests/routing.test.mjs',
+  'apps/web-frontdoor/src/worker.mjs',
+  'apps/web-frontdoor/tests/worker.test.mjs',
+  'shared/publication/**',
+  'shared/web-routing/paths.json',
+  'services/cloudflareTusUrl.ts',
+  'services/publicationDraftService.ts',
+  'services/publicationScheduleService.ts',
+  'services/publishedReelPlayback.ts',
+  'services/reelDraftUploadSession*.ts',
+  'app/(tabs)/profile.tsx',
+  'app/my-content.tsx',
+  'components/feature/VideoCard.native.tsx',
+  'components/feature/usePublishedReelMedia.ts',
+  'supabase/config.toml',
+  'supabase/functions/_shared/premiumStreamSecurity.ts',
+  'supabase/functions/_shared/publishedReelPlayback.ts',
+  'supabase/functions/cleanup-stale-media-uploads/**',
+  'supabase/functions/content-safety-scan/**',
+  'supabase/functions/create-stream-upload/**',
+  'supabase/functions/get-published-reel-playback/**',
+  'supabase/functions/get-stream-playback/**',
+  'supabase/functions/process-scheduled-publications/**',
+  'supabase/functions/video-semantic-index/**',
+  'supabase/migrations/*_web_control_centers_c1_reel_*.sql',
+  'supabase/migrations/*_web_control_centers_c2_reel_*.sql',
+  'supabase/migrations/*_web_control_centers_signed_reel_*.sql',
+  'supabase/migrations/*_web_control_centers_creator_read_compatibility.sql',
+  'scripts/prove-web-control-centers-c1-reel-*.mjs',
+  'scripts/prove-web-control-centers-c2-*.mjs',
+  'scripts/prove-web-control-centers-signed-reel-*.mjs',
+  'scripts/web-control-centers-disposable-postgres.mjs',
+  'tests/webControlCentersB1Client.test.mjs',
+  'tests/webControlCentersB1DraftPublishRuntime.test.mjs',
+  'tests/webControlCentersB2Client.test.mjs',
+  'tests/webControlCentersC1*.test.mjs',
+  'tests/webControlCentersC2*.test.mjs',
+  'tests/webControlCentersPublishedReelPlayback.test.mjs',
+  'tests/adminContentSafetyAudioF6.test.mjs',
+  'tests/algo6L5MultimodalSemanticWorker.test.mjs',
+  'tests/creatorPremiumB3EdgeStream.test.mjs',
+  'tests/storiesV2SafetyC2AdminStream.test.mjs',
+  'tests/fixtures/web-control-centers-c1-*.sql',
+  'tests/fixtures/web-control-centers-c2-*.sql',
+  'tests/fixtures/web-control-centers-signed-reel-*.sql',
 ];
 
 const step = (job, name) => {
@@ -81,7 +133,7 @@ test('workflow is PR-only, scoped to the corrective, and read-only', () => {
     /environment/u,
     /secrets\./u,
     /upload-artifact/u,
-    /supabase(?!\/edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e)/u,
+    /supabase(?!\/(?:edge-runtime@sha256:fded42ff725708990b1a0803633c2659453259d075c4bec6b4d01dfb82dc055e|functions\/|migrations\/|config\.toml))/u,
     /wrangler/u,
     /authority[_ -]issue\b/iu,
     /\bdeploy(?:ment)?\b/iu,
@@ -200,4 +252,31 @@ test('image config proof runs the canonical real-Docker pg_cron proof and negati
 
   const negative = step(job, 'Run fail-closed identity regressions');
   assert.equal(negative.run, 'node --test tests/nelyonB2AuthorityPreparation.test.mjs tests/nelyonB2AuthorityEvidenceProof.test.mjs');
+});
+
+test('Creator Studio regressions run only for the exact relevant PR delta', () => {
+  const job = jobs['docker-oci-index-proof'];
+  const check = step(job, 'Verify Creator Studio and reel publication changes');
+  assert.deepEqual(check.env, { BASE_SHA: '${{ github.event.pull_request.base.sha }}' });
+  const creatorPaths = expectedPaths.slice(expectedPaths.indexOf('apps/business-web/package.json'));
+  const pathBlock = check.run.match(/creator_paths=\(\n([\s\S]+?)\n\s*\)/u);
+  assert.ok(pathBlock, 'missing exact Creator pathspecs');
+  const declared = pathBlock[1].trim().split('\n').map(line => line.trim().slice(1, -1));
+  assert.deepEqual(declared, creatorPaths);
+  assert.match(check.run, /git cat-file -e "\$BASE_SHA\^\{commit\}"/u);
+  assert.match(check.run, /if git diff --quiet "\$BASE_SHA\.\.\.HEAD" -- "\$\{creator_paths\[@\]\}"; then/u);
+  assert.match(check.run, /test "\$result" -eq 1/u);
+  assert.match(check.run, /npm --prefix apps\/business-web ci --ignore-scripts --no-audit --no-fund/u);
+  assert.match(check.run, /npm --prefix apps\/public-web ci --ignore-scripts --no-audit --no-fund/u);
+  assert.match(check.run, /npm run test -- src\/creator/u);
+  assert.match(check.run, /node --test apps\/web-frontdoor\/tests\/worker\.test\.mjs/u);
+  assert.match(check.run, /tests\/webControlCentersC1BrowserUpload\.test\.mjs/u);
+  assert.match(check.run, /tests\/webControlCentersPublishedReelPlayback\.test\.mjs/u);
+  assert.match(check.run, /tests\/adminContentSafetyAudioF6\.test\.mjs/u);
+  assert.match(check.run, /tests\/algo6L5MultimodalSemanticWorker\.test\.mjs/u);
+  assert.match(check.run, /tests\/creatorPremiumB3EdgeStream\.test\.mjs/u);
+  assert.match(check.run, /tests\/storiesV2SafetyC2AdminStream\.test\.mjs/u);
+  assert.match(check.run, /node scripts\/prove-web-control-centers-signed-reel-candidate-disposable\.mjs/u);
+  assert.match(check.run, /node scripts\/prove-web-control-centers-signed-reel-content-analysis-disposable\.mjs/u);
+  assert.doesNotMatch(check.run, /run:deploy|create-project|secrets\./u);
 });

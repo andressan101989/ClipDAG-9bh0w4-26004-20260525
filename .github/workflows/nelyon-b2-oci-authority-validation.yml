@@ -57,6 +57,58 @@ on:
       - tests/nelyonProductionSnapshotAdapter.test.mjs
       - tests/webControlCentersB2ScheduledPublishing.test.mjs
       - tests/webControlCentersB2Worker.test.mjs
+      - 'apps/business-web/package.json'
+      - 'apps/business-web/package-lock.json'
+      - 'apps/business-web/src/main.tsx'
+      - 'apps/business-web/src/creator/**'
+      - 'apps/public-web/src/data/productPages.ts'
+      - 'apps/public-web/src/lib/publicCtas.ts'
+      - 'apps/public-web/src/lib/routeContract.mjs'
+      - 'apps/public-web/tests/routing.test.mjs'
+      - 'apps/web-frontdoor/src/worker.mjs'
+      - 'apps/web-frontdoor/tests/worker.test.mjs'
+      - 'shared/publication/**'
+      - 'shared/web-routing/paths.json'
+      - 'services/cloudflareTusUrl.ts'
+      - 'services/publicationDraftService.ts'
+      - 'services/publicationScheduleService.ts'
+      - 'services/publishedReelPlayback.ts'
+      - 'services/reelDraftUploadSession*.ts'
+      - 'app/(tabs)/profile.tsx'
+      - 'app/my-content.tsx'
+      - 'components/feature/VideoCard.native.tsx'
+      - 'components/feature/usePublishedReelMedia.ts'
+      - 'supabase/config.toml'
+      - 'supabase/functions/_shared/premiumStreamSecurity.ts'
+      - 'supabase/functions/_shared/publishedReelPlayback.ts'
+      - 'supabase/functions/cleanup-stale-media-uploads/**'
+      - 'supabase/functions/content-safety-scan/**'
+      - 'supabase/functions/create-stream-upload/**'
+      - 'supabase/functions/get-published-reel-playback/**'
+      - 'supabase/functions/get-stream-playback/**'
+      - 'supabase/functions/process-scheduled-publications/**'
+      - 'supabase/functions/video-semantic-index/**'
+      - 'supabase/migrations/*_web_control_centers_c1_reel_*.sql'
+      - 'supabase/migrations/*_web_control_centers_c2_reel_*.sql'
+      - 'supabase/migrations/*_web_control_centers_signed_reel_*.sql'
+      - 'supabase/migrations/*_web_control_centers_creator_read_compatibility.sql'
+      - 'scripts/prove-web-control-centers-c1-reel-*.mjs'
+      - 'scripts/prove-web-control-centers-c2-*.mjs'
+      - 'scripts/prove-web-control-centers-signed-reel-*.mjs'
+      - 'scripts/web-control-centers-disposable-postgres.mjs'
+      - 'tests/webControlCentersB1Client.test.mjs'
+      - 'tests/webControlCentersB1DraftPublishRuntime.test.mjs'
+      - 'tests/webControlCentersB2Client.test.mjs'
+      - 'tests/webControlCentersC1*.test.mjs'
+      - 'tests/webControlCentersC2*.test.mjs'
+      - 'tests/webControlCentersPublishedReelPlayback.test.mjs'
+      - 'tests/adminContentSafetyAudioF6.test.mjs'
+      - 'tests/algo6L5MultimodalSemanticWorker.test.mjs'
+      - 'tests/creatorPremiumB3EdgeStream.test.mjs'
+      - 'tests/storiesV2SafetyC2AdminStream.test.mjs'
+      - 'tests/fixtures/web-control-centers-c1-*.sql'
+      - 'tests/fixtures/web-control-centers-c2-*.sql'
+      - 'tests/fixtures/web-control-centers-signed-reel-*.sql'
 
 permissions:
   contents: read
@@ -102,6 +154,93 @@ jobs:
       - name: Install exact dependencies without scripts
         shell: bash
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify Creator Studio and reel publication changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$BASE_SHA^{commit}"
+          creator_paths=(
+            'apps/business-web/package.json'
+            'apps/business-web/package-lock.json'
+            'apps/business-web/src/main.tsx'
+            'apps/business-web/src/creator/**'
+            'apps/public-web/src/data/productPages.ts'
+            'apps/public-web/src/lib/publicCtas.ts'
+            'apps/public-web/src/lib/routeContract.mjs'
+            'apps/public-web/tests/routing.test.mjs'
+            'apps/web-frontdoor/src/worker.mjs'
+            'apps/web-frontdoor/tests/worker.test.mjs'
+            'shared/publication/**'
+            'shared/web-routing/paths.json'
+            'services/cloudflareTusUrl.ts'
+            'services/publicationDraftService.ts'
+            'services/publicationScheduleService.ts'
+            'services/publishedReelPlayback.ts'
+            'services/reelDraftUploadSession*.ts'
+            'app/(tabs)/profile.tsx'
+            'app/my-content.tsx'
+            'components/feature/VideoCard.native.tsx'
+            'components/feature/usePublishedReelMedia.ts'
+            'supabase/config.toml'
+            'supabase/functions/_shared/premiumStreamSecurity.ts'
+            'supabase/functions/_shared/publishedReelPlayback.ts'
+            'supabase/functions/cleanup-stale-media-uploads/**'
+            'supabase/functions/content-safety-scan/**'
+            'supabase/functions/create-stream-upload/**'
+            'supabase/functions/get-published-reel-playback/**'
+            'supabase/functions/get-stream-playback/**'
+            'supabase/functions/process-scheduled-publications/**'
+            'supabase/functions/video-semantic-index/**'
+            'supabase/migrations/*_web_control_centers_c1_reel_*.sql'
+            'supabase/migrations/*_web_control_centers_c2_reel_*.sql'
+            'supabase/migrations/*_web_control_centers_signed_reel_*.sql'
+            'supabase/migrations/*_web_control_centers_creator_read_compatibility.sql'
+            'scripts/prove-web-control-centers-c1-reel-*.mjs'
+            'scripts/prove-web-control-centers-c2-*.mjs'
+            'scripts/prove-web-control-centers-signed-reel-*.mjs'
+            'scripts/web-control-centers-disposable-postgres.mjs'
+            'tests/webControlCentersB1Client.test.mjs'
+            'tests/webControlCentersB1DraftPublishRuntime.test.mjs'
+            'tests/webControlCentersB2Client.test.mjs'
+            'tests/webControlCentersC1*.test.mjs'
+            'tests/webControlCentersC2*.test.mjs'
+            'tests/webControlCentersPublishedReelPlayback.test.mjs'
+            'tests/adminContentSafetyAudioF6.test.mjs'
+            'tests/algo6L5MultimodalSemanticWorker.test.mjs'
+            'tests/creatorPremiumB3EdgeStream.test.mjs'
+            'tests/storiesV2SafetyC2AdminStream.test.mjs'
+            'tests/fixtures/web-control-centers-c1-*.sql'
+            'tests/fixtures/web-control-centers-c2-*.sql'
+            'tests/fixtures/web-control-centers-signed-reel-*.sql'
+          )
+          if git diff --quiet "$BASE_SHA...HEAD" -- "${creator_paths[@]}"; then
+            echo "Creator Studio and reel publication sources unchanged"
+            exit 0
+          else
+            result=$?
+            test "$result" -eq 1
+          fi
+          npm --prefix apps/business-web ci --ignore-scripts --no-audit --no-fund
+          npm --prefix apps/public-web ci --ignore-scripts --no-audit --no-fund
+          (
+            cd apps/business-web
+            npm exec --offline -- eslint src/creator src/main.tsx --max-warnings 0
+            npm run test -- src/creator
+            npm run build
+          )
+          (
+            cd apps/public-web
+            npm run check
+            npm run build
+            node --test tests/routing.test.mjs
+          )
+          node --test apps/web-frontdoor/tests/worker.test.mjs
+          node --test tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs tests/webControlCentersB1Client.test.mjs tests/webControlCentersB1DraftPublishRuntime.test.mjs tests/webControlCentersB2Client.test.mjs tests/webControlCentersC1BrowserUpload.test.mjs tests/webControlCentersC1ReelEdge.test.mjs tests/webControlCentersC2ReelWorker.test.mjs tests/webControlCentersPublishedReelPlayback.test.mjs tests/adminContentSafetyAudioF6.test.mjs tests/algo6L5MultimodalSemanticWorker.test.mjs tests/creatorPremiumB3EdgeStream.test.mjs tests/storiesV2SafetyC2AdminStream.test.mjs
+          node scripts/prove-web-control-centers-signed-reel-candidate-disposable.mjs
+          node scripts/prove-web-control-centers-signed-reel-content-analysis-disposable.mjs
       - name: Verify V2 owner review, renewal and Edge source readback
         shell: bash
         run: node --test tests/nelyonB2AuthorityObservation.test.mjs tests/nelyonB2AuthorityObservationWorkflow.test.mjs tests/nelyonB2FunctionDeploymentProof.test.mjs
