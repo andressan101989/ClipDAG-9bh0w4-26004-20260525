@@ -46,7 +46,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const canonicalBytes = value => Buffer.from(`${canonicalJson(value)}\n`, 'utf8');
 
 test('reviewed material resolves before an observation and matches the material of two fresh observations', () => {
-  const repo = createCandidateRepositoryFixture({ historical: true });
+  const repo = createCandidateRepositoryFixture({ approvedSha: 'a4e7752ac0a191f97ac8228c9621fff5659f6a67' });
   try {
     const input = { repositoryRoot: repo.repositoryRoot, approvedSha: repo.approvedSha,
       approvedTreeSha: repo.approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA };
@@ -74,7 +74,7 @@ test('reviewed material resolves before an observation and matches the material 
 });
 
 test('runtime correction Git boundary accepts three reviewed infrastructure-only links and rejects productive or unrelated drift', () => {
-  const repo = createCandidateRepositoryFixture({ isolated: true });
+  const repo = createCandidateRepositoryFixture({ approvedSha: '55c92bcd97a9aaa708bc2805db70daf12438582d' });
   try {
     const root = repo.repositoryRoot;
     const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=B2 fixture',
@@ -2146,19 +2146,10 @@ function readCandidateDescriptorBytes(repositoryRoot = process.cwd()) {
     `${live.contract.reviewed_source_sha}:${DESCRIPTOR_PATH}`]);
 }
 
-function createCandidateRepositoryFixture({ historical = false, isolated = false } = {}) {
+function createCandidateRepositoryFixture({ approvedSha }) {
+  // Always isolate the exact historical candidate. Later productive changes
+  // on HEAD cannot become part of this B2 runtime-boundary proof.
   const currentRoot = process.cwd();
-  const live = JSON.parse(readFileSync(path.join(currentRoot, DESCRIPTOR_PATH), 'utf8'));
-  if (!historical && !isolated && live.contract?.state === 'candidate') {
-    return Object.freeze({ repositoryRoot: currentRoot,
-      approvedSha: execFileSync('git', ['-C', currentRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
-      approvedTreeSha: execFileSync('git', ['-C', currentRoot, 'rev-parse', 'HEAD^{tree}'],
-        { encoding: 'utf8' }).trim(), cleanup() {} });
-  }
-  const approvedSha = historical ? 'a4e7752ac0a191f97ac8228c9621fff5659f6a67'
-    : live.contract?.state === 'candidate'
-      ? execFileSync('git', ['-C', currentRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
-      : live.contract?.reviewed_source_sha;
   assert.match(approvedSha, /^[0-9a-f]{40}$/u);
   const approvedTreeSha = execFileSync('git', ['-C', currentRoot, 'rev-parse', `${approvedSha}^{tree}`],
     { encoding: 'utf8' }).trim();
@@ -2468,7 +2459,7 @@ test('approved descriptor bytes are fully parsed before immutable provider publi
 
 test('R2 write/readback failures have a non-forgeable closed issuance diagnostic', async t => {
   assert.equal(typeof readB2AuthorityIssuanceDiagnostic, 'function');
-  const candidate = createCandidateRepositoryFixture({ historical: true });
+  const candidate = createCandidateRepositoryFixture({ approvedSha: 'a4e7752ac0a191f97ac8228c9621fff5659f6a67' });
   t.after(candidate.cleanup);
   const { repositoryRoot, approvedSha, approvedTreeSha } = candidate;
   const value = fixture({ approvedSha, approvedTreeSha });
@@ -2510,7 +2501,7 @@ test('R2 write/readback failures have a non-forgeable closed issuance diagnostic
 });
 
 test('issuer preserves only the provider authenticated safe R2 subphase', async t => {
-  const candidate = createCandidateRepositoryFixture({ historical: true });
+  const candidate = createCandidateRepositoryFixture({ approvedSha: 'a4e7752ac0a191f97ac8228c9621fff5659f6a67' });
   t.after(candidate.cleanup);
   const { repositoryRoot, approvedSha, approvedTreeSha } = candidate;
   const value = fixture({ approvedSha, approvedTreeSha });
