@@ -85,7 +85,7 @@
       },
       {
         "path": "scripts/prove-web-control-centers-b2-disposable.mjs",
-        "sha256": "05a58a7ca0967f68b31393fd03aa917b4178e48b82badf38eabfe829d08a0fdb"
+        "sha256": "723e2f12517c101afec19d30d1bee1d78053df8cb2442cd071dcb8c78f0d28a0"
       },
       {
         "path": "scripts/prove-web-control-centers-b2-pg-cron-disposable.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "aa66385d1b49a29f0fe6778a2aefbf54c194d64eb65419dd84a235bba8fd79c8"
+    "closure_sha256": "29778b1b5719fdb11c0b81fb2dd334c35c67a800403581bad52d4b0d3f3fb564"
   },
   "proposed_members": [
     {
