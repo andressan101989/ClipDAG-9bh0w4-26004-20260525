@@ -3,6 +3,7 @@ import { access, cp, mkdir, readFile, readdir, realpath, rename, rm } from 'node
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import worker from '../src/worker.mjs';
+import { legacyRedirectLocation } from '../../public-web/src/lib/routeContract.mjs';
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(appRoot, '..', '..');
@@ -77,7 +78,7 @@ async function readArtifact(output) {
   return files;
 }
 
-export async function verifyCreatorWebArtifact({ output = resolve(appRoot, 'dist'), expectedSha256 }) {
+export async function verifyCreatorWebArtifact({ output = resolve(appRoot, 'dist'), expectedSha256, includeInventory = false }) {
   if (typeof expectedSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
     throw new Error('Expected artifact SHA-256 required');
   }
@@ -127,7 +128,15 @@ export async function verifyCreatorWebArtifact({ output = resolve(appRoot, 'dist
       throw new Error('Missing Creator Studio chunk');
     }
   }
-  return { sha256: digest, fileCount: inventory.length };
+  const verified = { sha256: digest, fileCount: inventory.length };
+  if (!includeInventory) return verified;
+  const entries = inventory.map(([path, hash]) => {
+    const urlPath = path === 'index.html' ? '/' : path === 'business/shell.html' ? '/creators/studio'
+      : '/' + path.replace(/\.html$/, '');
+    const redirectTo = legacyRedirectLocation(urlPath);
+    return { path, urlPath, bytes: files.get(path).length, sha256: hash, ...(redirectTo ? { redirectTo } : {}) };
+  });
+  return { ...verified, files: entries, readFiles: () => new Map(files) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

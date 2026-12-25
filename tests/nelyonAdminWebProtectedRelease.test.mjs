@@ -43,10 +43,10 @@ function creatorWebReadFixture() {
         headers: { 'Content-Type': 'text/html', 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex, nofollow' } });
     }
     assert.equal(parsed.hostname, 'api.cloudflare.com');
-    assert.match(parsed.pathname, /^\/client\/v4\/accounts\/24a176456cf57435119db8caf3af61dd\/workers\/scripts\/nelyon-web\//);
+    assert.match(parsed.pathname, /^\/client\/v4\/accounts\/24a176456cf57435119db8caf3af61dd\/workers\/(?:scripts|workers)\/nelyon-web\//);
     let result, result_info;
     if (parsed.pathname.endsWith('/versions')) {
-      result = { items: [version(old), ...(state.uploaded ? [version(next)] : [])] };
+      result = [version(old), ...(state.uploaded ? [version(next)] : [])];
       if (!state.pageMissing) result_info = { page: 1, total_pages: 1 };
     } else if (parsed.pathname.endsWith('/deployments')) {
       result = { deployments: [{ id: 'deployment', versions: [{ version_id: state.active, percentage: 100 }] }] };
@@ -56,7 +56,7 @@ function creatorWebReadFixture() {
   const adapter = createCreatorStudioWebReadAdapter({ token: 'synthetic-read-token-00000', fetchImpl, previousArtifact, candidateArtifact });
   const request = { worker: 'nelyon-web', route: '/creators/studio', previousVersion: old,
     versionTag: tag, artifactSha256: candidateArtifact.sha256 };
-  return { adapter, request, state, calls, old, next, previousArtifact, candidateArtifact };
+  return { adapter, request, state, calls, old, next, previousArtifact, candidateArtifact, fetchImpl };
 }
 
 test('Creator web adapter captures authenticated served prestate and blocks unpromoted package claims', async () => {
@@ -95,6 +95,151 @@ test('Creator web adapter rejects redirects incomplete version inventories and u
   assert.throws(() => createCreatorStudioWebReadAdapter({ token: 'synthetic-read-token-00000',
     fetchImpl: async () => assert.fail('must reject before network'), previousArtifact: poisoned,
     candidateArtifact: f.candidateArtifact }), /creator_web_inventory_invalid/);
+});
+
+async function exerciseDirectUpload({ missing = false, dedup = false, revoked = false, badBucket = false } = {}) {
+  const f = creatorWebReadFixture();
+  const files = new Map([['business/shell.html', Buffer.from('new studio')], ['login.html', Buffer.from('hidden')]]);
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const candidate = { files: [...files].map(([path, body]) => ({ path, sha256: digest(body), bytes: body.length,
+    urlPath: path === 'login.html' ? '/login' : '/creators/studio',
+    ...(path === 'login.html' ? { redirectTo: '/business/login' } : {}) })) };
+  candidate.sha256 = digest(JSON.stringify(candidate.files.map(file => [file.path, file.sha256])));
+  const request = { ...f.request, artifactSha256: candidate.sha256 };
+  const { versionTag } = request;
+  const modules = [{ name: 'worker.js', content_type: 'application/javascript+module',
+    content_base64: Buffer.from('export default {};').toString('base64') }];
+  const config = { html_handling: 'drop-trailing-slash', not_found_handling: '404-page', run_worker_first: true };
+  const token = 'synthetic-account-token-00000';
+  const temporary = 'synthetic-session-token';
+  const completed = 'synthetic-completion-token';
+  const calls = [];
+  const guard = async () => {
+    if (revoked && calls.includes('part')) throw new Error('revoked');
+    calls.push('guard');
+  };
+  const state = { active: false, attached: false, redirectTo: '/business/login', wrongCode: false };
+  const version = { id: f.next, annotations: { 'workers/tag': versionTag, 'workers/message': 'b:' + candidate.sha256 },
+    main_module: 'worker.js', compatibility_date: '2026-09-21', bindings: [{ name: 'ASSETS', type: 'assets' }],
+    assets: { config, jwt: completed }, modules };
+  const reply = (result, status = 200) => Response.json({ success: true, errors: [], result }, { status });
+  const fetchImpl = async (url, options) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'nelyon.app' && parsed.pathname === '/login') {
+      assert.equal(options.headers.Authorization, undefined);
+      assert.equal(options.redirect, 'manual');
+      return Response.redirect('https://nelyon.app' + state.redirectTo, 308);
+    }
+    if (options.method === 'GET') {
+      if (parsed.pathname.endsWith('/versions/' + f.next)) {
+        assert.equal(parsed.search, '?include=modules');
+        return reply(state.wrongCode ? { ...version, modules: [] } : version);
+      }
+      if (parsed.pathname.endsWith('/versions')) {
+        assert.match(parsed.pathname, /\/workers\/workers\/nelyon-web\/versions$/);
+        const result = [{ id: f.old }, ...(state.attached ? [version] : [])];
+        return Response.json({ success: true, errors: [], result, result_info: { page: 1, total_pages: 1 } });
+      }
+      return f.fetchImpl(url, options);
+    }
+    assert.equal(parsed.hostname, 'api.cloudflare.com');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.redirect, 'manual');
+    assert.equal(calls.at(-1), 'guard');
+    assert.equal(options.headers.Authorization, 'Bearer ' + (parsed.pathname.endsWith('/assets/upload') ? temporary : token));
+    if (parsed.pathname.endsWith('/assets-upload-session')) {
+      calls.push('session');
+      const { manifest } = JSON.parse(options.body);
+      assert.deepEqual(Object.keys(manifest).sort(), ['/business/shell.html', '/login.html']);
+      for (const [path, bytes] of files) {
+        assert.equal(manifest['/' + path].size, bytes.length);
+        assert.match(manifest['/' + path].hash, /^[0-9a-f]{32}$/);
+      }
+      const hashes = Object.values(manifest).map(file => file.hash);
+      if (dedup) return reply({ jwt: completed, buckets: [] });
+      if (badBucket) return reply({ jwt: temporary, buckets: [['a'.repeat(32)]] });
+      return reply({ jwt: temporary, buckets: [hashes.slice(0, 1), hashes.slice(1)] });
+    }
+    if (parsed.pathname.endsWith('/assets/upload')) {
+      assert.equal(parsed.search, '?base64=true');
+      const first = !calls.includes('part');
+      calls.push(first ? 'part' : 'complete');
+      const uploaded = [...options.body.values()];
+      assert.equal(uploaded.length, 1);
+      assert.equal(uploaded[0].type, 'text/html');
+      assert.equal(Buffer.from(await uploaded[0].text(), 'base64').toString(), first ? 'new studio' : 'hidden');
+      return first ? reply({}, 202) : reply({ jwt: missing ? undefined : completed }, 201);
+    }
+    if (parsed.pathname.endsWith('/versions')) {
+      calls.push('attach');
+      const metadata = JSON.parse(await options.body.get('metadata').text());
+      assert.equal(metadata.assets.jwt, completed);
+      assert.deepEqual(metadata.assets.config, config);
+      assert.equal(metadata.main_module, modules[0].name);
+      assert.equal((await options.body.get(modules[0].name).text()), 'export default {};');
+      state.attached = true;
+      return reply({ id: f.next });
+    }
+    assert.ok(parsed.pathname.endsWith('/deployments'));
+    calls.push('promote');
+    const { versions } = JSON.parse(options.body);
+    assert.deepEqual(versions, [{ version_id: f.next, percentage: 100 }]);
+    state.active = true;
+    f.state.active = f.next;
+    f.state.body = 'new studio';
+    return reply({ id: 'deployment', versions });
+  };
+  const adapter = createCreatorStudioWebReadAdapter({ fetchImpl, token, previousArtifact: f.previousArtifact,
+    candidateArtifact: candidate, direct: { modules, readFiles: async () => files } });
+  const upload = await adapter.prepareUpload(request, { verifyMutation: guard, intentId: '1'.repeat(64) });
+  assert.deepEqual(calls, []);
+  if (missing || revoked || badBucket) {
+    await assert.rejects(upload, /creator_web_provider_confirmation_missing|revoked|creator_web_session_invalid/u);
+    assert.equal(state.attached, false);
+    assert.equal(calls.includes('promote'), false);
+    return;
+  }
+  const acknowledgement = await upload();
+  assert.deepEqual(calls, dedup ? ['guard', 'session', 'guard', 'attach']
+    : ['guard', 'session', 'guard', 'part', 'guard', 'complete', 'guard', 'attach']);
+  assert.equal(acknowledgement.versionId, f.next);
+  assert.doesNotMatch(JSON.stringify(acknowledgement), /synthetic|token-00000/u);
+  await assert.rejects(adapter.readWeb(request), /creator_web_upload_receipt_required/u);
+  await assert.rejects(adapter.readWeb(request, { ...acknowledgement, versionId: f.old }));
+  const observed = await adapter.readWeb(request, acknowledgement);
+  assert.equal(observed.uploadedArtifactSha256, candidate.sha256);
+  assert.doesNotMatch(JSON.stringify(observed), /synthetic-completion-token/u);
+  await assert.rejects(adapter.readWeb(request, { ...acknowledgement, manifestSha256: '0'.repeat(64) }));
+  await assert.rejects(adapter.readWeb(request, { ...acknowledgement, inventorySha256: '0'.repeat(64) }));
+  await assert.rejects(adapter.readWeb(request, { ...acknowledgement, completionSha256: '0'.repeat(64) }));
+  assert.equal(observed.activeArtifactSha256, f.previousArtifact.sha256);
+  state.wrongCode = true;
+  await assert.rejects(adapter.readWeb(request, acknowledgement));
+  state.wrongCode = false;
+  await assert.rejects(adapter.preparePromotion({ ...request, versionId: f.next }, { verifyMutation: guard }),
+    /creator_web_upload_receipt_required/u);
+  const promote = await adapter.preparePromotion({ ...request, versionId: f.next },
+    { verifyMutation: guard, confirmation: acknowledgement });
+  await promote();
+  assert.equal((await adapter.readWeb(request, acknowledgement)).activeArtifactSha256, candidate.sha256);
+  state.redirectTo = '/business/other';
+  await assert.rejects(adapter.readWeb(request, acknowledgement), /creator_web_redirect_mismatch/u);
+  assert.equal(calls.filter(x => x === 'attach').length, 1);
+  const unknownPrevious = createCreatorStudioWebReadAdapter({ fetchImpl, token, previousArtifact: candidate,
+    candidateArtifact: candidate });
+  await assert.rejects(unknownPrevious.captureWebPrestate(), /creator_web_predecessor_receipt_required/u);
+}
+
+test('Creator web adapter verifies the complete upload receipt before accepting hidden assets or a version',
+  () => exerciseDirectUpload());
+
+test('Creator web adapter accepts a provider-confirmed deduplicated manifest without reuploading assets',
+  () => exerciseDirectUpload({ dedup: true }));
+
+test('Creator web adapter blocks unknown buckets, missing completion and revoked dispatch before attachment', async () => {
+  await exerciseDirectUpload({ badBucket: true });
+  await exerciseDirectUpload({ missing: true });
+  await exerciseDirectUpload({ revoked: true });
 });
 
 function fixtureReleaseManifest({ mode = 'release', files = [], recoverySourceRunId = null } = {}) {

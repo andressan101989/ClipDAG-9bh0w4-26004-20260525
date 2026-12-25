@@ -2321,7 +2321,8 @@ export async function verifyCreatorStudioWebBuild({ material, repositoryRoot, np
   await prepareBusinessDeployment();
   const { assemble, verifyCreatorWebArtifact } = await import('../apps/web-frontdoor/scripts/assemble.mjs');
   const { output } = await assemble();
-  const verified = await verifyCreatorWebArtifact({ output, expectedSha256: manifest.web.artifactSha256 });
+  const verified = await verifyCreatorWebArtifact({ output, expectedSha256: manifest.web.artifactSha256,
+    includeInventory: true });
   verifySource();
   return Object.freeze({ ...verified, approvedSha: scope.reviewedSourceSha, sourceSha256: manifest.web.sourceSha256 });
 }
@@ -2351,8 +2352,11 @@ async function readCreatorWebChain(options, release) {
     || (prior && prior.expectedPostStateSha256 !== expected)) throw new Error('blocked');
   const request = Object.freeze({ worker: web.worker, route: web.route, versionTag,
     artifactSha256: web.artifactSha256, previousVersion: before.activeVersion });
-  const inspect = async () => {
-    const observed = await readWeb(request);
+  const archived = stage === 'web:promote'
+    ? await readB2ReadinessCheckpoint(archive, material, 'web:upload:provider-receipt', upload.providerReceiptSha256)
+    : null;
+  const inspect = async (confirmation = archived?.receipt?.confirmation) => {
+    const observed = await readWeb(request, confirmation);
     const { versions, versionView, deployment, activeArtifactSha256 } = observed;
     const activeVersion = parseActiveDeployment(deployment);
     if (observed.worker !== web.worker || !Array.isArray(versions)) throw new Error('blocked');
@@ -2372,18 +2376,18 @@ async function readCreatorWebChain(options, release) {
       expectedTag: versionTag });
     if ((match.id ?? match.version_id) !== versionId) throw new Error('blocked');
     verifyUploadedVersionIdentity({ versionView, versionId, versionTag, buildSha256: request.artifactSha256 });
-    // An active deployment can be checked by its actual served bytes. An
-    // inactive version must independently prove its attached asset content.
-    if (activeVersion !== versionId && observed.uploadedArtifactSha256 !== request.artifactSha256) throw new Error('blocked');
-    const receipt = { ...request, versionId };
+    // A version tag or even an active deployment cannot replace the upload receipt.
+    if (!confirmation || confirmation.versionId !== versionId
+      || (upload && confirmation.intentId !== upload.intentId)
+      || observed.uploadedArtifactSha256 !== request.artifactSha256) throw new Error('blocked');
+    const receipt = { ...request, versionId, confirmation };
     if (stage === 'web:upload') {
       if (activeVersion !== before.activeVersion) throw new Error('blocked');
       return receipt;
     }
-    const archived = await readB2ReadinessCheckpoint(archive, material, 'web:upload:provider-receipt', upload.providerReceiptSha256);
     if (canonicalJson(archived) !== canonicalJson({ intentId: upload.intentId, fence: upload.fence,
       expectedPostStateSha256: upload.expectedPostStateSha256, receipt })) throw new Error('blocked');
-    if (activeVersion === before.activeVersion) return { versionId };
+    if (activeVersion === before.activeVersion) return { versionId, confirmation };
     if (activeVersion !== versionId || activeArtifactSha256 !== request.artifactSha256) throw new Error('blocked');
     return { ...receipt, activeVersion };
   };
@@ -2410,7 +2414,33 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     throw new Error('blocked');
   }
   const token = environmentText(environment, 'SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
-  const web = createCreatorStudioWebReadAdapter({ fetchImpl, previousArtifact, candidateArtifact,
+  // Only a complete, reviewed build can be submitted through the journal.
+  // Resolve the Worker and its two imports from the approved Git tree.
+  let direct;
+  if (candidateArtifact.approvedSha !== undefined) {
+    if (candidateArtifact.approvedSha !== scope.reviewedSourceSha
+      || candidateArtifact.sourceSha256 !== manifest.web.sourceSha256
+      || !Array.isArray(candidateArtifact.files) || candidateArtifact.fileCount !== candidateArtifact.files.length) {
+      throw new Error('blocked');
+    }
+    const readSource = name => execFileSync('git', ['--no-replace-objects', 'show', scope.reviewedSourceSha + ':' + name],
+      { cwd: root, maxBuffer: 2 * 1024 * 1024, stdio: 'pipe', timeout: 15_000 });
+    const config = jsonBytes(readSource('apps/web-frontdoor/wrangler.jsonc'));
+    if (config.name !== manifest.web.worker || config.main !== 'src/worker.mjs'
+      || config.compatibility_date !== '2026-09-21' || config.workers_dev !== false || config.preview_urls !== false
+      || canonicalJson(config.assets) !== canonicalJson({ directory: './dist', binding: 'ASSETS',
+        html_handling: 'drop-trailing-slash', not_found_handling: '404-page', run_worker_first: true })) throw new Error('blocked');
+    const names = ['apps/web-frontdoor/src/worker.mjs', 'apps/public-web/src/lib/routeContract.mjs',
+      'shared/web-routing/paths.json'];
+    const modules = names.map(name => ({ name, content_type: name.endsWith('.json') ? 'application/json'
+      : 'application/javascript+module', content_base64: readSource(name).toString('base64') }));
+    const reviewedInventory = canonicalJson(candidateArtifact.files);
+    direct = { modules, readFiles: artifact => {
+      if (canonicalJson(artifact.files) !== reviewedInventory) throw new Error('blocked');
+      return artifact.readFiles();
+    } };
+  }
+  const web = createCreatorStudioWebReadAdapter({ fetchImpl, previousArtifact, candidateArtifact, direct,
     token: environmentText(environment, 'CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]{20,512}$/u) });
   const catalog = prepareCreatorStudioCatalog({ repositoryRoot: root, approvedSha: scope.reviewedSourceSha,
     migrations: manifest.migrations });
@@ -2466,8 +2496,13 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     return { binding, expectedCreatorCatalog, ledger, cron, tick, web: proof.web,
       finance: finance.verification, baselineFinance, inventory: proof.inventory, lastMutationAt, runIds };
   }
-  return Object.freeze({ captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback, observePostcheck,
-    readWeb: web.readWeb, captureWebPrestate: web.captureWebPrestate, preflight: web.preflight });
+  const readers = { captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback, observePostcheck,
+    readWeb: web.readWeb, captureWebPrestate: web.captureWebPrestate };
+  if (!direct) return Object.freeze({ ...readers, preflight: web.preflight });
+  const executeWeb = options => executeB2PersistentWebCheckpoint({ ...options, ...readers, material,
+    verifyArtifact: () => verifyCreatorStudioWebBuild({ material, repositoryRoot: root, environment }),
+    prepareUpload: web.prepareUpload, preparePromotion: web.preparePromotion });
+  return Object.freeze({ ...readers, executeWeb });
 }
 
 // Bind the two separate web effects and all prior SQL/Edge receipts to one
@@ -2534,12 +2569,13 @@ export async function executeB2PersistentWebCheckpoint(options) {
   if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256
     || release.profile !== CREATOR_STUDIO_PROFILE) throw new Error('blocked');
   const { stage, expected, inspect, request, verifyDependencies } = await readCreatorWebChain(options, release);
+  let confirmation;
   const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
     if (intent.releaseId !== releaseId || intent.stage !== stage || intent.expectedPostStateSha256 !== expected) {
       throw new Error('blocked');
     }
     await verifyDependencies();
-    const receipt = await inspect();
+    const receipt = await inspect(confirmation);
     if (!receipt || (stage === 'web:promote' && !receipt.activeVersion)) return null;
     const bytes = b2ReadinessCheckpointBytes(material, stage + ':provider-receipt', {
       intentId: intent.intentId, fence: intent.fence, expectedPostStateSha256: expected, receipt,
@@ -2562,14 +2598,25 @@ export async function executeB2PersistentWebCheckpoint(options) {
     }
     const observed = await inspect();
     if (stage === 'web:upload' ? observed !== null : !observed || observed.activeVersion) throw new Error('blocked');
-    const launch = stage === 'web:upload' ? await prepareUpload(request)
-      : await preparePromotion(Object.freeze({ ...request, versionId: observed.versionId }));
+    const context = Object.freeze({ intentId: permit.intentId, artifact, confirmation: observed?.confirmation,
+      verifyMutation: async () => {
+        await verifyB2PersistentRun(material, execution, verifyExecution);
+        await control.verifyActiveDispatch(permit, renewal, minimumValidityMs);
+      } });
+    const launch = stage === 'web:upload' ? await prepareUpload(request, context)
+      : await preparePromotion(Object.freeze({ ...request, versionId: observed.versionId }), context);
     if (typeof launch !== 'function' || types.isProxy(launch)) throw new Error('blocked');
     await verifyB2PersistentRun(material, execution, verifyExecution);
     await verifyDependencies();
     if (canonicalJson(await inspect()) !== canonicalJson(observed)) throw new Error('blocked');
     await control.verifyActiveReservation(permit, renewal, minimumValidityMs);
-    return launch;
+    return async () => {
+      const acknowledgement = await launch();
+      if (stage === 'web:upload') {
+        if (acknowledgement?.intentId !== permit.intentId) throw new Error('blocked');
+        confirmation = acknowledgement;
+      }
+    };
   }));
   return Object.freeze({ releaseId, checkpoint });
 }

@@ -900,7 +900,7 @@ test('Creator Studio fixes its profile at consent and rejects legacy, skipped or
   assert.deepEqual(await fixture.progress(), progress);
 });
 
-test('Creator Studio resumes SQL and Edge receipts exactly once and activates only after all live readbacks', async () => {
+async function exerciseCreatorRelease({ loseUploadReceipt }) {
   const fixture = await creatorFixture();
   const { material } = fixture;
   const { migrations, functions } = material.manifest;
@@ -1043,21 +1043,25 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
       assert.equal(expectedSha256, web.artifactSha256);
       return { sha256: localSha, fileCount: 57, approvedSha: TEST_SHA, sourceSha256: web.sourceSha256 };
     },
-    readWeb: async ({ worker, versionTag }) => {
+    readWeb: async ({ worker, versionTag }, confirmation) => {
+      if (uploaded && !loseUploadReceipt) assert.equal(confirmation?.versionId, versionId);
       assert.equal(worker, web.worker);
       const version = { id: versionId, annotations: { tag: versionTag, message: 'b:' + web.artifactSha256 } };
       return { worker, versions: [{ id: before.activeVersion }, ...(uploaded ? [version] : [])],
         versionView: uploaded ? version : null, deployment: { versions: [{ version_id: active, percentage: 100 }] },
         uploadedArtifactSha256: uploadedSha, activeArtifactSha256: liveSha };
     },
-    prepareUpload: async ({ previousVersion, artifactSha256 }) => async () => {
+    prepareUpload: async ({ previousVersion, artifactSha256 }, { intentId, verifyMutation }) => async () => {
+      await verifyMutation();
       assert.equal(previousVersion, before.activeVersion);
       assert.equal(artifactSha256, web.artifactSha256);
       launches.push('web:upload');
       uploaded = true;
-      throw new Error('lost upload acknowledgement');
+      if (loseUploadReceipt) throw new Error('lost upload acknowledgement');
+      return { versionId, intentId, proof: sha256Hex('provider receipt') };
     },
-    preparePromotion: async request => async () => {
+    preparePromotion: async (request, { verifyMutation }) => async () => {
+      await verifyMutation();
       assert.equal(request.versionId, versionId);
       launches.push('web:promote');
       active = versionId;
@@ -1072,11 +1076,19 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
   await assert.rejects(publish);
   assert.equal(uploaded, false);
   localSha = web.artifactSha256;
-  await assert.rejects(publish, /lost upload acknowledgement/u);
+  if (loseUploadReceipt) {
+    await assert.rejects(publish, /lost upload acknowledgement/u);
+    await assert.rejects(publish);
+    await assert.rejects(readPostcheck);
+    assert.equal((await fixture.progress()).checkpoints.at(-1).status, 'PENDING');
+    assert.deepEqual(launches, [...beforeActivation, sqlStages.at(-1), 'web:upload']);
+    assert.equal(active, before.activeVersion);
+    return;
+  }
+  await verified(publish, 'web:upload');
   uploadedSha = sha256Hex('wrong version');
   await assert.rejects(publish);
   uploadedSha = web.artifactSha256;
-  await verified(publish, 'web:upload');
   await assert.rejects(readPostcheck);
   await assert.rejects(publish, /lost promotion acknowledgement/u);
   liveSha = sha256Hex('wrong served bytes');
@@ -1119,4 +1131,10 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
   target.ezbr_sha256 = sha256Hex('drift after promotion');
   await assert.rejects(readPostcheck);
   assert.deepEqual(await fixture.progress(), progress);
-});
+}
+
+test('Creator Studio resumes SQL and Edge receipts exactly once and activates only after all live readbacks',
+  () => exerciseCreatorRelease({ loseUploadReceipt: false }));
+
+test('Creator Studio blocks missing Cloudflare acknowledgements even with a matching tag and refuses replay',
+  () => exerciseCreatorRelease({ loseUploadReceipt: true }));

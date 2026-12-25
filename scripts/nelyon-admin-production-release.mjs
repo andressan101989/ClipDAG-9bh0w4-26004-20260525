@@ -536,20 +536,75 @@ async function cloudflareRequest(path, { method = 'GET', json = null } = {}) {
   return body.result;
 }
 
-/** Read-only Creator frontdoor observer. Inventories must come from an
- * authenticated baseline/build archive, never from provider annotations.
- * Inventory SHA matches assemble.mjs: SHA256(JSON.stringify(sorted [path,sha])).
- *
- * The modern Versions GET supports ?include=modules (actual Worker code), but
- * its assets response does not expose the complete path/hash/size manifest.
- * Direct Uploads require a separate manifest, bucket-completion token and
- * attachment to a version. None is authenticated by the current material.
- * https://developers.cloudflare.com/api/workers/versions/methods/get/
+// Cloudflare uses at most 32 hex characters in its asset manifest. Keep the
+// full SHA-256 in the approved inventory, and namespace provider keys to the
+// dispatched intent so a different release cannot supply an earlier asset.
+function creatorAssetManifest(files, intentId) {
+  if (!SHA256_PATTERN.test(intentId ?? '')) fail('creator_web_upload_intent_invalid');
+  return Object.fromEntries(files.map(({ path, bytes, sha256: digest }) => [
+    '/' + path, { hash: sha256(canonicalJson([intentId, path, digest])).slice(0, 32), size: bytes },
+  ]));
+}
+
+const CREATOR_CONTENT_TYPES = new Map([
+  ['.html', 'text/html'], ['.js', 'application/javascript'], ['.css', 'text/css'],
+  ['.png', 'image/png'], ['.webp', 'image/webp'], ['.txt', 'text/plain'],
+  ['.xml', 'application/xml'], ['.webmanifest', 'application/manifest+json'],
+]);
+
+const CREATOR_ASSET_CONFIG = Object.freeze({
+  html_handling: 'drop-trailing-slash', not_found_handling: '404-page', run_worker_first: true,
+});
+const CREATOR_BINDINGS = Object.freeze([{ name: 'ASSETS', type: 'assets' }]);
+
+function creatorVersionMetadata(request, mainModule, jwt) {
+  return { main_module: mainModule, compatibility_date: '2026-09-21', bindings: CREATOR_BINDINGS,
+    annotations: { 'workers/tag': request.versionTag, 'workers/message': 'b:' + request.artifactSha256 },
+    assets: { config: CREATOR_ASSET_CONFIG, jwt } };
+}
+
+function verifyCreatorVersion(version, request, modules, receipt) {
+  const metadata = creatorVersionMetadata(request, modules[0].name, null);
+  const assets = version?.assets?.config;
+  const returned = version?.modules;
+  if (version?.id !== receipt.versionId || version?.main_module !== metadata.main_module
+    || version.compatibility_date !== metadata.compatibility_date
+    || canonicalJson(version.bindings) !== canonicalJson(metadata.bindings)
+    || version.annotations?.['workers/tag'] !== metadata.annotations['workers/tag']
+    || version.annotations?.['workers/message'] !== metadata.annotations['workers/message']
+    || !assets || (assets.base_path ?? '/') !== '/' || assets.html_handling !== CREATOR_ASSET_CONFIG.html_handling
+    || assets.not_found_handling !== CREATOR_ASSET_CONFIG.not_found_handling || assets.run_worker_first !== true
+    || (version.assets.jwt !== undefined && sha256(version.assets.jwt) !== receipt.completionSha256)
+    || !Array.isArray(returned) || returned.length !== modules.length
+    || modules.some(module => !returned.some(row => row.name === module.name
+      && row.content_type === module.content_type && row.content_base64 === module.content_base64))) {
+    fail('creator_web_version_receipt_mismatch');
+  }
+}
+
+function verifyCreatorUploadReceipt(receipt, request, candidate, modules) {
+  if (!receipt) fail('creator_web_upload_receipt_required');
+  const { intentId, versionId, manifestSha256, inventorySha256, moduleSha256, completionSha256, requestSha256, responses } = receipt;
+  if (!UUID_PATTERN.test(versionId ?? '') || versionId === request.previousVersion
+    || manifestSha256 !== sha256(canonicalJson(creatorAssetManifest(candidate.files, intentId)))
+    || inventorySha256 !== sha256(canonicalJson(candidate.files))
+    || moduleSha256 !== sha256(canonicalJson(modules))
+    || requestSha256 !== sha256(canonicalJson(request)) || !SHA256_PATTERN.test(completionSha256 ?? '')
+    || !Array.isArray(responses) || responses.length < 2
+    || responses[0].status !== 200 || responses.at(-1).status !== 200
+    || responses.some(row => !SHA256_PATTERN.test(row.sha256 ?? ''))
+    || (responses.length > 2 && (responses.at(-2).status !== 201
+      || responses.slice(1, -2).some(row => row.status !== 202)))) {
+    fail('creator_web_upload_receipt_mismatch');
+  }
+}
+
+/** A read-only observer unless the protected caller supplies the verified
+ * build and Worker modules. The tag alone never authenticates assets.
  * https://developers.cloudflare.com/workers/static-assets/direct-upload/
- * Version overrides require deployment membership; preview_urls is disabled.
- * This adapter therefore supplies NO mutation callbacks or tag-based substitute.
+ * https://developers.cloudflare.com/api/workers/versions/methods/get/
  */
-export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, previousArtifact, candidateArtifact }) {
+export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, previousArtifact, candidateArtifact, direct }) {
   const blocked = code => fail(code);
   if (typeof fetchImpl !== 'function' || typeof token !== 'string' || !/^[\x21-\x7e]{20,512}$/.test(token)) {
     blocked('creator_web_read_configuration_invalid');
@@ -564,7 +619,11 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
         || !SHA256_PATTERN.test(file.sha256 ?? '') || typeof urlPath !== 'string'
         || !/^\/[A-Za-z0-9_./-]*$/.test(urlPath) || urlPath.includes('//')
         || urlPath.split('/').some(part => part === '.' || part === '..')) blocked('creator_web_inventory_invalid');
-      return Object.freeze({ path, urlPath, bytes: file.bytes, sha256: file.sha256 });
+      if (file.redirectTo !== undefined && (typeof file.redirectTo !== 'string'
+        || !/^\/business\/[A-Za-z0-9_/-]+$/.test(file.redirectTo) || !path.endsWith('.html')
+        || urlPath !== '/' + path.slice(0, -5))) blocked('creator_web_inventory_invalid');
+      return Object.freeze({ path, urlPath, bytes: file.bytes, sha256: file.sha256,
+        ...(file.redirectTo ? { redirectTo: file.redirectTo } : {}) });
     }).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     if (new Set(files.map(file => file.path)).size !== files.length
       || files.reduce((sum, file) => sum + file.bytes, 0) > 128 * 1024 * 1024
@@ -576,6 +635,7 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
   const previous = inventory(previousArtifact), candidate = inventory(candidateArtifact);
   const worker = 'nelyon-web';
   const prefix = `/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${worker}`;
+  const versionsPath = `/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/workers/${worker}/versions`;
   const boundedBytes = async (response, limit) => {
     if (!response.body) return Buffer.alloc(0);
     const reader = response.body.getReader(), chunks = [];
@@ -607,7 +667,7 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
     const versions = [];
     for (let page = 1; ; page++) {
       if (page > 50) blocked('creator_web_versions_incomplete');
-      const body = await api(prefix + `/versions?page=${page}&per_page=100`);
+      const body = await api(versionsPath + `?page=${page}&per_page=100`);
       const rows = Array.isArray(body.result) ? body.result : body.result.items;
       const info = body.result_info ?? body.result.result_info;
       if (!Array.isArray(rows) || rows.length > 100 || !Number.isSafeInteger(info?.total_pages)
@@ -625,10 +685,20 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
     if (!ids.includes(activeVersion)) blocked('creator_web_active_version_missing');
     return { versions, versionIds: ids.sort(), deployment, activeVersion };
   };
-  const served = async expected => {
+  const served = async (expected, confirmedUpload = false) => {
     for (const file of expected.files) {
       const response = await fetchImpl(PRODUCTION_ORIGIN + file.urlPath, { method: 'GET', redirect: 'manual',
         headers: { 'Cache-Control': 'no-cache', Accept: '*/*' }, signal: AbortSignal.timeout(ADMIN_HTTP_TIMEOUT_MS) });
+      if (file.redirectTo) {
+        if (!confirmedUpload) blocked('creator_web_predecessor_receipt_required');
+        if (response.status !== 308 || response.headers.get('location') !== PRODUCTION_ORIGIN + file.redirectTo) {
+          blocked('creator_web_redirect_mismatch');
+        }
+        await response.body?.cancel();
+        continue;
+      }
+      if (confirmedUpload && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+        !== CREATOR_CONTENT_TYPES.get(posix.extname(file.path))) blocked('creator_web_content_type_mismatch');
       const expectedStatus = file.path === '404.html' ? 404 : 200;
       if (response.status !== expectedStatus) blocked('creator_web_served_bytes_mismatch');
       const body = await boundedBytes(response, file.bytes);
@@ -647,36 +717,165 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
     return Object.freeze({ worker, artifactSha256, activeVersion: before.activeVersion,
       versionIds: Object.freeze(before.versionIds) });
   };
-  const readWeb = async request => {
+  const checkRequest = request => {
     if (request?.worker !== worker || request.route !== '/creators/studio'
       || request.artifactSha256 !== candidate.sha256 || !UUID_PATTERN.test(request.previousVersion ?? '')
       || !/^creator-[0-9a-f]{64}$/.test(request.versionTag ?? '')) blocked('creator_web_request_invalid');
-    const before = await snapshot();
-    if (before.activeVersion === request.previousVersion) {
-      const activeArtifactSha256 = await served(previous);
-      sameSnapshot(before, await snapshot());
-      // No uploadedArtifactSha256 is fabricated for inactive versions.
-      return { worker, versions: before.versions, deployment: before.deployment, versionView: null, activeArtifactSha256 };
-    }
-    const versionId = before.activeVersion;
-    const versionView = (await api(prefix + '/versions/' + versionId)).result;
-    verifyUploadedVersionIdentity({ versionView, versionId, versionTag: request.versionTag, buildSha256: candidate.sha256 });
-    const activeArtifactSha256 = await served(candidate);
-    const shell = candidate.files.find(file => file.path === 'business/shell.html');
-    if (!shell) blocked('creator_web_studio_shell_missing');
-    const response = await fetchImpl(PRODUCTION_ORIGIN + '/creators/studio', { method: 'GET', redirect: 'manual',
-      headers: { 'Cache-Control': 'no-cache', Accept: 'text/html' }, signal: AbortSignal.timeout(ADMIN_HTTP_TIMEOUT_MS) });
-    const cache = new Set((response.headers.get('cache-control') ?? '').split(',').map(value => value.trim().toLowerCase()));
-    const robots = new Set((response.headers.get('x-robots-tag') ?? '').split(',').map(value => value.trim().toLowerCase()));
-    if (response.status !== 200 || !cache.has('private') || !cache.has('no-store')
-      || !robots.has('noindex') || !robots.has('nofollow')
-      || !/^text\/html\b/i.test(response.headers.get('content-type') ?? '')) blocked('creator_web_studio_response_invalid');
-    const body = await boundedBytes(response, shell.bytes);
-    if (body.length !== shell.bytes || sha256(body) !== shell.sha256) blocked('creator_web_served_bytes_mismatch');
-    sameSnapshot(before, await snapshot());
-    return { worker, versions: before.versions, deployment: before.deployment, versionView,
-      activeArtifactSha256, uploadedArtifactSha256: activeArtifactSha256 };
   };
+  // Only the protected journal supplies verifyMutation. The account token
+  // stays on the management API; asset batches use only the temporary JWT.
+  const directUpload = () => {
+    const modules = structuredClone(direct.modules);
+    if (!Array.isArray(modules) || !modules.length || typeof direct.readFiles !== 'function'
+      || new Set(modules.map(row => row.name)).size !== modules.length
+      || modules.some(row => !/^[A-Za-z0-9_./-]+$/.test(safeRepositoryPath(row.name))
+        || !['application/javascript+module', 'application/json'].includes(row.content_type)
+        || !row.content_base64 || Buffer.from(row.content_base64, 'base64').toString('base64') !== row.content_base64)) {
+      blocked('creator_web_module_inventory_invalid');
+    }
+    const post = async (path, payload, verifyMutation, bearer = token, expectedStatus = 200) => {
+      const headers = { Authorization: 'Bearer ' + bearer };
+      if (typeof payload === 'string') headers['Content-Type'] = 'application/json';
+      await verifyMutation();
+      let response;
+      try {
+        response = await fetchImpl('https://api.cloudflare.com/client/v4' + path, {
+          method: 'POST', headers, body: payload, redirect: 'manual', signal: AbortSignal.timeout(ADMIN_HTTP_TIMEOUT_MS),
+        });
+      } catch { blocked('creator_web_provider_confirmation_missing'); }
+      if (response.status !== expectedStatus) blocked('creator_web_provider_confirmation_missing');
+      let body;
+      try { body = JSON.parse((await boundedBytes(response, 8 * 1024 * 1024)).toString('utf8')); }
+      catch { blocked('creator_web_provider_confirmation_missing'); }
+      if (body?.success !== true || !body.result || (body.errors?.length ?? 0) !== 0) {
+        blocked('creator_web_provider_confirmation_missing');
+      }
+      return { result: body.result, evidence: { status: response.status, sha256: sha256(canonicalJson(body)) } };
+    };
+    const prepareUpload = async (request, { verifyMutation, intentId, artifact }) => {
+      checkRequest(request);
+      if (typeof verifyMutation !== 'function') blocked('creator_web_dispatch_invalid');
+      const manifest = creatorAssetManifest(candidate.files, intentId);
+      const files = await direct.readFiles(artifact);
+      if (!(files instanceof Map) || files.size !== candidate.files.length) blocked('creator_web_upload_bytes_mismatch');
+      const payloads = new Map();
+      for (const file of candidate.files) {
+        const bytes = files.get(file.path);
+        if (!Buffer.isBuffer(bytes) || bytes.length !== file.bytes || sha256(bytes) !== file.sha256) {
+          blocked('creator_web_upload_bytes_mismatch');
+        }
+        const type = CREATOR_CONTENT_TYPES.get(posix.extname(file.path));
+        if (!type) blocked('creator_web_content_type_invalid');
+        payloads.set(manifest['/' + file.path].hash, new Blob([bytes.toString('base64')], { type }));
+      }
+      if (payloads.size !== candidate.files.length) blocked('creator_web_asset_keys_not_unique');
+      return async () => {
+        const session = await post(prefix + '/assets-upload-session', canonicalJson({ manifest }), verifyMutation);
+        const { buckets, jwt } = session.result;
+        if (!Array.isArray(buckets) || !buckets.every(bucket => Array.isArray(bucket) && bucket.length)
+          || !/^[\x21-\x7e]{1,16384}$/.test(jwt ?? '')) blocked('creator_web_session_invalid');
+        const requested = buckets.flat();
+        if (new Set(requested).size !== requested.length || requested.some(hash => !payloads.has(hash))) {
+          blocked('creator_web_session_invalid');
+        }
+        const responses = [session.evidence];
+        let completion = jwt;
+        for (const [index, bucket] of buckets.entries()) {
+          const form = new FormData();
+          for (const hash of bucket) form.append(hash, payloads.get(hash), hash);
+          const last = index === buckets.length - 1;
+          const batch = await post('/accounts/' + CLOUDFLARE_ACCOUNT_ID + '/workers/assets/upload?base64=true',
+            form, verifyMutation, jwt, last ? 201 : 202);
+          if (!last && batch.result.jwt !== undefined) blocked('creator_web_unexpected_completion');
+          if (last) completion = batch.result.jwt;
+          responses.push(batch.evidence);
+        }
+        if (!/^[\x21-\x7e]{1,16384}$/.test(completion ?? '')) blocked('creator_web_provider_confirmation_missing');
+        const form = new FormData();
+        const metadata = creatorVersionMetadata(request, modules[0].name, completion);
+        form.append('metadata', new Blob([canonicalJson(metadata)], { type: 'application/json' }), 'metadata.json');
+        for (const module of modules) {
+          form.append(module.name, new Blob([Buffer.from(module.content_base64, 'base64')],
+            { type: module.content_type }), module.name);
+        }
+        const attached = await post(prefix + '/versions', form, verifyMutation);
+        responses.push(attached.evidence);
+        const receipt = { intentId, versionId: attached.result.id, manifestSha256: sha256(canonicalJson(manifest)),
+          inventorySha256: sha256(canonicalJson(candidate.files)), moduleSha256: sha256(canonicalJson(modules)),
+          completionSha256: sha256(completion),
+          requestSha256: sha256(canonicalJson(request)), responses };
+        verifyCreatorUploadReceipt(receipt, request, candidate, modules);
+        return receipt;
+      };
+    };
+    const preparePromotion = async (request, { verifyMutation, confirmation }) => {
+      checkRequest(request);
+      const { versionId, ...original } = request;
+      verifyCreatorUploadReceipt(confirmation, original, candidate, modules);
+      if (confirmation.versionId !== versionId) blocked('creator_web_version_receipt_mismatch');
+      if (!UUID_PATTERN.test(request.versionId ?? '') || request.versionId === request.previousVersion
+        || typeof verifyMutation !== 'function') blocked('creator_web_dispatch_invalid');
+      const versions = [{ version_id: request.versionId, percentage: 100 }];
+      return async () => {
+        const deployed = await post(prefix + '/deployments', canonicalJson({ strategy: 'percentage', versions }), verifyMutation);
+        if (parseActiveDeployment(deployed.result) !== request.versionId) blocked('creator_web_promotion_mismatch');
+      };
+    };
+    return { modules, prepareUpload, preparePromotion };
+  };
+
+  const operations = direct ? directUpload() : null;
+  const readWeb = async (request, receipt) => {
+    checkRequest(request);
+    const before = await snapshot();
+    const current = before.activeVersion;
+    const isPrevious = current === request.previousVersion;
+    let versionView = null;
+    if (operations) {
+      if (receipt) {
+        verifyCreatorUploadReceipt(receipt, request, candidate, operations.modules);
+        if (!before.versionIds.includes(receipt.versionId) || (!isPrevious && current !== receipt.versionId)) {
+          blocked('creator_web_version_receipt_mismatch');
+        }
+        versionView = (await api(versionsPath + '/' + receipt.versionId + '?include=modules')).result;
+        verifyCreatorVersion(versionView, request, operations.modules, receipt);
+        // The provider may include the temporary completion token in assets.jwt.
+        versionView = { id: versionView.id, annotations: {
+          'workers/tag': versionView.annotations['workers/tag'],
+          'workers/message': versionView.annotations['workers/message'],
+        } };
+      } else if (!isPrevious || before.versions.some(row => row.annotations?.['workers/tag'] === request.versionTag)) {
+        blocked('creator_web_upload_receipt_required');
+      }
+    } else if (!isPrevious) {
+      versionView = (await api(versionsPath + '/' + current)).result;
+      verifyUploadedVersionIdentity({ versionView, versionId: current, versionTag: request.versionTag,
+        buildSha256: candidate.sha256 });
+    }
+    const activeArtifactSha256 = await served(isPrevious ? previous : candidate, !isPrevious && Boolean(operations && receipt));
+    if (!isPrevious) {
+      const shell = candidate.files.find(file => file.path === 'business/shell.html');
+      if (!shell) blocked('creator_web_studio_shell_missing');
+      const response = await fetchImpl(PRODUCTION_ORIGIN + '/creators/studio', { method: 'GET', redirect: 'manual',
+        headers: { 'Cache-Control': 'no-cache', Accept: 'text/html' }, signal: AbortSignal.timeout(ADMIN_HTTP_TIMEOUT_MS) });
+      const cache = new Set((response.headers.get('cache-control') ?? '').split(',').map(value => value.trim().toLowerCase()));
+      const robots = new Set((response.headers.get('x-robots-tag') ?? '').split(',').map(value => value.trim().toLowerCase()));
+      if (response.status !== 200 || !cache.has('private') || !cache.has('no-store')
+        || !robots.has('noindex') || !robots.has('nofollow')
+        || !/^text\/html\b/i.test(response.headers.get('content-type') ?? '')) blocked('creator_web_studio_response_invalid');
+      const body = await boundedBytes(response, shell.bytes);
+      if (body.length !== shell.bytes || sha256(body) !== shell.sha256) blocked('creator_web_served_bytes_mismatch');
+    }
+    sameSnapshot(before, await snapshot());
+    const versions = before.versions.map(row => ({
+      id: row.id ?? row.version_id,
+      ...(row.annotations?.['workers/tag'] ? { annotations: { 'workers/tag': row.annotations['workers/tag'] } } : {}),
+    }));
+    return { worker, versions, deployment: before.deployment, versionView, activeArtifactSha256,
+      ...(operations && receipt ? { uploadedArtifactSha256: candidate.sha256 } : {}) };
+  };
+  if (operations) return Object.freeze({ captureWebPrestate, readWeb,
+    prepareUpload: operations.prepareUpload, preparePromotion: operations.preparePromotion });
   return Object.freeze({ captureWebPrestate, readWeb,
     preflight: Object.freeze({ result: 'BLOCKED', code: 'CREATOR_WEB_UNPROMOTED_ASSETS_UNVERIFIABLE',
       requiredMaterial: Object.freeze(['worker-module-inventory', 'provider-asset-manifest',

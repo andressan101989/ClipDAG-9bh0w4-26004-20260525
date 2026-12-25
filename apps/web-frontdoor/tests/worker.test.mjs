@@ -118,6 +118,13 @@ test('verifies the exact Creator Studio artifact and rejects missing, extra and 
   const verify = () => verifyCreatorWebArtifact({ output, expectedSha256 });
   assert.deepEqual(await verify(), { sha256: expectedSha256, fileCount: count });
   await assert.rejects(verifyCreatorWebArtifact({ output }), /Expected artifact SHA-256 required/);
+  const packageView = await verifyCreatorWebArtifact({ output, expectedSha256, includeInventory: true });
+  assert.equal(packageView.files.length, count);
+  assert.equal(packageView.files.find(file => file.path === 'business/shell.html').urlPath, '/creators/studio');
+  assert.equal(packageView.files.find(file => file.path === 'index.html').urlPath, '/');
+  for (const file of packageView.files) {
+    assert.equal(hash(packageView.readFiles().get(file.path)), file.sha256);
+  }
   await writeFile(join(output, 'extra.js'), 'unexpected');
   await assert.rejects(verify(), /SHA-256 mismatch/);
   await rm(join(output, 'extra.js'));
