@@ -24,7 +24,13 @@ const MARKER = 'SYNTHETIC_COMPILER_PRIVATE_MARKER';
 const AT = '2026-11-08T12:00:00.000Z';
 // Candidate negative tests use the immutable historical public fixture.
 const historicalCandidateBytes = readFileSync(new URL('./fixtures/nelyonB2CandidateDescriptor.json', import.meta.url));
-const currentCandidateBytes = readFileSync(new URL('../.github/nelyon-web-control-centers-b2-release-descriptor.json', import.meta.url));
+// Keep the historical B2 fixture internally consistent as later releases
+// change the scheduler and introduce their own Edge configuration.
+const b2Candidate = 'a4e7752ac0a191f97ac8228c9621fff5659f6a67';
+const b2Git = (...args) => execFileSync('git', ['--no-replace-objects', ...args], { cwd: root, stdio: 'pipe' });
+const b2Blob = path => b2Git('show', b2Candidate + ':' + path);
+const currentCandidateBytes = b2Blob('.github/nelyon-web-control-centers-b2-release-descriptor.json');
+let b2Sources;
 const hash = gate.sha256Hex;
 
 test('Creator Studio compiler binds exact candidate migrations functions config and reproducible Git web sources', () => {
@@ -95,18 +101,14 @@ test('Creator Studio compiler rejects an unrelated productive Git delta without 
 function fixture(at = AT, backupLifetimeHours = 22, approvalLifetimeHours = 23) {
   const descriptor = JSON.parse(currentCandidateBytes);
   const c = descriptor.contract;
-  const policy = JSON.parse(execFileSync('git', ['--no-replace-objects', 'show', 'a4e7752ac0a191f97ac8228c9621fff5659f6a67:.github/nelyon-production-release-policy.json'], { cwd: root }));
-  const sources = {};
-  function walk(path) {
-    for (const entry of readdirSync(new URL(path, root), { withFileTypes: true })) {
-      const child = `${path}/${entry.name}`;
-      if (entry.isDirectory()) walk(child);
-      else if (/\.(ts|tsx|js|mjs|json)$/.test(child)) sources[child] = readFileSync(new URL(child, root), 'utf8').replace(/\r\n/g, '\n');
-    }
+  const policy = JSON.parse(b2Blob('.github/nelyon-production-release-policy.json'));
+  if (!b2Sources) {
+    const paths = b2Git('ls-tree', '-r', '-z', '--name-only', b2Candidate, '--', 'supabase/functions')
+      .toString('utf8').split('\0').filter(Boolean);
+    b2Sources = Object.fromEntries(paths.map(path => [path, b2Blob(path).toString('utf8')]));
   }
-  walk('supabase/functions');
-  const graph = gate.buildFunctionGraph(sources);
-  const configAfter = gate.parseFunctionConfig(readFileSync(new URL('supabase/config.toml', root), 'utf8'));
+  const graph = gate.buildFunctionGraph(b2Sources);
+  const configAfter = gate.parseFunctionConfig(b2Blob('supabase/config.toml').toString('utf8'));
   const configBefore = structuredClone(configAfter); delete configBefore['process-scheduled-publications'];
   const changes = c.productive_changes.map(({ path, status }) => ({ path, status, fileType: 'file' }));
   const affectedFunctions = c.functions.map(f => f.name);
@@ -152,7 +154,7 @@ function fixture(at = AT, backupLifetimeHours = 22, approvalLifetimeHours = 23) 
   const input = { descriptorBytes, expectedDescriptorSha256, graph, configBefore, configAfter, changes, gitState, policy,
     runtimeClosure,
     ancestry: { baseline: true, reviewedSource: true, integrationBase: true },
-    productiveFiles: changes.map(({ path, status }) => ({ path, status, type: 'file', bytes: Buffer.from(readFileSync(new URL(path, root), 'utf8').replace(/\r\n/g, '\n')) })) };
+    productiveFiles: changes.map(({ path, status }) => ({ path, status, type: 'file', bytes: b2Blob(path) })) };
   const context = () => createReleaseAuthorityContext({ descriptorBytes, expectedDescriptorSha256,
     phase: c.to_phase, transitionId: c.id, baselineSha: c.baseline_sha,
     reviewedSourceSha: c.reviewed_source_sha, integrationBaseSha: c.integration_base_sha,
