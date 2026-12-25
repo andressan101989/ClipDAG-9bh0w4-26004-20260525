@@ -340,7 +340,7 @@ const qaDraft='54000000-0000-4000-8000-000000000099';
 
 // Exercise the actual signing and playback handlers with a synthetic transport.
 // No credentials, PostgreSQL or provider requests are needed for these failures.
-async function playbackProbe({variant='variant.m3u8',segment='chunk.mp4',segmentStatus=200,thumbnailStatus=200}={}){
+async function playbackProbe({variant='variant.m3u8',segment='chunk.mp4',segmentStatus=200,segmentBody=Buffer.from('0000000c6d6f6f66000000000000000c6d64617400000000','hex'),thumbnailStatus=200}={}){
   const host='customer-qatest.cloudflarestream.com';
   const inputs={
     ACCOUNT_ID:'2'.repeat(32),TOKEN:'qa-test-only',UID:qaUid,SIGNING_KEY_ID:'3'.repeat(32),
@@ -349,6 +349,7 @@ async function playbackProbe({variant='variant.m3u8',segment='chunk.mp4',segment
   };
   const environment=Object.fromEntries(Object.entries(inputs).map(([key,value])=>['NELYON_CREATOR_QA_STREAM_'+key,value]));
   const requested=[];
+  const segmentRequests=[];
   const fetchImpl=async(url,options)=>{
     const parsed=new URL(url);
     if(parsed.hostname==='api.cloudflare.com'){
@@ -360,10 +361,15 @@ async function playbackProbe({variant='variant.m3u8',segment='chunk.mp4',segment
     requested.push(parsed.pathname.split('/').at(-1));
     assert.equal(parsed.hostname,host);
     assert.equal(options.headers,undefined);
-    if(parsed.pathname.startsWith('/'+qaUid+'/'))return new Response(null,{status:403});
+    if(parsed.pathname==='/'+qaUid+'/manifest/video.m3u8'&&!parsed.search)return new Response(null,{status:403});
     if(parsed.pathname.endsWith('/video.m3u8'))return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=60000\n'+variant+'\n');
     if(parsed.pathname.endsWith('/variant.m3u8'))return new Response('#EXTM3U\n#EXTINF:4.0,\n'+segment+'\n');
-    if(parsed.pathname.endsWith('/chunk.mp4'))return new Response(Buffer.from('0000moof'),{status:segmentStatus});
+    if(parsed.pathname.endsWith('/chunk.mp4')){
+      segmentRequests.push(parsed.href);
+      assert.equal(options.redirect,'manual');
+      // One synthetic fragment with two boxed payloads.
+      return new Response(segmentBody,{status:segmentStatus});
+    }
     if(parsed.pathname.endsWith('/thumbnail.jpg'))return new Response(Buffer.from([255,216,255,217]),{status:thumbnailStatus});
     throw new Error('unexpected synthetic route');
   };
@@ -378,7 +384,7 @@ async function playbackProbe({variant='variant.m3u8',segment='chunk.mp4',segment
   };
   const context={first,roleScalar,otherOwner:ownerId,post:viewerId};
   await proof.beforeCommit(context);
-  return {proof,requested,play:()=>proof.afterCommit(context)};
+  return {proof,requested,segmentRequests,play:()=>proof.afterCommit(context)};
 }
 
 test('Stream proof distinguishes rejected child URLs from provider HTTP failures without logging signed URLs',async()=>{
@@ -406,4 +412,57 @@ test('signed child playlist and fMP4 segment succeed with a synthetic transport 
   assert.equal(report.receipts.publicRedirect,307);
   assert.equal(report.deliveries.videoSegment.status,200);
   assert.equal(requested.filter(value=>value==='chunk.mp4').length,1);
+});
+
+test('Stream proof follows only the exact MP4 link from a verified variant on the same customer host',async()=>{
+  const segment='/'+qaUid+'/media/chunk.mp4?sample=opaque-test&seq=1';
+  const {proof,segmentRequests,play}=await playbackProbe({segment});
+  await play();
+  assert.deepEqual(segmentRequests,['https://customer-qatest.cloudflarestream.com'+segment]);
+  const report=proof.finish({checks:0});
+  assert.equal(report.actualCloudflareStream,false);
+  assert.equal(report.deliveries.videoSegment.authorization,'authenticated_playlist');
+  assert.doesNotMatch(JSON.stringify(report),/opaque-test|cloudflarestream\.com|eyJ/);
+});
+
+test('query-bearing segments cannot change asset, origin, endpoint or the signed manifest chain',async()=>{
+  const path='/'+qaUid+'/media/chunk.mp4?sample=opaque-test';
+  for(const segment of [
+    path.replace(qaUid,'4'.repeat(32)),path+'&uid='+'4'.repeat(32),path.replace('/media/','/downloads/'),
+    path.replace('/media/','/media/../'),path.replace('/media/','/media%2f'),
+    'https://outside.invalid'+path,'https://user@customer-qatest.cloudflarestream.com'+path,
+    path+'#fragment',path.replace('sample=opaque-test',''),path.replace(qaUid,'bad.jwt.sign'),
+    '/'+qaUid+'/manifest/chunk.mp4?sample=opaque-test',
+    'chunk.mp4?uid='+'4'.repeat(32),'../segments/chunk.mp4?uid='+'4'.repeat(32),
+    'chunk.mp4#','..\\segments/chunk.mp4','chunk.mp4?token=bad.jwt.sign',
+    ' '+path,path+'&sample=other',path+' ',
+  ]){
+    const {proof,segmentRequests,play}=await playbackProbe({segment});
+    await assert.rejects(play());
+    assert.equal(proof.diagnostic().stage,'video_segment_url');
+    assert.equal(segmentRequests.length,0);
+  }
+  const {proof,segmentRequests,play}=await playbackProbe({segment:path,segmentStatus:302});
+  await assert.rejects(play());
+  assert.equal(segmentRequests.length,1);
+  assert.equal(proof.diagnostic().httpStatus,302);
+});
+
+test('a truncated fragment or a header without media bytes cannot prove delivery',async()=>{
+  for(const segmentBody of [Buffer.from('0000moof'),Buffer.from('0000000c6d6f6f6600000000','hex'),
+    Buffer.from('0000000cedefefe6000000000000000c6d64617400000000','hex'),
+    Buffer.from('0000000c6d6f6f6600000000000000106d64617401','hex')]){
+    const {proof,play}=await playbackProbe({segmentBody});
+    await assert.rejects(play());
+    assert.equal(proof.diagnostic().stage,'video_segment_body');
+  }
+});
+
+test('the signed variant must be an unambiguous direct playlist entry',async()=>{
+  for(const variant of [' variant.m3u8','variant.m3u8#','variant.m3u8\\','variant.m3u8 ']){
+    const {proof,requested,play}=await playbackProbe({variant});
+    await assert.rejects(play());
+    assert.equal(proof.diagnostic().stage,'variant_playlist');
+    assert.ok(!requested.includes('variant.m3u8'));
+  }
 });

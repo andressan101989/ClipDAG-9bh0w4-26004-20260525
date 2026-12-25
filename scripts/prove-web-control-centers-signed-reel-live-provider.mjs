@@ -178,6 +178,31 @@ async function boundedRead(response, maximum) {
   return Buffer.concat(chunks, size);
 }
 
+// Verify the top-level boxes, not just four bytes that might also be
+// returned by a truncated fragment or an initialization segment.
+function hasFragmentData(bytes) {
+  let offset=0;
+  let fragment=false;
+  let media=false;
+  while(offset<bytes.length) {
+    const remaining=bytes.length-offset;
+    if(remaining<8) return false;
+    let size=bytes.readUInt32BE(offset);
+    const type=bytes.toString('latin1',offset+4,offset+8);
+    let header=8;
+    if(size===1) {
+      if(remaining<16) return false;
+      header=16;
+      size=Number(bytes.readBigUInt64BE(offset+8));
+    } else if(size===0) size=remaining;
+    if(size<header || size>remaining) return false;
+    if(type==='moof' && size>header) fragment=true;
+    if(type==='mdat' && size>header && fragment) media=true;
+    offset+=size;
+  }
+  return fragment && media;
+}
+
 async function expectDenied(response) {
   assert.ok([401,403,404].includes(response.status) && !response.headers.get('Location'));
   await response.body?.cancel();
@@ -278,6 +303,8 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     resource = {
       expectedHost: candidate.hostname === meta.host,
       signedPath: tokenPart?.split('.').length === 3,
+      exactAssetPath: tokenPart === uid,
+      pathDepth: candidate.pathname.split('/').length - 1,
       group: ['manifest','segments','thumbnails'].includes(group) ? group : 'other',
       extension: ['m3u8','m4s','mp4','ts','aac','jpg'].includes(extension) ? extension : 'other',
       query: Boolean(candidate.search),
@@ -287,19 +314,41 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     const parts=parsed.pathname.slice(1).split('/');
     const first=parts.shift();
     assert.ok(parts.length>=2 && parts.every(part=>/^[A-Za-z0-9_.-]+$/.test(part)));
+    // A media URI can be an opaque capability returned in a fresh, signed
+    // HLS playlist. Only postMedia can supply a segment, never user input.
+    // Do not treat a query parameter as an independently verified signature.
+    if(type==='segment') {
+      assert.ok(!parts.some(p=>hex32(p.toLowerCase()) && p!==uid));
+      const parameters = [...parsed.searchParams];
+      assert.equal(new Set(parameters.map(([key])=>key.toLowerCase())).size,parameters.length);
+      for(const [key,value] of parameters) {
+        if(/^(?:uid|video_id|videoId|asset_id|assetId)$/i.test(key)) assert.equal(value,uid);
+        if(hex32(value.toLowerCase())) assert.equal(value,uid);
+        if(value.split('.').length===3) checkToken(value);
+      }
+      if(first===uid) {
+        assert.ok(parts.at(-1).endsWith('.mp4'));
+        assert.ok(!parts.some(p=>/^(?:downloads?|manifest|thumbnails?|iframe|api|admin|keys|images|token|embed|watch)$/i.test(p)));
+        assert.ok(parameters.length>0 && parameters.every(([key,value])=>key && value));
+        return 'authenticated_playlist';
+      }
+    }
     checkToken(first);
     if(type==='manifest') assert.ok(parts[0]==='manifest' && /\.m3u8$/.test(parts.at(-1)));
     else if(type==='segment') assert.ok(['manifest','segments'].includes(parts[0]) && /\.(?:m4s|ts|mp4|aac)$/.test(parts.at(-1)));
     else if(type==='thumbnail') assert.ok(parts.join('/')==='thumbnails/thumbnail.jpg');
     else assert.fail('Invalid resource class');
-    return parsed;
+    return 'signed_path';
   }
   async function providerFetch(url,type,label) {
     begin(label+'_url');
     if(type==='unsigned') {
       const parsed=streamUrl(url);
       assert.ok(parsed.pathname==='/'+uid+'/manifest/video.m3u8' && !parsed.search);
-    } else authorizedResource(url,type);
+    } else {
+      const authorization=authorizedResource(url,type);
+      if(type==='segment') resource.authorization=authorization;
+    }
     stage = label+'_transport';
     // Inspect the status without following a redirect to another resource.
     const response = await providerTransport(url, { signal: AbortSignal.timeout(15_000), redirect: 'manual' });
@@ -340,28 +389,41 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     let playlistUrl = url;
     for (let depth=0; playlist.includes('#EXT-X-STREAM-INF:') && depth<2; depth++) {
       begin('variant_playlist');
-      const lines = playlist.split(/\r?\n/).map(line=>line.trim());
+      const lines = playlist.split(/\r?\n/);
       const marker = lines.findIndex(line=>line.startsWith('#EXT-X-STREAM-INF:'));
-      const uri = lines.slice(marker+1).find(line=>line && !line.startsWith('#'));
-      assert.ok(uri);
+      const uri = lines[marker+1];
+      assert.ok(marker>=0 && uri && !uri.startsWith('#') && !/[\\\u0000-\u0020\u007f#]/.test(uri));
       playlistUrl = new URL(uri,playlistUrl).href;
       playlist = await signedManifest(playlistUrl,'variantManifest'+depth);
     }
     begin('segment_playlist');
-    const lines = playlist.split(/\r?\n/).map(line=>line.trim());
+    assert.ok(!playlist.includes('#EXT-X-STREAM-INF:'));
+    const lines = playlist.split(/\r?\n/);
     const marker = lines.findIndex(line=>line.startsWith('#EXTINF:'));
     assert.ok(marker>=0);
     const advertisedSeconds = Number(lines[marker].slice(8).split(',')[0]);
     assert.ok(Number.isFinite(advertisedSeconds) && advertisedSeconds > 0 && advertisedSeconds <= 8.5);
-    const segment = lines.slice(marker+1).find(line=>line && !line.startsWith('#'));
-    assert.ok(segment);
-    const response = await providerFetch(new URL(segment, playlistUrl).href,'segment','video_segment');
+    const segment = lines[marker+1];
+    assert.ok(segment && !segment.startsWith('#'));
+    begin('video_segment_url');
+    // Scope the request to this authenticated manifest. No URL synthesis,
+    // cross-origin forwarding, or normalization of an untrusted path.
+    const segmentUrl=new URL(segment,playlistUrl);
+    assert.ok(!/[\\\u0000-\u0020\u007f#]/.test(segment));
+    if(segmentUrl.pathname.startsWith('/'+uid+'/')) {
+      assert.ok(!/(?:^|\/)\.{1,2}(?:\/|$)/.test(segment.split('?')[0]));
+      assert.ok(!/%/.test(segment.split('?')[0]));
+    }
+    const response = await providerFetch(segmentUrl.href,'segment','video_segment');
     assert.equal(response.status, 200);
     stage = 'video_segment_body';
     const bytes = await boundedRead(response, 16 * 1024 * 1024);
-    assert.ok(bytes[0]===0x47 || ['styp','moof','ftyp','sidx'].includes(bytes.subarray(4,8).toString('ascii')),
+    const isMp4=resource.extension==='mp4'||resource.extension==='m4s';
+    assert.ok(isMp4 ? hasFragmentData(bytes) : bytes[0]===0x47,
       'Provider segment was not an MPEG-TS or fMP4 media segment');
-    evidence.deliveries.videoSegment = { status: response.status, advertisedSeconds, bytes: bytes.length, sha256: sha256(bytes) };
+    evidence.deliveries.videoSegment = {
+      authorization:resource.authorization, status:response.status, advertisedSeconds, bytes:bytes.length, sha256:sha256(bytes),
+    };
   }
   async function checkPublicDenied(post, label) {
     evidence.receipts[label] = await expectDenied(await edge.public(post,'manifest.m3u8',true));
