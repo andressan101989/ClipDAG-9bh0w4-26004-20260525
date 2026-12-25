@@ -64,6 +64,31 @@ test('Creator Studio compiler binds exact candidate migrations functions config 
   assert.ok(!material.productiveChanges.some(item => item.path === '.github/nelyon-production-release-policy.json'));
 });
 
+test('Creator Studio readbacks bind to the reviewed Git material and never authorize an unverified web version', async () => {
+  const { prepareB2ReleaseMaterialScope } = await import('../scripts/nelyon-private-authority-issuer.mjs');
+  const { createCreatorStudioReadbacks } = await import('../scripts/nelyon-private-authority-cli.mjs');
+  const repositoryRoot = fileURLToPath(root);
+  const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const approvedTreeSha = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: root, encoding: 'utf8' }).trim();
+  const policy = JSON.parse(execFileSync('git', ['show', approvedSha + ':.github/nelyon-production-release-policy.json'], { cwd: root }));
+  const asset = { path: 'business/shell.html', urlPath: '/creators/studio', bytes: 5, sha256: hash('hello') };
+  const candidateArtifact = { files: [asset], sha256: hash(JSON.stringify([[asset.path, asset.sha256]])) };
+  const material = prepareB2ReleaseMaterialScope({ repositoryRoot, approvedSha, approvedTreeSha, profile: gate.CREATOR_STUDIO_PROFILE,
+    integrationBaseSha: '55c92bcd97a9aaa708bc2805db70daf12438582d', webArtifactSha256: candidateArtifact.sha256 });
+  const input = { material, repositoryRoot, policy, candidateArtifact, previousArtifact: candidateArtifact,
+    environment: { SUPABASE_ACCESS_TOKEN: 'synthetic-supabase-token', CLOUDFLARE_API_TOKEN: 'synthetic-cloudflare-token' },
+    fetchImpl: async () => assert.fail('The local wrapper must not contact a provider') };
+  const reader = createCreatorStudioReadbacks(input);
+  assert.equal(reader.preflight.code, 'CREATOR_WEB_UNPROMOTED_ASSETS_UNVERIFIABLE');
+  assert.equal(reader.preflight.result, 'BLOCKED');
+  assert.equal(reader.prepareUpload, undefined);
+  assert.equal(reader.preparePromotion, undefined);
+  assert.throws(() => createCreatorStudioReadbacks({ ...input, material: structuredClone(material) }));
+  assert.throws(() => createCreatorStudioReadbacks({ ...input, candidateArtifact: { ...candidateArtifact, sha256: '1'.repeat(64) } }));
+  assert.throws(() => createCreatorStudioReadbacks({ ...input, policy: { ...policy, owner: 'unexpected' } }));
+  await assert.rejects(reader.verifyCatalog({ index: 0, migrations: material.manifest.migrations.slice(1) }));
+});
+
 test('Creator Studio compiler rejects caller policy drift and incomplete historical candidate', () => {
   const repositoryRoot = fileURLToPath(root);
   const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();

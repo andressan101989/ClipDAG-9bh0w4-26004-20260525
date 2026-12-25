@@ -65,7 +65,9 @@ on:
       - 'apps/public-web/src/lib/publicCtas.ts'
       - 'apps/public-web/src/lib/routeContract.mjs'
       - 'apps/public-web/tests/routing.test.mjs'
+      - 'apps/web-frontdoor/scripts/assemble.mjs'
       - 'apps/web-frontdoor/src/worker.mjs'
+      - 'apps/web-frontdoor/tests/assembly.test.mjs'
       - 'apps/web-frontdoor/tests/worker.test.mjs'
       - 'shared/publication/**'
       - 'shared/web-routing/paths.json'
@@ -171,7 +173,9 @@ jobs:
             'apps/public-web/src/lib/publicCtas.ts'
             'apps/public-web/src/lib/routeContract.mjs'
             'apps/public-web/tests/routing.test.mjs'
+            'apps/web-frontdoor/scripts/assemble.mjs'
             'apps/web-frontdoor/src/worker.mjs'
+            'apps/web-frontdoor/tests/assembly.test.mjs'
             'apps/web-frontdoor/tests/worker.test.mjs'
             'shared/publication/**'
             'shared/web-routing/paths.json'
@@ -237,7 +241,8 @@ jobs:
             npm run build
             node --test tests/routing.test.mjs
           )
-          node --test apps/web-frontdoor/tests/worker.test.mjs
+          node --test apps/web-frontdoor/tests/worker.test.mjs apps/web-frontdoor/tests/assembly.test.mjs
+          node --test --test-name-pattern="Creator Studio|Creator web adapter" tests/nelyonB2Compiler.test.mjs tests/nelyonProductionReleaseGate.test.mjs tests/nelyonProductionSnapshotAdapter.test.mjs tests/nelyonAdminWebProtectedRelease.test.mjs
           node --test tests/nelyonB2OciAuthorityValidationWorkflow.test.mjs tests/webControlCentersB1Client.test.mjs tests/webControlCentersB1DraftPublishRuntime.test.mjs tests/webControlCentersB2Client.test.mjs tests/webControlCentersC1BrowserUpload.test.mjs tests/webControlCentersC1ReelEdge.test.mjs tests/webControlCentersC2ReelWorker.test.mjs tests/webControlCentersPublishedReelPlayback.test.mjs tests/adminContentSafetyAudioF6.test.mjs tests/algo6L5MultimodalSemanticWorker.test.mjs tests/creatorPremiumB3EdgeStream.test.mjs tests/storiesV2SafetyC2AdminStream.test.mjs
           node scripts/prove-web-control-centers-signed-reel-candidate-disposable.mjs
           node scripts/prove-web-control-centers-signed-reel-content-analysis-disposable.mjs

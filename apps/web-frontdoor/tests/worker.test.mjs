@@ -18,7 +18,9 @@ function environment() {
   const assets = new Map([
     ['/', html('public-home')],
     ['/business', html('public-business')],
-    ['/business/index.html', html('business-spa')],
+    ['/business/shell', html('business-spa')],
+    ['/business/index.html', Response.redirect('https://nelyon.app/business', 307)],
+    ['/business/shell.html', Response.redirect('https://nelyon.app/business/shell', 307)],
     ['/business/assets/app-123.js', new Response('business-js', {
       headers: { 'content-type': 'application/javascript' },
     })],
@@ -47,6 +49,18 @@ test('serves the public root and the exact public /business page', async () => {
   assert.equal(await business.text(), 'public-business');
 });
 
+test('keeps the public Business page separate from the shell under Cloudflare HTML redirects', async () => {
+  const env = environment();
+  const legacy = await worker.fetch(new Request('https://nelyon.app/business/index.html'), env);
+  assert.equal(legacy.status, 307);
+  assert.equal(legacy.headers.get('location'), 'https://nelyon.app/business');
+  const shell = await worker.fetch(new Request('https://nelyon.app/business/shell'), env);
+  assert.equal(shell.status, 200);
+  assert.equal(await shell.text(), 'business-spa');
+  assert.equal(shell.headers.get('cache-control'), 'private, no-store');
+  assert.equal(shell.headers.get('x-robots-tag'), 'noindex, nofollow');
+});
+
 test('falls back Business document navigations to the SPA shell', async () => {
   const env = environment();
   const response = await worker.fetch(new Request('https://nelyon.app/business/orders?state=open', {
@@ -57,7 +71,7 @@ test('falls back Business document navigations to the SPA shell', async () => {
   assert.equal(await response.text(), 'business-spa');
   assert.deepEqual(env.calls.map(({ pathname }) => pathname), [
     '/business/orders',
-    '/business/index.html',
+    '/business/shell',
   ]);
   assert.equal(response.headers.get('cache-control'), 'public, max-age=0, must-revalidate, no-transform');
 });
@@ -69,7 +83,7 @@ test('serves Creator Studio on the authenticated SPA shell with private no-store
   assert.equal(await response.text(), 'business-spa');
   assert.equal(response.headers.get('cache-control'), 'private, no-store');
   assert.equal(response.headers.get('x-robots-tag'), 'noindex, nofollow');
-  assert.deepEqual(env.calls.map(({ pathname }) => pathname), ['/business/index.html']);
+  assert.deepEqual(env.calls.map(({ pathname }) => pathname), ['/business/shell']);
   const unknown = await worker.fetch(new Request('https://nelyon.app/creators/studio/unknown'), env);
   assert.equal(unknown.status, 404);
   const post = await worker.fetch(new Request('https://nelyon.app/creators/studio', { method: 'POST' }), env);
@@ -86,7 +100,7 @@ async function creatorArtifact(t, overrides = {}) {
   await mkdir(join(output, 'business/assets'), { recursive: true });
   const files = {
     ...Object.fromEntries(requiredFiles.map(path => [path, 'fixture'])),
-    'business/index.html': shell,
+    'business/shell.html': shell,
     'business/assets/index.js': '"/creators/studio"; import("./CreatorStudio-a.js");'
       + '["assets/CreatorStudio-a.js","assets/CreatorStudio-a.css"]',
     'business/assets/index.css': 'body{}',
@@ -125,11 +139,11 @@ test('rejects unsafe paths and linked assets before reading them', async t => {
 test('rejects broken or escaping shell references even with a matching inventory digest', async t => {
   for (const path of ['/business/assets/missing.js', '/business/assets/../index.js',
     '/business/assets/%2e%2e/index.js', 'https://other.invalid/app.js']) {
-    const artifact = await creatorArtifact(t, { 'business/index.html': shell.replace('/business/assets/index.js', path) });
+    const artifact = await creatorArtifact(t, { 'business/shell.html': shell.replace('/business/assets/index.js', path) });
     await assert.rejects(verifyCreatorWebArtifact(artifact), /Invalid Creator Studio asset reference/);
   }
   const ambiguous = await creatorArtifact(t, {
-    'business/index.html': shell.replace('src=', 'src = "/external.js" src='),
+    'business/shell.html': shell.replace('src=', 'src = "/external.js" src='),
   });
   await assert.rejects(verifyCreatorWebArtifact(ambiguous), /Invalid Creator Studio asset reference/);
   const orphaned = await creatorArtifact(t, { 'business/assets/index.js': '"/creators/studio"' });

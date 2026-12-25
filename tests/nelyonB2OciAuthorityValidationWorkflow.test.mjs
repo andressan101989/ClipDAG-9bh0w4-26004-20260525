@@ -64,7 +64,9 @@ const expectedPaths = [
   'apps/public-web/src/lib/publicCtas.ts',
   'apps/public-web/src/lib/routeContract.mjs',
   'apps/public-web/tests/routing.test.mjs',
+  'apps/web-frontdoor/scripts/assemble.mjs',
   'apps/web-frontdoor/src/worker.mjs',
+  'apps/web-frontdoor/tests/assembly.test.mjs',
   'apps/web-frontdoor/tests/worker.test.mjs',
   'shared/publication/**',
   'shared/web-routing/paths.json',
@@ -270,6 +272,11 @@ test('Creator Studio regressions run only for the exact relevant PR delta', () =
   assert.match(check.run, /npm --prefix apps\/public-web ci --ignore-scripts --no-audit --no-fund/u);
   assert.match(check.run, /npm run test -- src\/creator/u);
   assert.match(check.run, /node --test apps\/web-frontdoor\/tests\/worker\.test\.mjs/u);
+  assert.ok(check.run.includes('apps/web-frontdoor/tests/assembly.test.mjs'));
+  assert.ok(check.run.includes('--test-name-pattern="Creator Studio|Creator web adapter"'));
+  for (const testFile of ['nelyonB2Compiler', 'nelyonProductionReleaseGate', 'nelyonProductionSnapshotAdapter', 'nelyonAdminWebProtectedRelease']) {
+    assert.ok(check.run.includes('tests/' + testFile + '.test.mjs'));
+  }
   assert.match(check.run, /tests\/webControlCentersC1BrowserUpload\.test\.mjs/u);
   assert.match(check.run, /tests\/webControlCentersPublishedReelPlayback\.test\.mjs/u);
   assert.match(check.run, /tests\/adminContentSafetyAudioF6\.test\.mjs/u);

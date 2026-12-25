@@ -9,7 +9,7 @@ import { types } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { buildPrivateRuntimeClosure } from './nelyon-private-runtime-closure.mjs';
-import { identifyUploadedVersion, parseActiveDeployment, verifyUploadedVersionIdentity } from './nelyon-admin-production-release.mjs';
+import { createCreatorStudioWebReadAdapter, identifyUploadedVersion, parseActiveDeployment, verifyUploadedVersionIdentity } from './nelyon-admin-production-release.mjs';
 
 import {
   bootstrapPrivateAuthorityRuntime,
@@ -74,6 +74,9 @@ import {
   captureB2ReleaseMigrationLedger,
   captureB2ReleaseMigrationPrestate,
   captureB2ReleaseMigrationProgress,
+  captureCreatorStudioMigrationProgress,
+  prepareCreatorStudioCatalog,
+  captureCreatorStudioCatalog,
   captureReviewedB2FunctionReadback,
   planReadOnlyMigrations,
   selectRecentCompletedBackup,
@@ -2323,19 +2326,9 @@ export async function verifyCreatorStudioWebBuild({ material, repositoryRoot, np
   return Object.freeze({ ...verified, approvedSha: scope.reviewedSourceSha, sourceSha256: manifest.web.sourceSha256 });
 }
 
-/** The two Cloudflare effects use the same consent and journal as SQL/Edge.
- * Upload is never evidence of promotion. The active version and its served
- * bytes must be verified independently, including on reconciliation. */
-export async function executeB2PersistentWebCheckpoint(options) {
-  const { material, store, archive, approval, execution, renewal, verifyExecution,
-    verifyArtifact, readWeb, prepareUpload, preparePromotion } = options;
-  if ([verifyArtifact, readWeb, prepareUpload, preparePromotion].some(value =>
-    typeof value !== 'function' || types.isProxy(value))) throw new Error('blocked');
-  const { releaseId, manifest: { web } } = material;
-  await verifyB2PersistentRun(material, execution, verifyExecution);
-  const release = await createB2ReleaseConsentControl(store).readReleaseProgress(approval);
-  if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256
-    || release.profile !== CREATOR_STUDIO_PROFILE) throw new Error('blocked');
+async function readCreatorWebChain(options, release) {
+  const { material, archive, readWeb } = options;
+  const { manifest: { web } } = material;
   const sql = await readCreatorSqlChain({ material, release, archive });
   if (sql.next) throw new Error('blocked');
   const verifyDependencies = async () => {
@@ -2343,7 +2336,8 @@ export async function executeB2PersistentWebCheckpoint(options) {
     if (edge.selected) throw new Error('blocked');
     return edge;
   };
-  const { authority } = await verifyDependencies();
+  const edge = await verifyDependencies();
+  const { authority } = edge;
   const { webPrestate: before } = authority;
   const versionTag = 'creator-' + material.sha256;
   const upload = release.checkpoints.find(entry => entry.stage === 'web:upload');
@@ -2378,7 +2372,9 @@ export async function executeB2PersistentWebCheckpoint(options) {
       expectedTag: versionTag });
     if ((match.id ?? match.version_id) !== versionId) throw new Error('blocked');
     verifyUploadedVersionIdentity({ versionView, versionId, versionTag, buildSha256: request.artifactSha256 });
-    if (observed.uploadedArtifactSha256 !== request.artifactSha256) throw new Error('blocked');
+    // An active deployment can be checked by its actual served bytes. An
+    // inactive version must independently prove its attached asset content.
+    if (activeVersion !== versionId && observed.uploadedArtifactSha256 !== request.artifactSha256) throw new Error('blocked');
     const receipt = { ...request, versionId };
     if (stage === 'web:upload') {
       if (activeVersion !== before.activeVersion) throw new Error('blocked');
@@ -2391,6 +2387,118 @@ export async function executeB2PersistentWebCheckpoint(options) {
     if (activeVersion !== versionId || activeArtifactSha256 !== request.artifactSha256) throw new Error('blocked');
     return { ...receipt, activeVersion };
   };
+  return { sql, edge, stage, prior, expected, inspect, upload, request, verifyDependencies };
+}
+
+// Use the reviewed git scope and the live read-only APIs to prepare the
+// inputs to the existing postcheck. This does not grant a mutation permit.
+export function createCreatorStudioReadbacks({ material, repositoryRoot, policy, environment, fetchImpl = fetch,
+  previousArtifact, candidateArtifact }) {
+  const { scope, manifest } = material;
+  if (scope.profile !== CREATOR_STUDIO_PROFILE || scope.baselineSha !== policy?.baseline?.sha
+    || scope.projectRef !== policy?.supabase?.project_ref || candidateArtifact?.sha256 !== manifest.web.artifactSha256
+    || sha256Hex(canonicalJson(manifest)) !== scope.manifestSha256) throw new Error('blocked');
+  const functionManifest = readReviewedB2FunctionManifest(material);
+  const root = realpathSync(repositoryRoot);
+  const policyBytes = boundedRead(path.join(root, '.github', 'nelyon-production-release-policy.json'), 2 * 1024 * 1024);
+  if (sha256Hex(policyBytes) !== scope.policySha256 || canonicalJson(jsonBytes(policyBytes)) !== canonicalJson(policy)) {
+    throw new Error('blocked');
+  }
+  const token = environmentText(environment, 'SUPABASE_ACCESS_TOKEN', /^[\x21-\x7e]{1,2048}$/u);
+  const web = createCreatorStudioWebReadAdapter({ fetchImpl, previousArtifact, candidateArtifact,
+    token: environmentText(environment, 'CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]{20,512}$/u) });
+  const catalog = prepareCreatorStudioCatalog({ repositoryRoot: root, approvedSha: scope.reviewedSourceSha,
+    migrations: manifest.migrations });
+  const captureProgress = ({ predecessor, migrations }) => captureCreatorStudioMigrationProgress({
+    token, fetchImpl, baseline: policy.baseline, migrations, predecessorSha256: predecessor.ledgerSha256,
+  });
+  const verifyCatalog = async ({ index, migrations }) => {
+    if (canonicalJson(migrations) !== canonicalJson(catalog.migrations)) throw new Error('blocked');
+    return (await captureCreatorStudioCatalog({ token, fetchImpl, catalog, index })).catalogSha256;
+  };
+  const verifyPrerequisites = async ({ authority }) => {
+    const { functionPrestate, migrationPrestate, successorCatalog, webPrestate } = authority;
+    verifyB2FunctionBaselinePrestate(functionPrestate.items, policy);
+    if (webPrestate.artifactSha256 !== previousArtifact.sha256
+      || migrationPrestate.ledgerSha256 !== authority.financePrestate?.ledgerSha256) throw new Error('blocked');
+    const progress = await captureProgress({ predecessor: migrationPrestate, migrations: catalog.migrations });
+    const observed = await captureCreatorStudioCatalog({ token, fetchImpl, catalog, index: progress.index,
+      expectedSha256: successorCatalog[progress.index] });
+    if (!observed.matches || progress.cronSha256 !== migrationPrestate.cronSha256) throw new Error('blocked');
+    return Object.freeze({ ...progress, catalog: { count: observed.recordCount, sha256: observed.catalogSha256 } });
+  };
+  const readRows = () => deployedFunctionRows(environment, fetchImpl);
+  const readback = ({ contract, ...target }) => {
+    const source = functionManifest.resources.function_contracts.find(row => row.name === contract.name);
+    if (source?.source_sha256 !== contract.source_sha256 || source.verify_jwt !== contract.verify_jwt) throw new Error('blocked');
+    return captureReviewedB2FunctionReadback({ ...target, projectRef: scope.projectRef,
+      contract: source, token, fetchImpl, readArchive: readB2EdgeArchive });
+  };
+  return Object.freeze({ captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback,
+    readWeb: web.readWeb, captureWebPrestate: web.captureWebPrestate, preflight: web.preflight });
+}
+
+// Bind the two separate web effects and all prior SQL/Edge receipts to one
+// live readback. This operation makes no reservation and cannot dispatch.
+export async function readCreatorStudioPostcheckInputs(options) {
+  const { material, store, approval, archive, execution, verifyExecution, readWeb } = options;
+  if (typeof readWeb !== 'function' || types.isProxy(readWeb)) throw new Error('blocked');
+  await verifyB2PersistentRun(material, execution, verifyExecution);
+  const release = await createB2ReleaseConsentControl(store).readReleaseProgress(approval);
+  if (release.releaseId !== material.releaseId || release.materialSha256 !== material.sha256
+    || release.profile !== CREATOR_STUDIO_PROFILE) throw new Error('blocked');
+  const { sql, edge, stage, prior, expected, inspect, upload } = await readCreatorWebChain(options, release);
+  if (stage !== 'web:promote' || prior?.status !== 'VERIFIED' || prior.expectedPostStateSha256 !== expected) {
+    throw new Error('blocked');
+  }
+  const receipt = await inspect();
+  if (!receipt?.activeVersion) throw new Error('blocked');
+  const saved = await readB2ReadinessCheckpoint(archive, material, stage + ':provider-receipt', prior.providerReceiptSha256);
+  if (canonicalJson(saved) !== canonicalJson({ intentId: prior.intentId, fence: prior.fence,
+    expectedPostStateSha256: expected, receipt })) throw new Error('blocked');
+  const functions = material.manifest.functions.map(row =>
+    release.checkpoints.find(item => item.stage === 'function:' + row.name && item.status === 'VERIFIED'));
+  if (functions.some(item => !item)) throw new Error('blocked');
+  const mutations = [...sql.verified, ...functions, upload, prior];
+  const receipts = mutations.map(item => item.providerReceiptSha256);
+  if (new Set(receipts).size !== receipts.length) throw new Error('blocked');
+  const binding = {
+    migrationsSha256: sql.verified.at(-1).expectedPostStateSha256,
+    migrationReceiptSha256s: sql.verified.map(item => item.providerReceiptSha256),
+    functionReceiptSha256s: functions.map(item => item.providerReceiptSha256),
+    webReceiptSha256s: [upload.providerReceiptSha256, prior.providerReceiptSha256],
+  };
+  const web = { worker: receipt.worker, route: receipt.route, versionId: receipt.versionId,
+    artifactSha256: receipt.artifactSha256 };
+  const lastMutationAt = prior.verifiedAt;
+  const mutationRunIds = [...new Set(mutations.map(entry => entry.runId))];
+  if (edge.database && (edge.database.index !== sql.verified.length
+    || edge.database.ledgerSha256 !== sql.previous.ledgerSha256
+    || edge.database.cronSha256 !== sql.previous.cronSha256
+    || edge.database.catalog?.sha256 !== sql.previous.catalogSha256
+    || !Number.isSafeInteger(edge.database.catalog.count) || edge.database.catalog.count < 1)) {
+    throw new Error('blocked');
+  }
+  return { binding, web, lastMutationAt, mutationRunIds, database: edge.database,
+    ledgerSha256: sql.previous.ledgerSha256, catalogSha256: sql.previous.catalogSha256,
+    cronSha256: sql.previous.cronSha256, inventory: edge.inventory, authority: edge.authority,
+    authoritySha256: edge.authoritySha256 };
+}
+
+/** The two Cloudflare effects use the same consent and journal as SQL/Edge.
+ * Upload is never evidence of promotion. The active version and its served
+ * bytes must be verified independently, including on reconciliation. */
+export async function executeB2PersistentWebCheckpoint(options) {
+  const { material, store, archive, approval, execution, renewal, verifyExecution,
+    verifyArtifact, readWeb, prepareUpload, preparePromotion } = options;
+  if ([verifyArtifact, readWeb, prepareUpload, preparePromotion].some(value =>
+    typeof value !== 'function' || types.isProxy(value))) throw new Error('blocked');
+  const { releaseId, manifest: { web } } = material;
+  await verifyB2PersistentRun(material, execution, verifyExecution);
+  const release = await createB2ReleaseConsentControl(store).readReleaseProgress(approval);
+  if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256
+    || release.profile !== CREATOR_STUDIO_PROFILE) throw new Error('blocked');
+  const { stage, expected, inspect, request, verifyDependencies } = await readCreatorWebChain(options, release);
   const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
     if (intent.releaseId !== releaseId || intent.stage !== stage || intent.expectedPostStateSha256 !== expected) {
       throw new Error('blocked');

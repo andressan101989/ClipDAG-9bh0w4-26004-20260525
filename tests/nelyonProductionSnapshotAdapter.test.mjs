@@ -3481,6 +3481,110 @@ test('Creator Studio migration progress requires one exact active B2 cron with n
   for (const jobs of cases) await assert.rejects(capture({ jobs }), { code: 'REMOTE_POSTCHECK_FAILED' });
 });
 
+function creatorCatalogFixture(adapter) {
+  const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
+  const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repositoryRoot, encoding: 'utf8' }).trim();
+  const migrations = creatorMigrationFixture(adapter).migrations.map(item => ({ ...item, sha256: sha256(gitSql(item.path)) }));
+  const input = { repositoryRoot, approvedSha, migrations };
+  const catalog = adapter.prepareCreatorStudioCatalog(input);
+  const records = [
+    ['function', 'private.guard_publication_draft_media_v1()', sha256('fixture-function')],
+    ['function', 'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text)', sha256('fixture-feed-wrapper')],
+    ['function', 'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text,text)', sha256('fixture-stream-reservation')],
+    ['relation', 'private.publication_drafts', sha256('fixture-owner-and-grants')],
+  ];
+  const before = { records, policy: null };
+  const installed = {
+    records: [...records, ['relation', 'private.publication_reel_schedule_policy', sha256('fixture-policy')]],
+    policy: ['not_proven', false, 'stream_require_signed_urls_transition', 1, '0'.repeat(64), 5, 5],
+  };
+  return { input, catalog, before, installed };
+}
+
+test('Creator Studio catalog preparation binds the exact Git blobs and only the two fixed SQL forms', async () => {
+  const adapter = await loadAdapter();
+  const { input, catalog } = creatorCatalogFixture(adapter);
+  assert.deepEqual(catalog.migrations, input.migrations);
+  const before = adapter.creatorStudioCatalogQuery(catalog, 0);
+  const installed = adapter.creatorStudioCatalogQuery(catalog, 2);
+  assert.equal(catalog.querySha256, sha256(canonicalJson([before, installed])));
+  assert.doesNotMatch(before, /from private\.publication_reel_schedule_policy/);
+  assert.match(installed, /from private\.publication_reel_schedule_policy where singleton/);
+  assert.match(installed, /pg_get_functiondef[\s\S]*aclexplode/);
+  for (const index of [1, 2, 3, 4, 5, 6]) {
+    assert.equal(adapter.creatorStudioCatalogQuery(catalog, index), index < 2 ? before : installed);
+  }
+  for (const index of [-1, 7, 0.5, '0']) assert.throws(() => adapter.creatorStudioCatalogQuery(catalog, index),
+    { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  assert.throws(() => adapter.creatorStudioCatalogQuery({ ...catalog }, 0), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  for (const change of [
+    { approvedSha: '0'.repeat(40) }, { migrations: input.migrations.slice(0, 5) },
+    { migrations: [...input.migrations].reverse() },
+    { migrations: [{ ...input.migrations[0], sha256: 'a'.repeat(64) }, ...input.migrations.slice(1)] },
+  ]) assert.throws(() => adapter.prepareCreatorStudioCatalog({ ...input, ...change }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+});
+
+test('Creator Studio readback compares the same local fingerprint using only the fixed read-only endpoint', async () => {
+  const adapter = await loadAdapter();
+  const { catalog, before, installed } = creatorCatalogFixture(adapter);
+  for (const [index, snapshot] of [[0, before], [2, installed]]) {
+    const body = [{ snapshot }];
+    const expectedSha256 = adapter.readCreatorStudioCatalogSnapshot({ catalog, index, body }).catalogSha256;
+    const options = { catalog, index, expectedSha256, token: 'fixture-secret',
+      fetchImpl: async (url, init) => {
+        assert.equal(url.href, 'https://api.supabase.com/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+        assert.equal(init.method, 'POST');
+        assert.equal(init.redirect, 'error');
+        assert.equal(init.headers.Authorization, 'Bearer fixture-secret');
+        assert.deepEqual(JSON.parse(init.body), { query: adapter.creatorStudioCatalogQuery(catalog, index) });
+        return jsonResponse(body, 201);
+      } };
+    const captured = await adapter.captureCreatorStudioCatalog(options);
+    assert.deepEqual(captured, { index, catalogSha256: expectedSha256, recordCount: snapshot.records.length,
+      activation: snapshot.policy?.[0] ?? null, matches: true });
+    assert.equal(await adapter.verifyCreatorStudioCatalog(options), expectedSha256);
+    const changed = structuredClone(snapshot);
+    changed.records[0][2] = sha256('changed ACL or definition');
+    const drift = { ...options, fetchImpl: async () => jsonResponse([{ snapshot: changed }], 201) };
+    assert.equal((await adapter.captureCreatorStudioCatalog(drift)).matches, false);
+    await assert.rejects(adapter.verifyCreatorStudioCatalog(drift), { code: 'REMOTE_BASELINE_MISMATCH' });
+    await assert.rejects(adapter.verifyCreatorStudioCatalog({ ...options, expectedSha256: undefined }),
+      { code: 'REMOTE_BASELINE_MISMATCH' });
+    assert.doesNotMatch(JSON.stringify(captured), /fixture-secret|pg_get_functiondef|publication_drafts/);
+  }
+});
+
+test('Creator Studio catalog fails closed for ambiguous identities, activation drift and fabricated states', async () => {
+  const adapter = await loadAdapter();
+  const { catalog, installed } = creatorCatalogFixture(adapter);
+  const read = (snapshot, index = 2) => adapter.readCreatorStudioCatalogSnapshot({ catalog, index, body: [{ snapshot }] });
+  for (const change of [
+    { records: [...installed.records, installed.records[0]] },
+    { records: [...installed.records, ['relation', 'private.unknown', sha256('unknown')]] },
+    { records: [...installed.records, ['function', 'private.guard_publication_draft_media_v1(text)', sha256('overload')]] },
+    { records: installed.records.slice(0, -1) }, { records: [] }, { policy: null },
+    { policy: ['proven', true, 'signed_post_authorization_v1', 1, 'a'.repeat(64), 5, 5] },
+    { policy: [...installed.policy.slice(0, 6), 10] },
+  ]) assert.throws(() => read({ ...installed, ...change }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  const signatures = installed.records.filter(([, name]) => name.startsWith('public.reserve_stream_upload_asset('));
+  for (const signature of signatures) {
+    const missing = installed.records.filter(row => row !== signature);
+    assert.throws(() => read({ ...installed, records: missing }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  }
+  const unexpected = ['function', 'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text,text,integer)', sha256('unexpected')];
+  assert.throws(() => read({ ...installed, records: [...installed.records, unexpected] }),
+    { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  assert.throws(() => read(installed, 1), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  assert.throws(() => read(installed, 6), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  const states = Array.from({ length: 7 }, (_, index) => ({ index, catalogSha256: sha256(String(index)) }));
+  assert.throws(() => adapter.prepareCreatorStudioCatalogEvidence({ catalog, states }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  await assert.rejects(adapter.captureCreatorStudioCatalog({ catalog, token: 'fixture-secret', index: 2,
+    fetchImpl: async () => jsonResponse([{ snapshot: installed }, { snapshot: installed }], 201) }), { code: 'INVALID_SNAPSHOT' });
+  await assert.rejects(adapter.captureCreatorStudioCatalog({ catalog, token: 'fixture-secret', index: 2,
+    fetchImpl: async () => { throw new Error('fixture-secret'); } }), error =>
+    error.code === 'REMOTE_READ_FAILED' && !error.message.includes('fixture-secret'));
+});
+
 function b2FinanceInputFixture(adapter) {
   const controlled = structuredClone(installedPolicy);
   const functions = new Map(controlled.finance_authority.f3_foundation.functions.map(row => [row.identity, row]));

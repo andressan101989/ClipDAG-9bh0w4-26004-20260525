@@ -21,7 +21,7 @@
       },
       {
         "path": "scripts/nelyon-admin-production-release.mjs",
-        "sha256": "9d4e8f6af064c0e2396a6c343a2804a2571c5791b655397c8c937b85f0628338"
+        "sha256": "02220532266650ab5e9d982e25b5c4ebb4ae9be90822421699edafb31acf51f6"
       },
       {
         "path": "scripts/nelyon-b2-authority-preparation.mjs",
@@ -49,7 +49,7 @@
       },
       {
         "path": "scripts/nelyon-private-authority-cli.mjs",
-        "sha256": "d634f4e5ceeb5a6b748d86bdccd8f0cf8010d84372b5e7c43852345073b30320"
+        "sha256": "6f1ed54dc3c6585acbd7ec383a5a38a21798a7d38a00f24be0ec159da1281ca1"
       },
       {
         "path": "scripts/nelyon-private-authority-issuer.mjs",
@@ -73,11 +73,11 @@
       },
       {
         "path": "scripts/nelyon-production-release.mjs",
-        "sha256": "ed3a30944ab7e175a041df6e5911bfca06642675f90fd86e82fc16b3d1a3f095"
+        "sha256": "8fbda2e1aa550ac64e132b118464c83610b98b53f81edea1a0d7b494d99585cc"
       },
       {
         "path": "scripts/nelyon-production-snapshot-adapter.mjs",
-        "sha256": "b15847676032d5017c9b6d5df268756c74f30632901549ed97ef971d8d531deb"
+        "sha256": "5a0d730574ecdc752f2b5b636336515b2e2239bb1d1d26fecc1f0d00c87c05bd"
       },
       {
         "path": "scripts/nelyon-release-authority-context.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "623fa67c78a9325d8dccd699a7f3a6ee3c965e7d647713110a76ac326a01c1bb"
+    "closure_sha256": "e469ba9ae829dd89682f1e5e720bffaf25f6fcbf5af7fc158bc4de4fcede571f"
   },
   "proposed_members": [
     {
@@ -129,11 +129,11 @@
     },
     {
       "path": "scripts/nelyon-private-authority-cli.mjs",
-      "sha256": "d634f4e5ceeb5a6b748d86bdccd8f0cf8010d84372b5e7c43852345073b30320"
+      "sha256": "6f1ed54dc3c6585acbd7ec383a5a38a21798a7d38a00f24be0ec159da1281ca1"
     },
     {
       "path": "scripts/nelyon-production-release.mjs",
-      "sha256": "ed3a30944ab7e175a041df6e5911bfca06642675f90fd86e82fc16b3d1a3f095"
+      "sha256": "8fbda2e1aa550ac64e132b118464c83610b98b53f81edea1a0d7b494d99585cc"
     }
   ]
 }

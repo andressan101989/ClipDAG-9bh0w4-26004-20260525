@@ -6,7 +6,8 @@ import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
 import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
 import { createProtectedB2JournalStore, executeB2PersistentPlanCheckpoint, executeB2PersistentGateCheckpoint,
   executeB2PersistentAuthorityCheckpoint, executeB2PersistentMigrationsCheckpoint,
-  executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint, verifyCreatorStudioWebBuild } from '../scripts/nelyon-private-authority-cli.mjs';
+  executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint, verifyCreatorStudioWebBuild,
+  readCreatorStudioPostcheckInputs } from '../scripts/nelyon-private-authority-cli.mjs';
 import { canonicalJson, sha256Hex, CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_NAMES,
   CREATOR_STUDIO_FUNCTION_SCOPE } from '../scripts/nelyon-production-release.mjs';
 import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
@@ -927,6 +928,7 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
       assert.equal(checkpoint.status, 'VERIFIED');
       assert.equal(checkpoint.stage, 'migration:' + migrations[4].version);
       assert.ok(index >= 5);
+      return { index, ledgerSha256: ledger(index), cronSha256, catalog: { count: 104, sha256: successorCatalog[index] } };
     },
     readRows: async () => clone(rows),
     readback: async ({ contract, inventoryRow, expectedVersion }) => {
@@ -1035,7 +1037,7 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
   let liveSha = before.artifactSha256;
   let uploadedSha = web.artifactSha256;
   let localSha = web.artifactSha256;
-  const publish = () => executeB2PersistentWebCheckpoint({ ...options(),
+  const webOptions = () => ({ ...options(),
     verifyArtifact: async ({ expectedSha256 }) => {
       assert.equal(expectedSha256, web.artifactSha256);
       return { sha256: localSha, fileCount: 57, approvedSha: TEST_SHA, sourceSha256: web.sourceSha256 };
@@ -1062,6 +1064,9 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
       throw new Error('lost promotion acknowledgement');
     },
   });
+  const publish = () => executeB2PersistentWebCheckpoint(webOptions());
+  const readPostcheck = () => readCreatorStudioPostcheckInputs(webOptions());
+  await assert.rejects(readPostcheck);
   localSha = sha256Hex('wrong build');
   await assert.rejects(publish);
   assert.equal(uploaded, false);
@@ -1071,6 +1076,7 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
   await assert.rejects(publish);
   uploadedSha = web.artifactSha256;
   await verified(publish, 'web:upload');
+  await assert.rejects(readPostcheck);
   await assert.rejects(publish, /lost promotion acknowledgement/u);
   liveSha = sha256Hex('wrong served bytes');
   await assert.rejects(publish);
@@ -1083,4 +1089,25 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
   assert.ok(progress.checkpoints.every(entry => entry.status === 'VERIFIED'));
   assert.equal(progress.status, 'OPEN');
   assert.equal(progress.approvalReference.runId, '9020');
+  const proof = await readPostcheck();
+  assert.deepEqual(proof.web, { worker: web.worker, route: web.route, versionId, artifactSha256: web.artifactSha256 });
+  assert.deepEqual(proof.binding.migrationReceiptSha256s, sqlStages.map(stage =>
+    progress.checkpoints.find(entry => entry.stage === stage).providerReceiptSha256));
+  assert.deepEqual(proof.binding.functionReceiptSha256s, edgeStages.map(stage =>
+    progress.checkpoints.find(entry => entry.stage === stage).providerReceiptSha256));
+  assert.deepEqual(proof.binding.webReceiptSha256s, progress.checkpoints.slice(-2).map(entry => entry.providerReceiptSha256));
+  assert.equal(proof.lastMutationAt, progress.checkpoints.at(-1).verifiedAt);
+  assert.equal(proof.ledgerSha256, ledger(6));
+  assert.equal(proof.catalogSha256, successorCatalog[6]);
+  assert.deepEqual(proof.database.catalog, { count: 104, sha256: proof.catalogSha256 });
+  assert.equal(proof.mutationRunIds.length, 16);
+  liveSha = sha256Hex('drift after promotion');
+  await assert.rejects(readPostcheck);
+  liveSha = web.artifactSha256;
+  catalogDrift = true;
+  await assert.rejects(readPostcheck);
+  catalogDrift = false;
+  target.ezbr_sha256 = sha256Hex('drift after promotion');
+  await assert.rejects(readPostcheck);
+  assert.deepEqual(await fixture.progress(), progress);
 });

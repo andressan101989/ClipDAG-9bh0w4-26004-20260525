@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { access, cp, mkdir, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { access, cp, mkdir, readFile, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import worker from '../src/worker.mjs';
@@ -10,7 +10,7 @@ const repoRoot = resolve(appRoot, '..', '..');
 export const requiredFiles = Object.freeze([
   'index.html',
   'business.html',
-  'business/index.html',
+  'business/shell.html',
   '404.html',
   'robots.txt',
   'sitemap.xml',
@@ -43,6 +43,9 @@ export async function assemble({
   await mkdir(resolvedOutput, { recursive: true });
   await cp(resolve(publicDist), resolvedOutput, { recursive: true });
   await cp(resolve(businessDist), resolve(resolvedOutput, 'business'), { recursive: true });
+  // Cloudflare canonicalizes /business/index.html to /business. That URL
+  // belongs to the public landing page, so serve the SPA at a distinct key.
+  await rename(resolve(resolvedOutput, 'business/index.html'), resolve(resolvedOutput, 'business/shell.html'));
   await cp(resolve(iconSource), resolve(resolvedOutput, 'favicon.png'));
 
   for (const file of requiredFiles) await access(resolve(resolvedOutput, file));
@@ -89,6 +92,10 @@ export async function verifyCreatorWebArtifact({ output = resolve(appRoot, 'dist
     ASSETS: {
       fetch(request) {
         const path = new URL(request.url).pathname.slice(1);
+        if (path === 'business/index.html') return Response.redirect('https://nelyon.app/business', 307);
+        if (path === 'business/shell') {
+          return new Response(files.get('business/shell.html'), { headers: { 'Content-Type': 'text/html' } });
+        }
         return files.has(path)
           ? new Response(files.get(path), { headers: { 'Content-Type': 'text/html' } })
           : new Response(null, { status: 404 });
@@ -96,7 +103,7 @@ export async function verifyCreatorWebArtifact({ output = resolve(appRoot, 'dist
     },
   });
   const shell = Buffer.from(await response.arrayBuffer());
-  if (response.status !== 200 || !shell.equals(files.get('business/index.html'))
+  if (response.status !== 200 || !shell.equals(files.get('business/shell.html'))
     || response.headers.get('Cache-Control') !== 'private, no-store'
     || response.headers.get('X-Robots-Tag') !== 'noindex, nofollow') {
     throw new Error('Invalid Creator Studio response');

@@ -2360,11 +2360,13 @@ export function validatePolicy(policy) {
     deny('INVALID_BACKUP_POLICY', 'production backup policy is invalid');
   }
   const b2BaselineInstalled = policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION;
-  const expectedManagedFunctionCount = b2BaselineInstalled ? 20 : 19;
-  const expectedRemoteFunctionCount = b2BaselineInstalled ? 35 : 34;
+  const creatorInstalled = policy.baseline.latest_migration === CREATOR_STUDIO_MIGRATION_NAMES.at(-1);
+  const expectedManagedFunctionCount = creatorInstalled ? 21 : b2BaselineInstalled ? 20 : 19;
+  const expectedRemoteFunctionCount = creatorInstalled ? 36 : b2BaselineInstalled ? 35 : 34;
   if (!Array.isArray(policy.supabase?.managed_functions)
     || policy.supabase.managed_functions.length !== expectedManagedFunctionCount
-    || policy.supabase.managed_functions.includes(WEB_CONTROL_CENTERS_B2_FUNCTION) !== b2BaselineInstalled) {
+    || policy.supabase.managed_functions.includes(WEB_CONTROL_CENTERS_B2_FUNCTION) !== b2BaselineInstalled
+    || policy.supabase.managed_functions.includes(CREATOR_STUDIO_PLAYBACK) !== creatorInstalled) {
     deny('INVALID_MANAGED_FUNCTIONS',
       `managed function allowlist must match the exact ${b2BaselineInstalled ? 'post-B2' : 'pre-B2'} phase`);
   }
@@ -2374,6 +2376,15 @@ export function validatePolicy(policy) {
   if (policy.supabase.expected_remote_function_count !== expectedRemoteFunctionCount) {
     deny('INVALID_REMOTE_FUNCTION_COUNT',
       `remote function count must match the exact ${b2BaselineInstalled ? 'post-B2' : 'pre-B2'} phase`);
+  }
+  if (creatorInstalled && (policy.baseline.state !== 'verified'
+    || policy.baseline.migration_count !== CREATOR_STUDIO_PREDECESSOR_COUNT + CREATOR_STUDIO_MIGRATION_NAMES.length
+    || policy.baseline.prior_release?.kind !== 'post-release'
+    || !/^nelyon-b2-v2-[0-9a-f]{64}$/u.test(policy.baseline.prior_release.release_id ?? '')
+    || !B2_HEX64.test(policy.baseline.prior_release.manifest_sha256 ?? '')
+    || policy.supabase.managed_functions.at(-1) !== CREATOR_STUDIO_PLAYBACK
+    || sha256Hex(canonicalJson(policy.supabase.managed_functions.slice(0, -1))) !== CREATOR_STUDIO_PREDECESSOR_SCOPE_SHA256)) {
+    deny('INVALID_MANAGED_FUNCTIONS', 'Creator Studio must extend the exact verified B2 scope');
   }
   const financeOff = {
     platform_fee_bps: 0,
@@ -5052,6 +5063,10 @@ function verifyInstalledB2RuntimeClosure({ cwd, policy, request, manifest, evide
 }
 
 export const CREATOR_STUDIO_PROFILE = 'creator-studio-v1';
+const CREATOR_STUDIO_PLAYBACK = 'get-published-reel-playback';
+const CREATOR_STUDIO_PREDECESSOR_COUNT = 368;
+// Canonical managed_functions of the installed B2 policy, before playback enrollment.
+const CREATOR_STUDIO_PREDECESSOR_SCOPE_SHA256 = '410b2a69ae56a8e90663e0a073d64068e3a691a3585e5c0bb8b3f6b4212a3dac';
 export const CREATOR_STUDIO_MIGRATION_NAMES = Object.freeze([
   '20261108105027_web_control_centers_c1_reel_private_drafts',
   '20261108123459_web_control_centers_c2_reel_scheduling_adapter',
@@ -5063,7 +5078,7 @@ export const CREATOR_STUDIO_MIGRATION_NAMES = Object.freeze([
 export const CREATOR_STUDIO_MIGRATION_VERSIONS = Object.freeze(CREATOR_STUDIO_MIGRATION_NAMES.map(name => name.slice(0, 14)));
 export const CREATOR_STUDIO_FUNCTION_SCOPE = Object.freeze([
   ['cleanup-stale-media-uploads', false], ['content-safety-scan', true],
-  ['create-stream-upload', true], ['get-published-reel-playback', false],
+  ['create-stream-upload', true], [CREATOR_STUDIO_PLAYBACK, false],
   ['get-stream-playback', true], ['process-scheduled-publications', false],
   ['stream-webhook', false], ['video-semantic-index', true],
 ].map(([name, verifyJwt]) => Object.freeze({ name, verifyJwt })));
@@ -5122,12 +5137,15 @@ export function compileCreatorStudioResources({ repositoryRoot, approvedSha, pol
     'services/reelDraftUploadSessionStorage.web.ts', 'shared/publication/draftRpc.ts',
     'shared/publication/scheduleRpc.ts', 'shared/web-routing/paths.json',
   ]);
-  const executorPaths = ['scripts/nelyon-private-authority-issuer.mjs', 'scripts/nelyon-private-authority-cli.mjs',
+  const executorPaths = ['.github/workflows/nelyon-production-release.yml',
+    'scripts/nelyon-admin-production-release.mjs',
+    'scripts/nelyon-private-authority-issuer.mjs', 'scripts/nelyon-private-authority-cli.mjs',
     'scripts/nelyon-b2-hermetic-workspace.mjs', 'scripts/nelyon-b2-explicit-connection.mjs',
     'scripts/nelyon-production-snapshot-adapter.mjs'];
   const webTests = new Set(['apps/business-web/src/creator/CreatorStudio.test.tsx',
     'apps/business-web/src/creator/creatorApi.test.ts', 'apps/business-web/src/creator/creatorReelApi.test.ts',
-    'apps/public-web/tests/routing.test.mjs', 'apps/web-frontdoor/tests/worker.test.mjs']);
+    'apps/public-web/tests/routing.test.mjs', 'apps/web-frontdoor/tests/assembly.test.mjs',
+    'apps/web-frontdoor/tests/worker.test.mjs']);
   if (classified.productive.length !== allowedSupabase.size
     || classified.productive.some(item => allowedSupabase.get(item.path) !== item.status)
     || changes.some(item => item.fileType !== 'file')) reject();
@@ -5148,7 +5166,7 @@ export function compileCreatorStudioResources({ repositoryRoot, approvedSha, pol
   const configBytes = read('supabase/config.toml');
   const configBefore = parseFunctionConfig(configBeforeBytes);
   const configAfter = parseFunctionConfig(configBytes.toString('utf8'));
-  const playback = 'get-published-reel-playback';
+  const playback = CREATOR_STUDIO_PLAYBACK;
   if (Object.hasOwn(configBefore, playback) || policy.supabase.managed_functions.includes(playback)
     || canonicalJson(configAfter) !== canonicalJson({ ...configBefore, [playback]: { verify_jwt: false } })) reject();
   const graph = buildFunctionGraph(collectCommittedFunctionSources(runGit, approvedSha));
@@ -8606,10 +8624,66 @@ function assertV2MaterialForBaseline(material, code) {
     || scope.manifestSha256 !== sha256Hex(canonicalJson(material.manifest))) {
     deny(code, 'V2 material identity or manifest differs from the pinned reviewed release');
   }
+  if (scope.profile === CREATOR_STUDIO_PROFILE) {
+    const { manifest } = material;
+    assertExactKeys(manifest, ['schemaVersion', 'profile', 'migrations', 'functions', 'cron', 'web'], code, 'Creator Studio manifest');
+    assertExactKeys(manifest.web, ['worker', 'route', 'sourceSha256', 'artifactSha256'], code, 'Creator Studio web scope');
+    if (manifest.profile !== scope.profile || manifest.schemaVersion !== 2
+      || manifest.web.worker !== 'nelyon-web' || manifest.web.route !== '/creators/studio'
+      || !B2_HEX64.test(manifest.web.sourceSha256) || !B2_HEX64.test(manifest.web.artifactSha256)
+      || canonicalJson(manifest.cron) !== canonicalJson({ name: 'process-scheduled-publications-b2',
+        schedule: '* * * * *', command: 'select public.wake_scheduled_publications_b2_v1()' })
+      || !Array.isArray(manifest.migrations) || manifest.migrations.length !== CREATOR_STUDIO_MIGRATION_NAMES.length
+      || !Array.isArray(manifest.functions) || manifest.functions.length !== CREATOR_STUDIO_FUNCTION_SCOPE.length) {
+      deny(code, 'Creator Studio release scope differs');
+    }
+    for (const [index, item] of manifest.migrations.entries()) {
+      assertExactKeys(item, ['path', 'version', 'sha256'], code, 'Creator Studio migration');
+      if (item.path !== 'supabase/migrations/' + CREATOR_STUDIO_MIGRATION_NAMES[index] + '.sql'
+        || item.version !== CREATOR_STUDIO_MIGRATION_VERSIONS[index] || !B2_HEX64.test(item.sha256)) {
+        deny(code, 'Creator Studio migration differs from the exact ordered scope');
+      }
+    }
+    for (const [index, item] of manifest.functions.entries()) {
+      assertExactKeys(item, ['name', 'verify_jwt', 'source_sha256', 'config_sha256'], code, 'Creator Studio Edge contract');
+      const reviewed = CREATOR_STUDIO_FUNCTION_SCOPE[index];
+      if (item.name !== reviewed.name || item.verify_jwt !== reviewed.verifyJwt
+        || !B2_HEX64.test(item.source_sha256) || !B2_HEX64.test(item.config_sha256)) {
+        deny(code, 'Creator Studio Edge contract differs from the exact ordered scope');
+      }
+    }
+  } else if (Object.hasOwn(scope, 'profile') || Object.hasOwn(material.manifest, 'profile')) {
+    deny(code, 'V2 baseline material has an unknown profile');
+  }
 }
 
 // The caller must obtain this separate runtime anchor from the authenticated
 // journal correction. The original approved material remains immutable.
+// The catalog is supplied independently by the executor from its authenticated
+// sixth SQL observation. The receipt alone cannot choose its own expected value.
+function assertCreatorClosure({ postcheck, manifest, expectedCreatorCatalog, code }) {
+  const { migrationReceiptSha256s, functionReceiptSha256s, webReceiptSha256s } = postcheck;
+  assertExactKeys(expectedCreatorCatalog, ['count', 'sha256'], code, 'Creator Studio verified catalog');
+  if (!Number.isSafeInteger(expectedCreatorCatalog.count) || expectedCreatorCatalog.count < 1
+    || canonicalJson(postcheck.database.catalog) !== canonicalJson(expectedCreatorCatalog)
+    || !Array.isArray(migrationReceiptSha256s) || migrationReceiptSha256s.length !== manifest.migrations.length
+    || !Array.isArray(webReceiptSha256s) || webReceiptSha256s.length !== 2) {
+    deny(code, 'Creator Studio SQL or web receipt chain differs from the verified release');
+  }
+  const receipts = [...migrationReceiptSha256s, ...functionReceiptSha256s, ...webReceiptSha256s];
+  if (new Set(receipts).size !== receipts.length
+    || receipts.some(value => typeof value !== 'string' || !B2_HEX64.test(value))) {
+    deny(code, 'Creator Studio requires distinct provider receipts for every mutation');
+  }
+  const { web } = postcheck.operation;
+  assertExactKeys(web, ['worker', 'route', 'versionId', 'artifactSha256'], code, 'Creator Studio web postcheck');
+  if (web.worker !== manifest.web.worker || web.route !== manifest.web.route
+    || web.artifactSha256 !== manifest.web.artifactSha256
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(web.versionId)) {
+    deny(code, 'Creator Studio active version or artifact differs from the reviewed web scope');
+  }
+}
+
 function v2RuntimeAnchor(scope, runtimeAnchorSha, code) {
   if (runtimeAnchorSha === undefined) return scope.reviewedSourceSha;
   if (typeof runtimeAnchorSha !== 'string' || !SHA_PATTERN.test(runtimeAnchorSha)
@@ -8689,11 +8763,25 @@ export function verifyV2CronOperation(tick, { cron, after } = {}) {
  * completion nor a V1 receipt is accepted as a substitute for that poststate. */
 export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postcheck,
   postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline, runtimeAnchorSha,
-  postcheckRuntimeAnchorSha }) {
+  postcheckRuntimeAnchorSha, expectedCreatorCatalog }) {
   const code = 'INVALID_V2_BASELINE';
   try {
     assertV2MaterialForBaseline(material, code);
     const scope = material.scope;
+    const creator = scope.profile === CREATOR_STUDIO_PROFILE;
+    const migrations = creator ? CREATOR_STUDIO_MIGRATION_NAMES : [WEB_CONTROL_CENTERS_B2_MIGRATION];
+    const functionNames = creator ? CREATOR_STUDIO_FUNCTION_SCOPE.map(item => item.name) : B2_FUNCTION_NAMES;
+    const enrolled = creator ? CREATOR_STUDIO_PLAYBACK : WEB_CONTROL_CENTERS_B2_FUNCTION;
+    const migrationCount = policy.baseline.migration_count + migrations.length;
+    const latestMigration = migrations.at(-1);
+    if (creator ? runtimeAnchorSha !== undefined || policy.baseline.latest_migration !== WEB_CONTROL_CENTERS_B2_MIGRATION
+      || policy.baseline.migration_count !== CREATOR_STUDIO_PREDECESSOR_COUNT
+      || policy.baseline.prior_release?.kind !== 'post-release'
+      || !/^nelyon-b2-v2-[0-9a-f]{64}$/u.test(policy.baseline.prior_release.release_id ?? '')
+      || !B2_HEX64.test(policy.baseline.prior_release.manifest_sha256 ?? '')
+      : expectedCreatorCatalog !== undefined || policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION) {
+      deny(code, 'V2 predecessor or reviewed catalog belongs to another release profile');
+    }
     v2RuntimeAnchor(scope, runtimeAnchorSha, code);
     // A reviewed baseline-only repair retains the already verified postcheck
     // from its pinned predecessor. It does not invent a new postcheck receipt.
@@ -8712,13 +8800,13 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
       || !(typeof policyBytes === 'string' || policyBytes instanceof Uint8Array)
       || sha256Hex(policyBytes) !== scope.policySha256
       || canonicalJson(JSON.parse(Buffer.from(policyBytes).toString('utf8'))) !== canonicalJson(policy)
-      || policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION
-      || policy.supabase.managed_functions.includes(WEB_CONTROL_CENTERS_B2_FUNCTION)) {
+      || policy.supabase.managed_functions.includes(enrolled)) {
       deny(code, 'owner authority, original policy bytes or compare-and-swap baseline predecessor differs');
     }
     validatePolicy(policy);
     assertExactKeys(postcheck, ['schemaVersion', 'result', 'releaseId', 'materialSha256', 'approvedSha',
       'approvedTreeSha', 'manifestSha256', 'authoritySha256', 'migrationsSha256', 'functionReceiptSha256s',
+      ...(creator ? ['migrationReceiptSha256s', 'webReceiptSha256s'] : []),
       'database', 'operation', 'finance', 'baseline', 'plan'], code, 'V2 postcheck');
     if (!B2_HEX64.test(postcheckReceiptSha256 ?? '')
       || sha256Hex(canonicalJson(postcheck)) !== postcheckReceiptSha256
@@ -8727,7 +8815,7 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
       || postcheck.approvedSha !== scope.reviewedSourceSha || postcheck.approvedTreeSha !== scope.reviewedSourceTreeSha
       || postcheck.manifestSha256 !== scope.manifestSha256 || !B2_HEX64.test(postcheck.authoritySha256 ?? '')
       || !Array.isArray(postcheck.functionReceiptSha256s)
-      || postcheck.functionReceiptSha256s.length !== B2_FUNCTION_NAMES.length
+      || postcheck.functionReceiptSha256s.length !== functionNames.length
       || new Set(postcheck.functionReceiptSha256s).size !== postcheck.functionReceiptSha256s.length
       || postcheck.functionReceiptSha256s.some(value => !B2_HEX64.test(value ?? ''))) {
       deny(code, 'V2 verified postcheck is not the independently pinned release receipt');
@@ -8735,13 +8823,14 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
     assertExactKeys(postcheck.baseline, V2_BASELINE_POSTSTATE_KEYS, code, 'V2 normalized poststate');
     assertExactKeys(postcheck.database, ['ledgerSha256', 'catalog', 'migrationNamesSha256'], code, 'V2 database postcheck');
     assertExactKeys(postcheck.database.catalog, ['count', 'sha256'], code, 'V2 database catalog');
-    if (postcheck.database.catalog.count !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2
+    if ((!creator && postcheck.database.catalog.count !== B2_AUTHORITY_DATABASE_RECORD_COUNT_V2)
       || ![postcheck.migrationsSha256, postcheck.database.ledgerSha256,
         postcheck.database.catalog.sha256, postcheck.database.migrationNamesSha256]
         .every(value => B2_HEX64.test(value ?? ''))) {
       deny(code, 'V2 ledger or complete reviewed catalog proof is missing');
     }
-    assertExactKeys(postcheck.operation, ['tick', 'functions'], code, 'V2 operational postcheck');
+    assertExactKeys(postcheck.operation, ['tick', 'functions', ...(creator ? ['web'] : [])], code, 'V2 operational postcheck');
+    if (creator) assertCreatorClosure({ postcheck, manifest: material.manifest, expectedCreatorCatalog, code });
     verifyV2CronOperation(postcheck.operation.tick, { cron: snapshot?.cron_security?.cron });
     const finance = postcheck.finance;
     assertExactKeys(finance, ['schemaVersion', 'kind', 'integrity', 'releaseId', 'runIds', 'countGrowth',
@@ -8776,19 +8865,20 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
       || snapshot.source !== source || snapshot.workflow_runtime !== false
       || snapshot.reviewed_policy_sha256 !== scope.policySha256
       || canonicalJson(snapshot.prior_release) !== canonicalJson(priorRelease)
-      || snapshot.migrations.items.length !== policy.baseline.migration_count + 1
-      || snapshot.migrations.latest !== WEB_CONTROL_CENTERS_B2_MIGRATION
-      || snapshot.migrations.items.at(-1) !== WEB_CONTROL_CENTERS_B2_MIGRATION
-      || sha256Hex(canonicalJson(snapshot.migrations.items.slice(0, -1))) !== policy.baseline.evidence_digests.migrations
+      || snapshot.migrations.items.length !== migrationCount
+      || snapshot.migrations.latest !== latestMigration
+      || canonicalJson(snapshot.migrations.items.slice(policy.baseline.migration_count)) !== canonicalJson(migrations)
+      || sha256Hex(canonicalJson(snapshot.migrations.items.slice(0, policy.baseline.migration_count)))
+        !== policy.baseline.evidence_digests.migrations
       || postcheck.database.migrationNamesSha256 !== sha256Hex(canonicalJson(snapshot.migrations.items))) {
       deny(code, 'V2 baseline source, ledger successor or prior-release binding differs');
     }
-    const managedNames = [...policy.supabase.managed_functions, WEB_CONTROL_CENTERS_B2_FUNCTION];
+    const managedNames = [...policy.supabase.managed_functions, enrolled];
     const sortedNames = [...managedNames].sort();
     const managed = snapshot.functions.managed;
     const deployed = postcheck.operation?.functions;
     if (!Array.isArray(deployed)
-      || canonicalJson(deployed.map(row => row.name).sort()) !== canonicalJson(B2_FUNCTION_NAMES)) {
+      || canonicalJson(deployed.map(row => row.name).sort()) !== canonicalJson(functionNames)) {
       deny(code, 'V2 function postcheck does not contain the exact reviewed deployment set');
     }
     for (const row of deployed) {
@@ -8805,7 +8895,7 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
       || snapshot.config.managed_functions.some(row => row.verify_jwt !== managed.find(item => item.name === row.name)?.verify_jwt)
       || sha256Hex(canonicalJson([...snapshot.functions.unmanaged].sort((a, b) => a.name.localeCompare(b.name))))
         !== policy.baseline.evidence_digests.unmanaged_functions
-      || canonicalJson(material.manifest.functions.map(row => row.name).sort()) !== canonicalJson(B2_FUNCTION_NAMES)
+      || canonicalJson(material.manifest.functions.map(row => row.name).sort()) !== canonicalJson(functionNames)
       || material.manifest.functions.some(row => {
         const observed = managed.find(item => item.name === row.name);
         const operation = deployed.find(item => item.name === row.name);
@@ -8818,9 +8908,12 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
           || operation.verifyJwt !== row.verify_jwt;
       })) deny(code, 'V2 managed enrollment, exact deployed source or unmanaged inventory differs');
     const evidence = buildBaselineEvidence(snapshot);
+    if (creator && evidence.digests.finance !== policy.baseline.evidence_digests.finance) {
+      deny(code, 'Creator Studio cannot change the reviewed financial authority or schema');
+    }
     const verified = verifyBaselineEvidence({ candidate: { state: 'candidate', sha: scope.reviewedSourceSha }, evidence,
       expected: { projectRef: scope.projectRef, sha: scope.reviewedSourceSha,
-        migrationCount: policy.baseline.migration_count + 1, latestMigration: WEB_CONTROL_CENTERS_B2_MIGRATION,
+        migrationCount, latestMigration,
         managedFunctions: managedNames, remoteFunctionCount: policy.supabase.expected_remote_function_count + 1,
         financePolicy: policy.supabase.finance_policy, reviewedPolicySha256: scope.policySha256,
         evidenceDigests: evidence.digests, blockedResources: [] } });

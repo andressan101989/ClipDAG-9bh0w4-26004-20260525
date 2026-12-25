@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { get as httpsGet } from 'node:https';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { publicAuthorityReceipt, assertAuthorityReceiptMatch } from './nelyon-release-authority-context.mjs';
@@ -7659,6 +7659,217 @@ async function readB2ReleaseCron({ token, fetchImpl }) {
   const result = await fixedRequest({ fetchImpl, token, path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
     method: 'POST', body: { query: CRON_SNAPSHOT_SQL }, expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 cron state' });
   return singleSnapshot(result.body, validateCronSnapshot, 'B2 cron state');
+}
+
+function creatorStudioCatalogScope(migrations) {
+  const relations = new Set();
+  const functions = new Set();
+  for (const { source } of migrations) {
+    for (const [, kind, identity] of source.matchAll(/^(?:create(?: or replace)?|alter) (table|function) ((?:public|private)\.[a-z0-9_]+)/gm)) {
+      (kind === 'table' ? relations : functions).add(identity);
+    }
+    for (const [, schema, renamed] of source.matchAll(/^alter function (public|private)\.[a-z0-9_]+\([^)]*\)\s+rename to ([a-z0-9_]+);/gm)) {
+      functions.add(schema + '.' + renamed);
+    }
+  }
+  return { relations: [...relations].sort(), functions: [...functions].sort() };
+}
+
+function creatorStudioCatalogSql(scope, installed) {
+  const policy = installed ? `(select jsonb_build_array(activation_state,publication_boundary_enabled,
+    capability,adapter_version,evidence_digest,max_active_schedules_per_owner,max_reconciliation_attempts)
+    from private.publication_reel_schedule_policy where singleton)` : 'null';
+  const scopeList = names => names.map(name => "'" + name + "'").join(',');
+  // Hash definitions and grants in PostgreSQL. Only stable identities and
+  // fingerprints leave the database, never function bodies or raw ACLs.
+  return `with canonical_context as materialized (
+    select pg_catalog.set_config('search_path','',true) as search_path
+  ), relations as (
+  select c.*, n.nspname || '.' || c.relname as identity
+  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join canonical_context
+  where c.relkind in ('r','p') and n.nspname || '.' || c.relname in (${scopeList(scope.relations)})
+), routines as (
+  select p.*, n.nspname || '.' || p.proname as name
+  from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace cross join canonical_context
+  where p.prokind = 'f' and n.nspname || '.' || p.proname in (${scopeList(scope.functions)})
+), records as (
+  select 'relation' as kind, identity,
+    jsonb_build_array(pg_get_userbyid(relowner), relrowsecurity, relforcerowsecurity,
+      (select jsonb_agg(jsonb_build_array(role_name,
+        has_table_privilege(role_name,r.oid,'SELECT'),has_table_privilege(role_name,r.oid,'INSERT'),
+        has_table_privilege(role_name,r.oid,'UPDATE'),has_table_privilege(role_name,r.oid,'DELETE'),
+        has_table_privilege(role_name,r.oid,'TRUNCATE'),has_table_privilege(role_name,r.oid,'REFERENCES'),
+        has_table_privilege(role_name,r.oid,'TRIGGER')) order by role_name)
+       from unnest(array['anon','authenticated','service_role']) role_name),
+      (select jsonb_agg(jsonb_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull,
+        pg_get_expr(d.adbin,d.adrelid)) order by a.attnum)
+       from pg_attribute a left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum
+       where a.attrelid=r.oid and a.attnum>0 and not a.attisdropped),
+      (select jsonb_agg(jsonb_build_array(k.conname,pg_get_constraintdef(k.oid)) order by k.conname)
+       from pg_constraint k where k.conrelid=r.oid)) as definition,
+    coalesce(relacl,acldefault('r',relowner)) as acl
+  from relations r
+  union all select 'function', p.oid::regprocedure::text,
+    jsonb_build_array(pg_get_userbyid(proowner),prosecdef,proconfig,pg_get_functiondef(p.oid),
+      has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('authenticated',p.oid,'EXECUTE'),
+      has_function_privilege('service_role',p.oid,'EXECUTE')),
+    coalesce(proacl,acldefault('f',proowner)) from routines p
+  union all select 'index', r.identity || '.' || i.relname,
+    jsonb_build_array(pg_get_indexdef(i.oid),x.indisvalid,x.indisready),null
+    from relations r join pg_index x on x.indrelid=r.oid join pg_class i on i.oid=x.indexrelid
+  union all select 'trigger', r.identity || '.' || t.tgname,
+    jsonb_build_array(pg_get_triggerdef(t.oid),t.tgenabled),null
+    from relations r join pg_trigger t on t.tgrelid=r.oid where not t.tgisinternal
+  union all select 'policy', r.identity || '.' || p.polname,
+    jsonb_build_array(p.polcmd,p.polpermissive,pg_get_expr(p.polqual,p.polrelid),pg_get_expr(p.polwithcheck,p.polrelid),
+      (select jsonb_agg(grantee order by grantee) from (
+        select case when role=0 then 'PUBLIC' else pg_get_userbyid(role) end as grantee
+        from unnest(p.polroles) role) roles)),null
+    from relations r join pg_policy p on p.polrelid=r.oid
+)
+select jsonb_build_object('policy',${policy}, 'records',
+  jsonb_agg(jsonb_build_array(kind,identity,encode(sha256(convert_to(jsonb_build_array(definition,(
+  select jsonb_agg(jsonb_build_array(pg_get_userbyid(a.grantor),
+    case when a.grantee=0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end,
+    a.privilege_type,a.is_grantable) order by pg_get_userbyid(a.grantor),
+    case when a.grantee=0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end,a.privilege_type)
+  from aclexplode(acl) a))::text,'UTF8')),'hex')) order by kind,identity)) as snapshot from records;`;
+}
+
+const creatorCatalogPlans = new WeakMap();
+const creatorCatalogStates = new WeakMap();
+// Premium F1 keeps the original five-argument feed wrapper. Stories B1 and
+// Creator C1 replace only the six-argument reservation routine.
+const streamReservationSignatures = Object.freeze([
+  'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text)',
+  'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text,text)',
+]);
+
+function rejectCreatorCatalog() {
+  fail('INVALID_CREATOR_STUDIO_CATALOG', 'Creator Studio catalog is outside the reviewed scope');
+}
+
+/** Resolve the exact reviewed Git blobs, independently of checkout line endings.
+ * The query and its scope are capabilities minted locally, never caller SQL. */
+export function prepareCreatorStudioCatalog({ repositoryRoot, approvedSha, migrations }) {
+  if (typeof repositoryRoot !== 'string' || !repositoryRoot
+    || typeof approvedSha !== 'string' || !/^[0-9a-f]{40}$/u.test(approvedSha)
+    || !Array.isArray(migrations) || migrations.length !== CREATOR_STUDIO_MIGRATION_NAMES.length) {
+    rejectCreatorCatalog();
+  }
+  const git = (...args) => {
+    try {
+      return execFileSync('git', ['--no-replace-objects', ...args], {
+        cwd: repositoryRoot, windowsHide: true, timeout: 15_000, maxBuffer: 2 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+      });
+    } catch { rejectCreatorCatalog(); }
+  };
+  if (git('rev-parse', approvedSha + '^{commit}').toString('utf8').trim() !== approvedSha) rejectCreatorCatalog();
+  const sources = CREATOR_STUDIO_MIGRATION_NAMES.map((name, index) => {
+    const path = 'supabase/migrations/' + name + '.sql';
+    const migration = migrations[index];
+    exactKeys(migration, ['path', 'version', 'sha256'], 'INVALID_CREATOR_STUDIO_CATALOG');
+    if (migration.path !== path || migration.version !== CREATOR_STUDIO_MIGRATION_VERSIONS[index]
+      || typeof migration.sha256 !== 'string' || !HASH_PATTERN.test(migration.sha256)) rejectCreatorCatalog();
+    const bytes = git('show', approvedSha + ':' + path);
+    if (bytes.includes(13) || sha256(bytes) !== migration.sha256) rejectCreatorCatalog();
+    return { path, version: migration.version, sha256: migration.sha256, source: bytes.toString('utf8') };
+  });
+  const scope = creatorStudioCatalogScope(sources);
+  const queries = [creatorStudioCatalogSql(scope, false), creatorStudioCatalogSql(scope, true)];
+  for (const query of queries) assertReadOnlySql(query.replace(/'(?:''|[^'])*'/gu, "''"));
+  const material = sources.map(({ path, version, sha256 }) => Object.freeze({ path, version, sha256 }));
+  const catalog = Object.freeze({ approvedSha, migrations: Object.freeze(material),
+    scopeSha256: sha256(canonicalJson(scope)), querySha256: sha256(canonicalJson(queries)) });
+  const activation = sources.at(-1).source.match(/evidence_digest='([0-9a-f]{64})'/u)?.[1];
+  if (!activation) rejectCreatorCatalog();
+  creatorCatalogPlans.set(catalog, { scope, queries, activation });
+  return catalog;
+}
+
+export function creatorStudioCatalogQuery(catalog, index) {
+  const plan = creatorCatalogPlans.get(catalog);
+  if (!plan || !Number.isSafeInteger(index) || index < 0 || index > catalog.migrations.length) rejectCreatorCatalog();
+  return plan.queries[index < 2 ? 0 : 1];
+}
+
+export function readCreatorStudioCatalogSnapshot({ catalog, index, body }) {
+  creatorStudioCatalogQuery(catalog, index);
+  const { scope, activation } = creatorCatalogPlans.get(catalog);
+  const { records, policy } = singleSnapshot(body, snapshot => {
+    exactKeys(snapshot, ['records', 'policy'], 'INVALID_CREATOR_STUDIO_CATALOG');
+    return snapshot;
+  }, 'Creator Studio catalog');
+  if (!Array.isArray(records) || records.length === 0) rejectCreatorCatalog();
+  const identities = new Set();
+  const routines = new Set();
+  for (const row of records) {
+    if (!Array.isArray(row) || row.length !== 3) rejectCreatorCatalog();
+    const [kind, identity, digest] = row;
+    if (typeof identity !== 'string' || typeof digest !== 'string' || !HASH_PATTERN.test(digest)
+      || identities.has(kind + ':' + identity)) rejectCreatorCatalog();
+    identities.add(kind + ':' + identity);
+    if (kind === 'function') {
+      const name = identity.split('(')[0];
+      if (!scope.functions.includes(name) || !identity.endsWith(')')) rejectCreatorCatalog();
+      if (name === 'public.reserve_stream_upload_asset') {
+        if (!streamReservationSignatures.includes(identity)) rejectCreatorCatalog();
+      } else if (routines.has(name)) rejectCreatorCatalog();
+      routines.add(name);
+    } else if (kind === 'relation') {
+      if (!scope.relations.includes(identity)) rejectCreatorCatalog();
+    } else if (!['index', 'policy', 'trigger'].includes(kind)
+      || !scope.relations.includes(identity.slice(0, identity.lastIndexOf('.')))) rejectCreatorCatalog();
+  }
+  if (streamReservationSignatures.some(signature => !identities.has('function:' + signature))) rejectCreatorCatalog();
+  const enabled = index === catalog.migrations.length;
+  const policyInstalled = identities.has('relation:private.publication_reel_schedule_policy');
+  if (policyInstalled !== (index >= 2)) rejectCreatorCatalog();
+  const expectedPolicy = index < 2 ? null : [enabled ? 'proven' : 'not_proven', enabled,
+    index === 2 ? 'stream_require_signed_urls_transition' : 'signed_post_authorization_v1',
+    1, enabled ? activation : '0'.repeat(64), 5, 5];
+  if (canonicalJson(policy) !== canonicalJson(expectedPolicy)) rejectCreatorCatalog();
+  if (enabled && (scope.relations.some(name => !identities.has('relation:' + name))
+    || scope.functions.some(name => !routines.has(name)))) rejectCreatorCatalog();
+  const migration = catalog.migrations[index - 1];
+  const state = Object.freeze({ index, version: migration?.version ?? null, migrationSha256: migration?.sha256 ?? null,
+    catalogSha256: sha256(canonicalJson({ records, policy })), recordCount: records.length, activation: policy?.[0] ?? null });
+  creatorCatalogStates.set(state, catalog);
+  return state;
+}
+
+/** Only states from the same Git-derived plan are admissible. These are
+ * disposable expectations and must still be matched by independent readback. */
+export function prepareCreatorStudioCatalogEvidence({ catalog, states }) {
+  if (!creatorCatalogPlans.has(catalog) || !Array.isArray(states)
+    || states.length !== catalog.migrations.length + 1) rejectCreatorCatalog();
+  const values = Array.from(states, (state, index) => {
+    if (creatorCatalogStates.get(state) !== catalog || state.index !== index) rejectCreatorCatalog();
+    return state.catalogSha256;
+  });
+  if (new Set(values).size !== values.length) rejectCreatorCatalog();
+  return Object.freeze(values);
+}
+
+export async function captureCreatorStudioCatalog({ token, fetchImpl, catalog, index, expectedSha256 }) {
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function'
+    || (expectedSha256 !== undefined && (typeof expectedSha256 !== 'string' || !HASH_PATTERN.test(expectedSha256)))) {
+    rejectCreatorCatalog();
+  }
+  const query = creatorStudioCatalogQuery(catalog, index);
+  const { body } = await fixedRequest({ token, fetchImpl, method: 'POST',
+    path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
+    body: { query }, timeoutMs: SQL_TIMEOUT_MS, expectedStatus: 201, label: 'Creator Studio catalog', sensitive: true });
+  const state = readCreatorStudioCatalogSnapshot({ catalog, index, body });
+  return Object.freeze({ index, catalogSha256: state.catalogSha256, recordCount: state.recordCount,
+    activation: state.activation, matches: expectedSha256 === undefined ? null : state.catalogSha256 === expectedSha256 });
+}
+
+export async function verifyCreatorStudioCatalog(options) {
+  const observed = await captureCreatorStudioCatalog(options);
+  if (observed.matches !== true) fail('REMOTE_BASELINE_MISMATCH', 'Creator Studio catalog differs from the reviewed fingerprint');
+  return observed.catalogSha256;
 }
 
 /** Observe a verified B2 predecessor plus an exact prefix of the reviewed
