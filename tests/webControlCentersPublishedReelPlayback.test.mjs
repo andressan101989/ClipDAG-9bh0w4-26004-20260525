@@ -425,6 +425,18 @@ test('Stream proof follows only the exact MP4 link from a verified variant on th
   assert.doesNotMatch(JSON.stringify(report),/opaque-test|cloudflarestream\.com|eyJ/);
 });
 
+test('a relative Stream segment may return to the origin before naming the same asset',async()=>{
+  const link='/'+qaUid+'/media/chunk.mp4?sample=opaque-test&seq=1';
+  for(const [variant,prefix] of [['variant.m3u8','../../'],['hd/variant.m3u8','../../../']]){
+    const {proof,segmentRequests,play}=await playbackProbe({variant,segment:prefix+link.slice(1)});
+    await play();
+    assert.deepEqual(segmentRequests,['https://customer-qatest.cloudflarestream.com'+link]);
+    const report=proof.finish({checks:0});
+    assert.equal(report.actualCloudflareStream,false);
+    assert.equal(report.deliveries.videoSegment.authorization,'authenticated_playlist');
+  }
+});
+
 test('query-bearing segments cannot change asset, origin, endpoint or the signed manifest chain',async()=>{
   const path='/'+qaUid+'/media/chunk.mp4?sample=opaque-test';
   for(const segment of [
@@ -436,11 +448,15 @@ test('query-bearing segments cannot change asset, origin, endpoint or the signed
     'chunk.mp4?uid='+'4'.repeat(32),'../segments/chunk.mp4?uid='+'4'.repeat(32),
     'chunk.mp4#','..\\segments/chunk.mp4','chunk.mp4?token=bad.jwt.sign',
     ' '+path,path+'&sample=other',path+' ',
+    '../..'+path.replace(qaUid,'4'.repeat(32)),'../../..'+path,'../..'+path.replace('/media/','/media/../'),
+    '../..'+path.replace('/media/','/media%2f'),'../..'+path.replace('/media/','/media//'),
+    '..'+path,'../..'+path.replace('/media/','/downloads/'),'../..'+path.replace('/media/','/media/%2e%2e/'),
   ]){
     const {proof,segmentRequests,play}=await playbackProbe({segment});
     await assert.rejects(play());
     assert.equal(proof.diagnostic().stage,'video_segment_url');
     assert.equal(segmentRequests.length,0);
+    assert.doesNotMatch(JSON.stringify(proof.diagnostic()),/https?:|opaque-test|qa-test-only|[0-9a-f]{32}|eyJ/);
   }
   const {proof,segmentRequests,play}=await playbackProbe({segment:path,segmentStatus:302});
   await assert.rejects(play());

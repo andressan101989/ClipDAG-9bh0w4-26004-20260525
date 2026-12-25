@@ -406,13 +406,24 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     const segment = lines[marker+1];
     assert.ok(segment && !segment.startsWith('#'));
     begin('video_segment_url');
-    // Scope the request to this authenticated manifest. No URL synthesis,
-    // cross-origin forwarding, or normalization of an untrusted path.
+    // RFC 8216: resolve against the authenticated playlist containing EXTINF.
+    // A relative reference may ascend to the origin and then name this UID.
+    // The raw relative path must match that resolution exactly.
+    const rawPath=segment.split('?')[0];
+    const unsafeCharacters=/[\\\u0000-\u0020\u007f#]/.test(segment);
+    resource={
+      relative: !/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(rawPath),
+      leadingParents: (rawPath.match(/^(?:\.\.\/)+/)?.[0].length??0)/3,
+      unsafeCharacters,
+      escapedPath: rawPath.includes('%'),
+    };
+    assert.ok(!unsafeCharacters && !resource.escapedPath);
     const segmentUrl=new URL(segment,playlistUrl);
-    assert.ok(!/[\\\u0000-\u0020\u007f#]/.test(segment));
-    if(segmentUrl.pathname.startsWith('/'+uid+'/')) {
-      assert.ok(!/(?:^|\/)\.{1,2}(?:\/|$)/.test(segment.split('?')[0]));
-      assert.ok(!/%/.test(segment.split('?')[0]));
+    resource.exactAssetPath=segmentUrl.pathname.startsWith('/'+uid+'/');
+    if(resource.exactAssetPath && /(?:^|\/)\.{1,2}(?:\/|$)/.test(rawPath)) {
+      const directoryDepth=new URL(playlistUrl).pathname.split('/').length-2;
+      resource.playlistDepth=directoryDepth;
+      assert.equal(rawPath,'../'.repeat(directoryDepth)+segmentUrl.pathname.slice(1));
     }
     const response = await providerFetch(segmentUrl.href,'segment','video_segment');
     assert.equal(response.status, 200);
