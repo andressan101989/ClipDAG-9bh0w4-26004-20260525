@@ -79,8 +79,18 @@ try{
   sql(read('supabase/migrations/20261108061946_web_control_centers_b2_scheduled_publishing.sql'));
   sql(streamSetup);
   sql(read(c1Path));
-  sql('create table private.content_safety_scans(id uuid primary key default gen_random_uuid())');
+  const analysisFixture=read('tests/fixtures/web-control-centers-signed-reel-content-analysis-disposable.sql');
+  const predecessors=analysisFixture.split('-- Shared analysis predecessors for both disposable proofs.');
+  assert.equal(predecessors.length,2,'shared analysis fixture unavailable or ambiguous');
+  sql(predecessors[1]);
   sql(read(c2Path));
+  // The production insert trigger creates a scan before the receipt and link exist.
+  // Reproduce that ordering with synthetic rows and historical activation markers.
+  sql('create function private.fixture_enqueue_video_scan() returns trigger language plpgsql as $fixture$'+
+    "begin insert into private.content_safety_scans(target_type,target_id) values('video',new.id); return new; end;$fixture$;"+
+    'create trigger fixture_enqueue_video_scan after insert on public.videos for each row execute function private.fixture_enqueue_video_scan();'+
+    'insert into private.content_safety_audio_transcripts values(gen_random_uuid());'+
+    'insert into private.content_safety_visual_analyses values(gen_random_uuid());');
   checks+=await proveSignedReelCandidate({read,sql,scalar,roleScalar,denied,owner,otherOwner,liveProvider});
 }catch(error){failure=error;}finally{
   database?.stop();

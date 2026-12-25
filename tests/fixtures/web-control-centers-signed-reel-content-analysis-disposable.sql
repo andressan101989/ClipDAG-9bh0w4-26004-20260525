@@ -8,7 +8,6 @@ create role authenticated;
 create role service_role;
 create role supabase_admin;
 grant usage on schema public,auth to service_role,authenticated,anon;
-create function auth.role() returns text language sql stable as $$select current_setting('request.jwt.claim.role',true)$$;
 create table public.video_assets(
   id uuid primary key, owner_id uuid, provider text, status text, deleted_at timestamptz, visibility text,
   cloudflare_uid text, provider_metadata jsonb, purpose text, mime_type text, duration_seconds numeric,
@@ -20,6 +19,12 @@ create table public.media_assets(
 );
 create table public.video_asset_links(id uuid default gen_random_uuid(),asset_id uuid,entity_type text,entity_id uuid,owner_id uuid,slot text,position integer,created_at timestamptz default now());
 create table public.media_asset_links(like public.video_asset_links including defaults);
+create table private.fixture_committed_reels(post_id uuid primary key,asset_id uuid);
+create function private.committed_signed_reel_asset_v1(p_video_id uuid) returns uuid language sql stable set search_path='' as $$
+ select asset_id from private.fixture_committed_reels where post_id=p_video_id
+$$;
+-- Shared analysis predecessors for both disposable proofs.
+create function auth.role() returns text language sql stable as $$select current_setting('request.jwt.claim.role',true)$$;
 create table public.stories(id uuid,shared_video_id uuid);
 create table private.creator_premium_contents(id uuid,creator_id uuid,content_kind text);
 create table private.content_safety_scans(
@@ -33,11 +38,7 @@ create table private.content_safety_scans(
 );
 create table private.content_safety_audio_transcripts(id uuid);
 create table private.content_safety_visual_analyses(id uuid);
-create table private.fixture_committed_reels(post_id uuid primary key,asset_id uuid);
 create table private.fixture_reconcile_calls(post_id uuid,kind text);
-create function private.committed_signed_reel_asset_v1(p_video_id uuid) returns uuid language sql stable set search_path='' as $$
- select asset_id from private.fixture_committed_reels where post_id=p_video_id
-$$;
 create function private.content_safety_visual_producer_scan_id(p_video uuid,p_media uuid,p_prompt text) returns uuid language sql stable set search_path='' as $$
  select id from private.content_safety_scans where visual_video_asset_id is not distinct from p_video and visual_media_asset_id is not distinct from p_media and visual_prompt_version=p_prompt limit 1
 $$;

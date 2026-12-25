@@ -27,12 +27,8 @@ export async function proveSignedReelCandidate({read,sql,scalar,roleScalar,denie
     'create function private.admin_content_is_visible(p_target_type text,p_target_id uuid)','$$'));
   sql(read(migration));
   sql("update vault.decrypted_secrets set decrypted_secret='https://nelyonqaproof.supabase.co' where name='call_dispatch_project_url'");
-  // The real later Content Safety migration provides this hook. This DB-only
-  // proof tests strict ordering and rollback, not provider classification.
-  sql("create table private.signed_reel_proof_analysis(post_id uuid primary key);"+
-    "create function private.reconcile_committed_signed_reel_analysis_v1(p_post_id uuid) returns void language plpgsql set search_path='' as $$"+
-    "begin if private.committed_signed_reel_asset_v1(p_post_id) is null then raise exception 'uncommitted reel'; end if;"+
-    "insert into private.signed_reel_proof_analysis values(p_post_id); end;$$;");
+  sql(read('supabase/migrations/20261221195114_web_control_centers_signed_reel_content_analysis.sql'));
+  sql(read('supabase/migrations/20261221195604_web_control_centers_creator_read_compatibility.sql'));
   function newReel(actor,name,providerAsset=null) {
     if(providerAsset)sql("alter table private.publication_drafts alter column id set default '"+providerAsset.draftId+"'::uuid");
     const draft=JSON.parse(roleScalar('authenticated',"select public.create_my_publication_draft_v1('"+command()+"','reel','"+name+"','Sin musica','{}','{}'::uuid[])",actor));
@@ -74,27 +70,65 @@ export async function proveSignedReelCandidate({read,sql,scalar,roleScalar,denie
     try { return await action(); } finally { sql('alter role service_role nobypassrls'); }
   }
   const first=newReel(owner,'first',liveProvider?.asset??null);
-  if(liveProvider) {
-    const analysis=read('supabase/migrations/20261221195114_web_control_centers_signed_reel_content_analysis.sql');
-    sql("create or replace function auth.role() returns text language sql stable as $$ select current_setting('request.jwt.claim.role',true) $$;");
-    sql(extract(analysis,'create function public.is_committed_signed_reel_source_v1(', '$$'));
-    sql('alter function public.is_committed_signed_reel_source_v1(uuid,uuid,text) owner to postgres;'+
-      'revoke all on function public.is_committed_signed_reel_source_v1(uuid,uuid,text) from public,anon,authenticated,service_role;'+
-      'grant execute on function public.is_committed_signed_reel_source_v1(uuid,uuid,text) to service_role;');
-    const sourceGuard="select set_config('request.jwt.claim.role','service_role',true);select public.is_committed_signed_reel_source_v1('"+first.draft.id+"','"+first.asset+"','"+liveProvider.asset.uid+"')";
-    denied('service_role',sourceGuard,'signed_reel_source_not_committed');checks++;
-    await withSupabaseServiceRole(()=>liveProvider.beforeCommit({first,owner,otherOwner,roleScalar}));
-  }
+  const list=(actor,kind,version)=>JSON.parse(roleScalar('authenticated',
+    'select coalesce(jsonb_agg(item),\'[]\'::jsonb) from public.list_my_publication_'+kind+'_v'+version+'() item',actor));
+  assert.deepEqual(list(owner,'drafts',1),[]);
+  assert.deepEqual(list(owner,'drafts',2).map(item=>item.id),[first.draft.id]);
+  assert.deepEqual(list(otherOwner,'drafts',2),[]);checks++;
+  const uid=liveProvider?.asset.uid??'synthetic-'+first.asset;
+  const sourceGuard=(id,sourceUid)=>"select set_config('request.jwt.claim.role','service_role',true);"+
+    "select public.is_committed_signed_reel_source_v1('"+id+"','"+first.asset+"','"+sourceUid+"')";
+  denied('service_role',sourceGuard(first.draft.id,uid),'signed_reel_source_not_committed');checks++;
+  if(liveProvider) await withSupabaseServiceRole(()=>liveProvider.beforeCommit({first,owner,otherOwner,roleScalar}));
   denied('authenticated',scheduleSql(first),'publication_reel_schedule_not_proven',owner);
   assert.equal(scalar("select count(*) from private.publication_schedules"),'0');checks++;
 
-  // SIMULATED test-only activation. No policy change is shipped or applied remotely.
-  const fixedChecks=scalar("select string_agg(conname,',') from pg_catalog.pg_constraint where "+
-    "conrelid='private.publication_reel_schedule_policy'::regclass and contype='c' and (pg_get_constraintdef(oid) like '%activation_state%' or pg_get_constraintdef(oid) like '%publication_boundary_enabled%') order by 1").split(',');
-  assert.equal(fixedChecks.length,2);
-  assert.ok(fixedChecks.every(name=>/^[a-z_]+$/.test(name)));
-  sql("alter table private.publication_reel_schedule_policy "+fixedChecks.map(name=>"drop constraint "+name).join(',')+";"+
-      "update private.publication_reel_schedule_policy set activation_state='proven',publication_boundary_enabled=true,evidence_digest=repeat('a',64)");
+  // Apply the reviewed transition only to the isolated database. The proof
+  // must exercise the same SQL that a future protected release will use.
+  const activation=read('supabase/migrations/20261225053554_web_control_centers_signed_reel_activation.sql');
+  const receiptDigest='49eb0f636196999fb0fef664b958d62f1a7df3e2e14ea7a29edbcbab8814c0b0';
+  const policy='private.publication_reel_schedule_policy';
+  const policyState=()=>scalar("select activation_state||':'||publication_boundary_enabled::text||':'||evidence_digest from "+policy);
+  const disabled='not_proven:false:'+'0'.repeat(64);
+  const enabled='proven:true:'+receiptDigest;
+  const rejectActivation=reason=>{
+    const result=sql(activation,true);
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,new RegExp(reason));
+    checks++;
+  };
+  assert.equal(policyState(),disabled);
+  sql('alter function public.list_my_publication_drafts_v2(integer,timestamptz,uuid) rename to fixture_hidden_drafts_v2');
+  rejectActivation('publication_reel_activation_dependencies_missing');
+  sql('alter function public.fixture_hidden_drafts_v2(integer,timestamptz,uuid) rename to list_my_publication_drafts_v2');
+  assert.equal(policyState(),disabled);
+  sql("update "+policy+" set evidence_digest=repeat('b',64) where singleton");
+  rejectActivation('publication_reel_activation_precondition_failed');
+  assert.equal(policyState(),'not_proven:false:'+'b'.repeat(64));
+  sql("update "+policy+" set evidence_digest=repeat('0',64) where singleton");
+  sql(activation);
+  assert.equal(policyState(),enabled);
+  assert.equal(scalar("select relrowsecurity and relforcerowsecurity from pg_class where oid='"+policy+"'::regclass"),'t');
+  // Test actual grants independently of schema visibility and RLS.
+  for(const role of ['anon','authenticated','service_role']){
+    assert.equal(scalar("select has_table_privilege('"+role+"','"+policy+"','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"),'f');
+    assert.equal(scalar("select has_function_privilege('"+role+"','private.require_publication_reel_schedule_policy_v1()','EXECUTE')"),'f');
+    denied(role,"update "+policy+" set publication_boundary_enabled=false",'permission denied');
+    checks++;
+  }
+  assert.equal(scalar("select count(*) from pg_class c cross join lateral aclexplode(c.relacl) acl where c.oid='"+policy+"'::regclass and acl.grantee=0"),'0');
+  checks++;
+  for(const change of ["evidence_digest=repeat('0',64)","evidence_digest=repeat('b',64)","publication_boundary_enabled=false","activation_state='not_proven'"]){
+    denied('postgres',"update "+policy+" set "+change,'publication_reel_schedule_policy_signed_activation_check');
+  }
+  rejectActivation('publication_reel_activation_precondition_failed');
+  assert.equal(policyState(),enabled);
+  // The disabled state remains available for a future recovery operation.
+  const disabledDuringRecovery=scalar("begin;select set_config('request.jwt.claim.sub','"+owner+"',true);update "+policy+" set activation_state='not_proven',publication_boundary_enabled=false,evidence_digest=repeat('0',64);"+
+    "select public.get_my_publication_reel_schedule_capability_v1();rollback;");
+  assert.equal(disabledDuringRecovery.split(/\r?\n/).at(-1),'f');
+  assert.equal(policyState(),enabled);
+  checks+=3;
   assert.equal(roleScalar('authenticated','select public.get_my_publication_reel_schedule_capability_v1()',owner),'t');
   denied('authenticated',scheduleSql(first),'publication_draft_not_found',otherOwner);checks++;
   const editCaption=caption=>JSON.parse(roleScalar('authenticated',"select public.update_my_publication_draft_v1('"+first.draft.id+"',"+first.draft.revision+",'"+command()+"','reel','"+caption+"','Sin musica','{}',array['"+first.asset+"'::uuid])",owner));
@@ -102,6 +136,9 @@ export async function proveSignedReelCandidate({read,sql,scalar,roleScalar,denie
   denied('authenticated',scheduleSql(first),'publication_schedule_input_invalid',owner);checks++;
   first.draft=editCaption('first');
   const s1=schedule(first),c1=claim(s1);
+  assert.deepEqual(list(owner,'schedules',1),[]);
+  assert.deepEqual(list(owner,'schedules',2).map(item=>item.id),[s1.id]);
+  assert.deepEqual(list(otherOwner,'schedules',2),[]);checks++;
   assert.equal(prepare(c1).adapter_kind,'signed_reel_commit_v1');
   denied('service_role',call('publish_publication_schedule_v1',c1,command()),'publication_schedule_fence_invalid');
   denied('service_role',call('publish_publication_schedule_v1',c1,c1.claim_token,c1.generation+1),'publication_schedule_fence_invalid');
@@ -114,18 +151,17 @@ export async function proveSignedReelCandidate({read,sql,scalar,roleScalar,denie
   assert.equal(scalar("select count(*)||':'||min(entity_type)||':'||min(slot) from public.video_asset_links where asset_id='"+first.asset+"'"),'1:video_post:video');
   assert.equal(scalar("select visibility||':'||status||':'||coalesce(hls_url,'null') from public.video_assets where id='"+first.asset+"'"),'private:ready:null');
   assert.equal(scalar("select count(*) from private.publication_receipts where draft_id='"+first.draft.id+"'"),'1');
-  assert.equal(scalar("select count(*) from private.signed_reel_proof_analysis where post_id='"+post+"'"),'1');
+  assert.equal(scalar("select audio_status||':'||visual_status||':'||audio_source_asset_id||':'||visual_video_asset_id "+
+    "from private.content_safety_scans where target_type='video' and target_id='"+post+"'"),'pending:pending:'+first.asset+':'+first.asset);
+  assert.equal(scalar("select string_agg(kind,',' order by kind) from private.fixture_reconcile_calls where post_id='"+post+"'"),'semantic,visual');checks++;
   assert.equal(scalar("select private.committed_signed_reel_asset_v1('"+post+"')"),first.asset);
   const visible=JSON.parse(roleScalar('anon',"select public.get_published_reel_playback_v1('"+post+"')"));
   assert.deepEqual(visible,{post_id:post,asset_id:first.asset,owner_id:owner});checks+=4;
-  if(liveProvider) {
-    const sourceGuard="select set_config('request.jwt.claim.role','service_role',true);select public.is_committed_signed_reel_source_v1('"+post+"','"+first.asset+"','"+liveProvider.asset.uid+"')";
-    assert.equal(roleScalar('service_role',sourceGuard),'t');
-    denied('authenticated',sourceGuard,'permission denied',otherOwner);
-    const wrongUid=liveProvider.asset.uid.replace(/^./,character=>character==='0'?'1':'0');
-    denied('service_role',sourceGuard.replace(liveProvider.asset.uid,wrongUid),'video_analysis_source_unavailable');checks++;
-    await withSupabaseServiceRole(()=>liveProvider.afterCommit({post,first,roleScalar}));
-  }
+  assert.equal(roleScalar('service_role',sourceGuard(post,uid)),'t');
+  denied('authenticated',sourceGuard(post,uid),'permission denied',otherOwner);
+  const wrongUid=uid.replace(/^./,character=>character==='0'?'1':'0');
+  denied('service_role',sourceGuard(post,wrongUid),'video_analysis_source_unavailable');checks++;
+  if(liveProvider) await withSupabaseServiceRole(()=>liveProvider.afterCommit({post,first,roleScalar}));
 
   sql("update private.publication_schedules set claim_expires_at=clock_timestamp()-interval '1 second' where id='"+s1.id+"'");
   assert.deepEqual(publish(c1),posted);
@@ -185,13 +221,18 @@ export async function proveSignedReelCandidate({read,sql,scalar,roleScalar,denie
   assert.equal(scalar("select has_function_privilege('service_role','public.begin_publication_schedule_stream_operation_v1(uuid,bigint,uuid)','execute')"),'f');
   assert.equal(scalar("select count(*) from private.publication_schedule_stream_operations"),'0');
   assert.equal(scalar("select count(*) from public.videos"),'1');
-  assert.equal(scalar("select count(*) from private.signed_reel_proof_analysis"),'1');checks++;
+  assert.equal(scalar('select count(*) from private.content_safety_scans'),'1');
+  assert.equal(scalar('select count(*) from private.fixture_reconcile_calls'),'2');checks++;
   // Verify the existing image core still schedules and publishes after this successor.
   const image='30000000-0000-4000-8000-000000000001';
   sql("update public.media_assets set size_bytes=123,etag=repeat('a',32) where id='"+image+"'");
   sql("update private.publication_schedule_policy set public_bucket='public',public_base_url='https://media.example',object_environment='development'");
   const imageDraft=JSON.parse(roleScalar('authenticated',"select public.create_my_publication_draft_v1('"+command()+"','photo','photo','Sin musica','{}',array['"+image+"'::uuid])",owner));
   const imageSchedule=schedule({draft:imageDraft,actor:owner});
+  assert.deepEqual(list(owner,'schedules',1).map(item=>item.id),[imageSchedule.id]);
+  const creatorSchedules=list(owner,'schedules',2);
+  assert.ok(creatorSchedules.some(item=>item.id===s1.id));
+  assert.ok(creatorSchedules.some(item=>item.id===imageSchedule.id));checks++;
   const imageClaim=claim(imageSchedule);
   const imagePrepared=prepare(imageClaim);
   assert.equal(imagePrepared.adapter_kind,undefined);
