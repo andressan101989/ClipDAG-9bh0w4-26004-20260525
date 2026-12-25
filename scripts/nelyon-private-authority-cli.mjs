@@ -2307,6 +2307,8 @@ export async function verifyCreatorStudioWebBuild({ material, repositoryRoot, np
     execFileSync(process.execPath, [npmEntrypoint, 'run', 'build'], { cwd: path.join(root, 'apps', app),
       env: buildEnvironment, stdio: 'pipe', timeout: 180_000, maxBuffer: 8 * 1024 * 1024 });
   }
+  const { prepareBusinessDeployment } = await import('../apps/business-web/deployment/prepare.mjs');
+  await prepareBusinessDeployment();
   const { assemble, verifyCreatorWebArtifact } = await import('../apps/web-frontdoor/scripts/assemble.mjs');
   const { output } = await assemble();
   const verified = await verifyCreatorWebArtifact({ output, expectedSha256: manifest.web.artifactSha256 });
