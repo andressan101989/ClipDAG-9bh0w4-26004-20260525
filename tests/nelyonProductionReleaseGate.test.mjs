@@ -7056,6 +7056,45 @@ test('Creator Studio baseline preserves B2 and admits only the six SQL and the n
   }
 });
 
+test('Creator Studio accepts a transport successor only through its verified historical B2 receipt', async () => {
+  const { b2SyntheticCompleteSuccessorCatalog } = await import('./fixtures/nelyonB2CompleteAuthorityFixture.mjs');
+  const { computeB2ReleaseMaterialScope } = await import('../scripts/nelyon-private-authority-issuer.mjs');
+  const fixture = await creatorBaselineFixture();
+  const { gate, policy, material, snapshot, postcheck } = fixture;
+  const digest = value => gate.sha256Hex(gate.canonicalJson(value));
+  const baselinePolicy = structuredClone(policy);
+  const prior = baselinePolicy.baseline.prior_release;
+  const authority = { approvedSha: baselinePolicy.baseline.sha, successorCatalog: b2SyntheticCompleteSuccessorCatalog({ schemaVersion: 2 }) };
+  const records = authority.successorCatalog.records.filter(row => row.kind !== 'function_inventory');
+  const historical = { schemaVersion: 1, result: 'POSTCHECK_VERIFIED', releaseId: prior.release_id,
+    approvedSha: authority.approvedSha, approvedTreeSha: 'c'.repeat(40), manifestSha256: prior.manifest_sha256,
+    materialSha256: prior.release_id.slice('nelyon-b2-v2-'.length),
+    database: { catalog: { count: records.length, sha256: digest(records) } } };
+  historical.authoritySha256 = digest({ schemaVersion: 2, kind: 'nelyon-b2-authority-checkpoint',
+    releaseId: historical.releaseId, materialSha256: historical.materialSha256, authority });
+  prior.postcheck_evidence_sha256 = digest(historical);
+  policy.baseline.reviewed_policy_sha256 = digest(baselinePolicy);
+  policy.baseline.prior_release.release_id = 'b2-r2-transport-high-fixture';
+  fixture.policyBytes = Buffer.from(gate.canonicalJson(policy));
+  fixture.currentBaseline = structuredClone(policy.baseline);
+  const { schemaVersion, kind, owner, branch, operations, ...scope } = material.scope;
+  const identity = computeB2ReleaseMaterialScope({ ...scope, policySha256: digest(policy) });
+  fixture.material = { ...identity, manifest: material.manifest };
+  Object.assign(postcheck, { releaseId: identity.releaseId, materialSha256: identity.sha256 });
+  postcheck.finance.releaseId = identity.releaseId;
+  postcheck.plan.identity.release_id = identity.releaseId;
+  fixture.postcheckReceiptSha256 = digest(postcheck);
+  snapshot.reviewed_policy_sha256 = digest(policy);
+  Object.assign(snapshot.prior_release, { release_id: identity.releaseId, postcheck_evidence_sha256: fixture.postcheckReceiptSha256 });
+  const proof = { baselinePolicy: [baselinePolicy], authority, postcheck: historical };
+  const propose = installedB2Baseline => gate.proposeV2VerifiedBaseline({ ...fixture, installedB2Baseline });
+  assert.throws(() => propose(undefined), { code: 'INVALID_V2_BASELINE' });
+  assert.throws(() => propose({ ...proof, postcheck: { ...historical, approvedTreeSha: 'a'.repeat(40) } }),
+    { code: 'INVALID_V2_BASELINE' });
+  assert.throws(() => propose({ ...proof, baselinePolicy: [] }), { code: 'INVALID_V2_BASELINE' });
+  assert.equal(propose(proof).policy.baseline.prior_release.release_id, identity.releaseId);
+});
+
 test('Creator Studio refuses incomplete receipts, catalog drift and unreviewed production state', async () => {
   const fixture = await creatorBaselineFixture();
   const { gate, ...input } = fixture;

@@ -39,6 +39,7 @@ import {
   verifyProductionSnapshotPair,
   verifyCronSnapshotTransition,
   verifyRecoveryInfrastructureBaseline,
+  verifyInstalledB2Baseline,
 } from './nelyon-production-snapshot-adapter.mjs';
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
@@ -8763,7 +8764,7 @@ export function verifyV2CronOperation(tick, { cron, after } = {}) {
  * completion nor a V1 receipt is accepted as a substitute for that poststate. */
 export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postcheck,
   postcheckReceiptSha256, snapshot, owner, source = 'owner-control-plane', currentBaseline, runtimeAnchorSha,
-  postcheckRuntimeAnchorSha, expectedCreatorCatalog }) {
+  postcheckRuntimeAnchorSha, expectedCreatorCatalog, installedB2Baseline }) {
   const code = 'INVALID_V2_BASELINE';
   try {
     assertV2MaterialForBaseline(material, code);
@@ -8777,9 +8778,11 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
     if (creator ? runtimeAnchorSha !== undefined || policy.baseline.latest_migration !== WEB_CONTROL_CENTERS_B2_MIGRATION
       || policy.baseline.migration_count !== CREATOR_STUDIO_PREDECESSOR_COUNT
       || policy.baseline.prior_release?.kind !== 'post-release'
-      || !/^nelyon-b2-v2-[0-9a-f]{64}$/u.test(policy.baseline.prior_release.release_id ?? '')
       || !B2_HEX64.test(policy.baseline.prior_release.manifest_sha256 ?? '')
-      : expectedCreatorCatalog !== undefined || policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION) {
+      || (!/^nelyon-b2-v2-[0-9a-f]{64}$/u.test(policy.baseline.prior_release.release_id ?? '')
+        && !verifyInstalledB2Baseline(policy, installedB2Baseline))
+      : installedB2Baseline !== undefined || expectedCreatorCatalog !== undefined
+        || policy.baseline.latest_migration >= WEB_CONTROL_CENTERS_B2_MIGRATION) {
       deny(code, 'V2 predecessor or reviewed catalog belongs to another release profile');
     }
     v2RuntimeAnchor(scope, runtimeAnchorSha, code);

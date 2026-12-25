@@ -3524,7 +3524,21 @@ test('Creator Studio closure accepts only the exact matched catalog and its inde
     if (!records.some(row => row[1].startsWith(name + '('))) records.push(['function', name + '()', sha256(name)]);
   }
   const activation = gitSql(catalog.migrations.at(-1).path).toString().match(/evidence_digest='([a-f0-9]{64})'/u)[1];
-  const snapshot = { records, advisor: installed.advisor,
+  const readers = ['list_my_publication_drafts_v1', 'list_my_publication_schedules_v1'];
+  const args = 'p_limit integer, p_before_created_at timestamp with time zone, p_before_id uuid';
+  const rpc = language => readers.map(name => ['function', 'public.' + name + '()', 'authenticated', args, language]);
+  const rpcLints = language => readers.map(name => ({ name: 'authenticated_security_definer_function_executable',
+    level: 'WARN', facing: 'EXTERNAL', categories: ['SECURITY'],
+    metadata: { schema: 'public', name, arguments: args, language, security_definer: true } }));
+  const predecessor = { records: records.filter(row => row[1] !== 'private.publication_reel_schedule_policy'),
+    advisor: rpc('plpgsql'), policy: null };
+  const beforeBody = [{ snapshot: predecessor }];
+  const beforeDigest = adapter.readCreatorStudioCatalogSnapshot({ catalog, index: 0, body: beforeBody }).catalogSha256;
+  const before = await adapter.captureCreatorStudioCatalog({ catalog, index: 0, expectedSha256: beforeDigest,
+    token: 'fixture-secret', fetchImpl: async () => jsonResponse(beforeBody, 201) });
+  const advisorPredecessor = adapter.creatorStudioAdvisorPredecessor(before);
+  assert.throws(() => adapter.creatorStudioAdvisorPredecessor({ ...before }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  const snapshot = { records, advisor: [...installed.advisor, ...rpc('sql')],
     policy: ['proven', true, 'signed_post_authorization_v1', 1, activation, 5, 5] };
   const body = [{ snapshot }];
   const expectedSha256 = adapter.readCreatorStudioCatalogSnapshot({ catalog, index: 6, body }).catalogSha256;
@@ -3536,26 +3550,33 @@ test('Creator Studio closure accepts only the exact matched catalog and its inde
     metadata: { type: 'auth', entity: 'mfa' } };
   const added = { name: 'rls_enabled_no_policy', level: 'INFO', facing: 'EXTERNAL', categories: ['SECURITY'],
     metadata: { schema: 'private', name: 'publication_reel_schedule_policy', type: 'table' } };
-  const securityAdvisor = adapter.normalizeB2AuthoritySecurityAdvisor({ lints: [pre] });
+  const securityAdvisor = adapter.normalizeB2AuthoritySecurityAdvisor({ lints: [pre, ...rpcLints('plpgsql')] });
   const historicalAdvisorItems = securityAdvisor.baselineItems;
   baseline.evidence_digests.cron_security = sha256(canonicalJson({ complete: true,
     cron: adapter.projectCronBaselineItems(cron.items, true), security_findings: historicalAdvisorItems }));
-  const authority = { approvedSha: catalog.approvedSha, securityAdvisor,
-    successorCatalog: [...pending.map(row => sha256(row.version)), expectedSha256],
+  const authority = { approvedSha: catalog.approvedSha, securityAdvisor, advisorPredecessor,
+    successorCatalog: [beforeDigest, ...pending.slice(1).map(row => sha256(row.version)), expectedSha256],
     migrationPrestate: { ledgerSha256: sha256(canonicalJson(previous)), historicalAdvisorItems, cronSha256: progress.cronSha256 } };
-  const input = { authority, database, policy: { baseline }, advisorBody: { lints: [added, pre] },
+  const input = { authority, database, policy: { baseline }, advisorBody: { lints: [added, pre, ...rpcLints('sql')] },
     effectiveExceptions: [], attestedRpcIdentities: new Set() };
   const project = changes => adapter.projectCreatorStudioAdvisorBaseline({ ...input, ...changes });
   assert.deepEqual(project({}).security_findings, adapter.normalizeSecurityAdvisors(input.advisorBody).items);
-  for (const lints of [[pre], [added], [pre, added, { ...pre, name: 'unexpected' }],
-    [pre, { ...added, metadata: { ...added.metadata, name: 'unreviewed' } }]]) {
+  const final = rpcLints('sql');
+  for (const lints of [[pre, ...final], [added, ...final], [pre, added, ...final, { ...pre, name: 'unexpected' }],
+    [pre, added, ...rpcLints('plpgsql')], [pre, added, final[0]],
+    [pre, ...final, { ...added, metadata: { ...added.metadata, name: 'unreviewed' } }]]) {
     assert.throws(() => project({ advisorBody: { lints } }), { code: 'REMOTE_POSTCHECK_FAILED' });
   }
+  assert.throws(() => project({ advisorBody: { lints: [pre, added, ...final, ...rpcLints('plpgsql')] } }),
+    { code: 'INVALID_REMOTE_INVENTORY' });
   for (const change of [{ catalog: { ...database.catalog } }, { index: 5 }, { cronSha256: sha256('other') },
     { ledgerSha256: sha256('other') }]) {
     assert.throws(() => project({ database: { ...database, ...change } }), { code: 'REMOTE_POSTCHECK_FAILED' });
   }
   assert.throws(() => project({ authority: { ...authority, approvedSha: 'a'.repeat(40) } }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  const stale = structuredClone(authority);
+  stale.advisorPredecessor.readers[0].fingerprint = sha256('unrelated warning');
+  assert.throws(() => project({ authority: stale }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
 });
 
 test('Creator Studio catalog preparation binds the exact Git blobs and only the two fixed SQL forms', async () => {

@@ -7881,7 +7881,7 @@ export function readCreatorStudioCatalogSnapshot({ catalog, index, body }) {
   const migration = catalog.migrations[index - 1];
   const state = Object.freeze({ index, version: migration?.version ?? null, migrationSha256: migration?.sha256 ?? null,
     catalogSha256: sha256(canonicalJson({ records, policy, advisor })), recordCount: records.length, activation: policy?.[0] ?? null });
-  creatorCatalogStates.set(state, { catalog, findings });
+  creatorCatalogStates.set(state, { catalog, findings, lints });
   return state;
 }
 
@@ -7928,6 +7928,39 @@ export function creatorStudioCatalogReceipt(observed) {
   const receipt = Object.freeze({ count: observed.recordCount, sha256: observed.catalogSha256 });
   creatorCatalogReadbacks.set(receipt, { ...evidence, index: observed.index });
   return receipt;
+}
+
+// These two existing readers switch language, not signature or privileges.
+// Bind the prior finding to the independently matched index-zero catalog.
+const creatorReadFunctions = ['list_my_publication_drafts_v1', 'list_my_publication_schedules_v1'];
+
+export function creatorStudioAdvisorPredecessor(observed) {
+  const proof = creatorCatalogReadbacks.get(observed);
+  if (!proof || observed.index !== 0) rejectCreatorCatalog();
+  const readers = creatorReadFunctions.map(name => {
+    const lint = proof.lints.find(row => row.name === 'authenticated_security_definer_function_executable'
+      && row.metadata.name === name && row.metadata.language === 'plpgsql');
+    if (!lint) rejectCreatorCatalog();
+    return { name, arguments: lint.metadata.arguments, fingerprint: sha256(canonicalJson(stableAdvisorValue(lint))) };
+  });
+  return { catalogSha256: observed.catalogSha256, readers };
+}
+
+function creatorReplacedFindings(authority, lints) {
+  const prior = authority.advisorPredecessor;
+  if (prior?.catalogSha256 !== authority.successorCatalog[0] || !Array.isArray(prior.readers)
+    || prior.readers.length !== creatorReadFunctions.length) rejectCreatorCatalog();
+  return creatorReadFunctions.map((name, i) => {
+    const reader = prior.readers[i];
+    const replacement = lints.find(row => row.name === 'authenticated_security_definer_function_executable'
+      && row.metadata.name === name && row.metadata.language === 'sql' && row.metadata.arguments === reader.arguments);
+    if (!replacement || reader.name !== name) rejectCreatorCatalog();
+    const expected = { ...replacement, metadata: { ...replacement.metadata, language: 'plpgsql' } };
+    if (reader.fingerprint !== sha256(canonicalJson(stableAdvisorValue(expected)))) rejectCreatorCatalog();
+    const finding = authority.securityAdvisor.baselineItems.find(item => item.fingerprint === reader.fingerprint);
+    if (!finding) rejectCreatorCatalog();
+    return finding;
+  });
 }
 
 /** Observe a verified B2 predecessor plus an exact prefix of the reviewed
@@ -8235,13 +8268,15 @@ function creatorRpcCommitment(attestation, catalog) {
 
 export function projectCreatorStudioAdvisorBaseline({ authority, database, policy, advisorBody,
   attestedRpcIdentities, effectiveExceptions, removedFindings }) {
-  const { findings } = requireCreatorStudioClosure({ authority, database, policy });
+  const { findings, lints } = requireCreatorStudioClosure({ authority, database, policy });
   const pre = verifyB2AuthoritySecurityAdvisor(authority.securityAdvisor);
   const items = normalizeSecurityAdvisors(advisorBody).items;
   const existing = new Set(pre.baselineItems.map(item => item.fingerprint));
   const additions = findings.filter(item => !existing.has(item.fingerprint));
-  validateSecurityAdvisorDelta(pre.baselineItems, items, additions.map(item => ({ advisor_fingerprint: item.fingerprint })));
-  const expected = [...pre.baselineItems, ...additions].sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
+  const replaced = creatorReplacedFindings(authority, lints);
+  const retained = item => !replaced.some(row => row.fingerprint === item.fingerprint);
+  validateSecurityAdvisorDelta(pre.baselineItems, items, additions.map(item => ({ advisor_fingerprint: item.fingerprint })), replaced);
+  const expected = [...pre.baselineItems.filter(retained), ...additions].sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
   if (canonicalJson(items) !== canonicalJson(expected)) {
     fail('REMOTE_POSTCHECK_FAILED', 'Creator Studio Advisor findings differ from the reviewed catalog');
   }
@@ -8251,7 +8286,7 @@ export function projectCreatorStudioAdvisorBaseline({ authority, database, polic
     fail('REMOTE_BASELINE_MISMATCH', 'Creator Studio inherited Advisor evidence changed');
   }
   const successor = project(items);
-  const reviewed = [...authority.migrationPrestate.historicalAdvisorItems, ...additions]
+  const reviewed = [...authority.migrationPrestate.historicalAdvisorItems.filter(retained), ...additions]
     .sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
   if (canonicalJson(successor.security_findings) !== canonicalJson(reviewed)) {
     fail('REMOTE_POSTCHECK_FAILED', 'Creator Studio must retain all new Advisor findings');

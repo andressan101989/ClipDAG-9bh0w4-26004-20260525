@@ -79,6 +79,7 @@ import {
   prepareCreatorStudioCatalog,
   captureCreatorStudioCatalog,
   creatorStudioCatalogReceipt,
+  creatorStudioAdvisorPredecessor,
   captureReviewedB2FunctionReadback,
   planReadOnlyMigrations,
   selectRecentCompletedBackup,
@@ -1550,23 +1551,37 @@ export function loadInstalledB2Baseline(options) {
   return genericEdgeDiagnosticScope('HISTORICAL_POLICY', mark => loadInstalledB2BaselineInternal(options, mark));
 }
 
-async function loadInstalledB2BaselineInternal({ policy, repositoryRoot, environment = process.env, fetchImpl = fetch }, mark) {
+async function loadInstalledB2BaselineInternal({ policy, repositoryRoot, environment = process.env, fetchImpl = fetch,
+  reviewedMaterial }, mark) {
   validatePolicy(policy);
   const reject = () => { throw new Error('blocked'); };
   const root = realpathSync(repositoryRoot);
   const policyPath = '.github/nelyon-production-release-policy.json';
-  const currentPolicy = boundedRead(path.join(root, policyPath), 2 * 1024 * 1024);
-  if (canonicalJson(jsonBytes(currentPolicy)) !== canonicalJson(policy)
-    || sha256Hex(currentPolicy) !== environmentText(environment, 'NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u)
-    || policy.baseline.state !== 'verified'
-    || policy.baseline.latest_migration !== '20261108061946_web_control_centers_b2_scheduled_publishing') reject();
   const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', root, ...args],
     { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  // A baseline successor changes the checked-out policy. The predecessor
+  // still has to be the exact Git blob from the already approved material.
+  const currentPolicy = boundedRead(path.join(root, policyPath), 2 * 1024 * 1024);
+  const currentPin = environmentText(environment, 'NELYON_RELEASE_POLICY_SHA256', /^[0-9a-f]{64}$/u);
+  if (sha256Hex(currentPolicy) !== currentPin || policy.baseline.state !== 'verified'
+    || policy.baseline.latest_migration !== '20261108061946_web_control_centers_b2_scheduled_publishing') reject();
+  let predecessor = currentPolicy;
+  if (reviewedMaterial) {
+    readReviewedB2FunctionManifest(reviewedMaterial);
+    const { scope } = reviewedMaterial;
+    if (scope.profile !== CREATOR_STUDIO_PROFILE || scope.baselineSha !== policy.baseline.sha
+      || git('merge-base', scope.reviewedSourceSha, 'HEAD').toString('utf8').trim() !== scope.reviewedSourceSha) reject();
+    predecessor = git('show', scope.reviewedSourceSha + ':' + policyPath);
+    if (sha256Hex(predecessor) !== scope.policySha256) reject();
+  }
+  if (canonicalJson(jsonBytes(predecessor)) !== canonicalJson(policy)) reject();
   let baselinePolicy = policy;
   const history = [];
   const b2Release = candidate => /^nelyon-b2-v2-[0-9a-f]{64}$/u.test(candidate.baseline?.prior_release?.release_id ?? '');
   if (!b2Release(baselinePolicy)) {
-    const commits = git('log', '-n', '100', '--first-parent', '--format=%H', 'HEAD', '--', policyPath)
+    const anchor = reviewedMaterial ? policy.baseline.sha : 'HEAD';
+    if (git('merge-base', anchor, 'HEAD').toString('utf8').trim() !== anchor) reject();
+    const commits = git('log', '-n', '100', '--first-parent', '--format=%H', anchor, '--', policyPath)
       .toString('utf8').trim().split(/\r?\n/u);
     for (const commit of commits) {
       if (!/^[0-9a-f]{40}$/u.test(commit)) reject();
@@ -2861,7 +2876,7 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
 async function observeProtectedB2Closure({ stage, material, policy, policyBytes, runtimePolicy, runtimePolicyBytes,
   runtimeSha, runtimeTreeSha, fetchImpl, token, observer, localFiles, authority, database, inventory,
   binding, terminal, runIds, lastMutationAt, prepareBaseline, baselineDispatchedAt, baselineDispatch, runtimeAnchorSha,
-  postcheckRuntimeAnchorSha, web }) {
+  postcheckRuntimeAnchorSha, web, loadPredecessor }) {
   const { previous, ...identity } = binding;
   const creator = material.scope.profile === CREATOR_STUDIO_PROFILE;
   if (creator && !web) throw new Error('blocked');
@@ -2922,7 +2937,8 @@ async function observeProtectedB2Closure({ stage, material, policy, policyBytes,
   if (canonicalJson(current) !== canonicalJson(recorded)
     || canonicalJson(stableFinance(currentFinance)) !== canonicalJson(stableFinance(historicalFinance))) throw new Error('blocked');
   const proposal = { policy, policyBytes, material, postcheck, postcheckReceiptSha256, snapshot, owner: material.scope.owner,
-    ...(creator ? { expectedCreatorCatalog: database.catalog } : {}),
+    ...(creator ? { expectedCreatorCatalog: database.catalog,
+      ...(stage === 'baseline' ? { installedB2Baseline: await loadPredecessor() } : {}) } : {}),
     ...(runtimeAnchorSha ? { runtimeAnchorSha } : {}),
     ...(postcheckRuntimeAnchorSha ? { postcheckRuntimeAnchorSha } : {}) };
   if (stage === 'baseline') {
@@ -3441,6 +3457,8 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
           ...(correction ? { runtimeAnchorSha: runtimeAnchor } : {}),
           ...(correction?.baselineProviderRepair
             ? { postcheckRuntimeAnchorSha: correction.eighthCorrectedMaterial.scope.reviewedSourceSha } : {}),
+          loadPredecessor: () => loadInstalledB2Baseline({ policy, repositoryRoot: root, environment, fetchImpl,
+            reviewedMaterial: material }),
           prepareBaseline: proposal => { baselineProposal = proposal; } }),
         ...(promote ? { prepareBaselineMerge: async () => {
           const prepareMerge = createB2BaselineMergeExecutor({ fetchImpl, githubToken,
@@ -3498,8 +3516,9 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     const migrationPrestate = await captureB2ReleaseMigrationPrestate({ token, fetchImpl, policy,
       advisorBaselineItems: observation.securityAdvisor.baselineItems,
       ...(creator ? { creatorCatalog: catalog, installedB2Baseline: await loadInstalledB2Baseline({
-        policy, repositoryRoot: root, environment, fetchImpl }) } : {}) });
+        policy, repositoryRoot: root, environment, fetchImpl, reviewedMaterial: material }) } : {}) });
     let webPrestate;
+    let advisorPredecessor;
     if (creator) {
       const progress = await captureCreatorStudioMigrationProgress({ token, fetchImpl, baseline: policy.baseline,
         migrations: catalog.migrations, predecessorSha256: migrationPrestate.ledgerSha256 });
@@ -3507,6 +3526,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
       const observed = await captureCreatorStudioCatalog({ token, fetchImpl, catalog, index: 0,
         expectedSha256: prepared.successorCatalog[0] });
       if (!observed.matches) throw new Error('blocked');
+      advisorPredecessor = creatorStudioAdvisorPredecessor(observed);
       webPrestate = await creatorReaders.captureWebPrestate();
     }
     const freshPlan = await capturePlan();
@@ -3522,7 +3542,7 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     const stableFinance = ['schemaVersion', 'kind', 'projectRef', 'releaseId', 'ledgerSha256', 'phase',
       'baselineFinanceSha256', 'schemaSha256', 'authoritySha256', 'policySha256', 'releaseMovementBdag'];
     if (stableFinance.some(key => finance[key] !== financePrestate[key])) throw new Error('blocked');
-    return { ...prepared, migrationPrestate, financePrestate, ...(webPrestate ? { webPrestate } : {}) };
+    return { ...prepared, migrationPrestate, financePrestate, ...(creator ? { webPrestate, advisorPredecessor } : {}) };
   } });
 }
 
