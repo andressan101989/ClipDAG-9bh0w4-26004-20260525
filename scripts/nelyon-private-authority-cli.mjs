@@ -39,7 +39,7 @@ import {
 } from './nelyon-b2-recovery-provenance.mjs';
 import {
   canonicalJson,
-  CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_VERSIONS, CREATOR_STUDIO_FUNCTION_SCOPE,
+  CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_VERSIONS, CREATOR_STUDIO_MIGRATION_NAMES, CREATOR_STUDIO_FUNCTION_SCOPE,
   b2HistoricalSnapshotBinding,
   writeB2MigrationConnectionDiagnostic,
   sha256Hex,
@@ -81,7 +81,7 @@ import {
   planReadOnlyMigrations,
   selectRecentCompletedBackup,
   projectB2BaselineFunctions,
-  projectProductionBaselineFinance,
+  projectB2ReleaseFinancePoststate,
   captureProductionSnapshot,
   createB2ReleaseEvidenceRenewal,
   readB2EdgeArchive,
@@ -2462,8 +2462,9 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     if (canonicalJson(confirmed.binding) !== canonicalJson(binding)
       || canonicalJson(confirmed.database) !== canonicalJson(database)
       || canonicalJson(confirmed.web) !== canonicalJson(proof.web)) throw new Error('blocked');
+    const baselineFinance = projectB2ReleaseFinancePoststate(finance, CREATOR_STUDIO_MIGRATION_NAMES.at(-1));
     return { binding, expectedCreatorCatalog, ledger, cron, tick, web: proof.web,
-      finance: finance.verification, inventory: proof.inventory, lastMutationAt, runIds };
+      finance: finance.verification, baselineFinance, inventory: proof.inventory, lastMutationAt, runIds };
   }
   return Object.freeze({ captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback, observePostcheck,
     readWeb: web.readWeb, captureWebPrestate: web.captureWebPrestate, preflight: web.preflight });
@@ -2494,6 +2495,9 @@ export async function readCreatorStudioPostcheckInputs(options) {
   const receipts = mutations.map(item => item.providerReceiptSha256);
   if (new Set(receipts).size !== receipts.length) throw new Error('blocked');
   const binding = {
+    releaseId: material.releaseId, materialSha256: material.sha256,
+    approvedSha: material.scope.reviewedSourceSha, approvedTreeSha: material.scope.reviewedSourceTreeSha,
+    manifestSha256: material.scope.manifestSha256, authoritySha256: edge.authoritySha256,
     migrationsSha256: sql.verified.at(-1).expectedPostStateSha256,
     migrationReceiptSha256s: sql.verified.map(item => item.providerReceiptSha256),
     functionReceiptSha256s: functions.map(item => item.providerReceiptSha256),
@@ -2775,8 +2779,7 @@ async function observeProtectedB2Closure({ stage, material, policy, policyBytes,
   const infrastructure = await captureB2ReleaseClosureInfrastructure({ ...provider, database, authority, policy });
   const names = [...policy.supabase.managed_functions, 'process-scheduled-publications'];
   const functions = projectB2BaselineFunctions(inventory, names, policy.baseline.blocked_resources);
-  const finance = { ...projectProductionBaselineFinance(financeEvidence.finance, infrastructure.migrations.latest),
-    premium_transaction_count: financeEvidence.finance.premium_transaction_count };
+  const finance = projectB2ReleaseFinancePoststate(financeEvidence, infrastructure.migrations.latest);
   const poststate = { ...infrastructure, ...functions, finance };
   const planSha = stage === 'final-plan' ? runtimeSha : approvedSha;
   const migrationPlan = planReadOnlyMigrations({

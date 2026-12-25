@@ -902,7 +902,8 @@ test('Creator Studio fixes its profile at consent and rejects legacy, skipped or
 
 test('Creator Studio resumes SQL and Edge receipts exactly once and activates only after all live readbacks', async () => {
   const fixture = await creatorFixture();
-  const { migrations, functions } = fixture.material.manifest;
+  const { material } = fixture;
+  const { migrations, functions } = material.manifest;
   const { ledger, cronSha256, successorCatalog, functionPrestate } = fixture;
   const rows = clone(functionPrestate.items);
   const launches = [];
@@ -1092,6 +1093,13 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
   await assert.rejects(readCreatorStudioPostcheckInputs({ ...webOptions(), verifyPrerequisites: async () => undefined }));
   const proof = await readPostcheck();
   assert.deepEqual(proof.web, { worker: web.worker, route: web.route, versionId, artifactSha256: web.artifactSha256 });
+  assert.equal(proof.binding.authoritySha256, progress.checkpoints.find(entry => entry.stage === 'authority').expectedPostStateSha256);
+  assert.equal(proof.binding.authoritySha256, proof.authoritySha256);
+  assert.equal(proof.binding.releaseId, material.releaseId);
+  assert.equal(proof.binding.materialSha256, material.sha256);
+  assert.equal(proof.binding.manifestSha256, material.scope.manifestSha256);
+  assert.equal(proof.binding.approvedSha, material.scope.reviewedSourceSha);
+  assert.equal(proof.binding.approvedTreeSha, material.scope.reviewedSourceTreeSha);
   assert.deepEqual(proof.binding.migrationReceiptSha256s, sqlStages.map(stage =>
     progress.checkpoints.find(entry => entry.stage === stage).providerReceiptSha256));
   assert.deepEqual(proof.binding.functionReceiptSha256s, edgeStages.map(stage =>

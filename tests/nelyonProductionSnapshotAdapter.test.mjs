@@ -3687,6 +3687,14 @@ test('V2 Finance integral postcheck classifies legitimate concurrent transfer an
   assert.deepEqual(result.verification.countGrowth,{transactions:1,ledger_entries:2});
   assert.equal(result.verification.concurrentActivity,true);
   assert.deepEqual(result.finance,finance);
+  const baseline = adapter.projectB2ReleaseFinancePoststate(result, input.policy.baseline.latest_migration);
+  assert.equal(baseline.schema_sha256, finance.schema_sha256);
+  assert.deepEqual(baseline.reconciliation, finance.reconciliation);
+  assert.equal(baseline.premium_transaction_count, finance.premium_transaction_count);
+  assert.doesNotMatch(JSON.stringify(baseline), /90000000|11111111|5\.00000000/u);
+  const changedSnapshot = structuredClone(result);
+  changedSnapshot.finance.schema_sha256 = '0'.repeat(64);
+  assert.throws(() => adapter.projectB2ReleaseFinancePoststate(changedSnapshot, input.policy.baseline.latest_migration));
   assert.doesNotMatch(JSON.stringify(result.verification),/90000000|11111111|5\.00000000/u);
   const changed=structuredClone(predecessor);
   changed.privateEvidence.finance.ledger_accounts.items[0].account_type='platform';

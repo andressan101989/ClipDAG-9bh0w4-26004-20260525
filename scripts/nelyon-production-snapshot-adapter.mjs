@@ -5969,6 +5969,16 @@ function activeManagedScopeTransition({ policy, manifest }) {
   return F2_MANAGED_SCOPE_TRANSITION;
 }
 
+// Project only the verified snapshot. Transaction details remain private.
+export function projectB2ReleaseFinancePoststate({ finance, verification }, latestMigration) {
+  if (verification?.integrity !== 'PASS' || verification.financeSha256 !== sha256(canonicalJson(finance))
+    || !HASH_PATTERN.test(finance.schema_sha256) || RECONCILIATION_KEYS.some(key => finance.reconciliation?.[key] !== 0)) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'The baseline must use the verified, reconciled Finance snapshot');
+  }
+  return { ...projectProductionBaselineFinance(finance, latestMigration),
+    premium_transaction_count: finance.premium_transaction_count };
+}
+
 export function projectProductionBaselineFinance(finance, latestMigration) {
   const f4GeneralBaseline = latestMigration
     >= '20261026030000_creator_premium_f4_general_bdag_activation';
