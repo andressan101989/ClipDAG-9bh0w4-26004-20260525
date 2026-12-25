@@ -1,6 +1,7 @@
 import {execFileSync} from 'node:child_process';
 import {Buffer} from 'node:buffer';
 import {devNull} from 'node:os';
+import {types} from 'node:util';
 import {createHash,randomUUID,X509Certificate} from 'node:crypto';
 import {lstatSync,readFileSync,writeFileSync,readdirSync,mkdirSync,mkdtempSync,realpathSync,readlinkSync,openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {join,dirname,isAbsolute,resolve} from 'node:path';
@@ -124,28 +125,71 @@ export function verifyHermeticMigrationManifest(workspace,manifest) {
 }
 
 
+const PROJECTION_SIZE=6;
+
+function requireProjectionFields(value,keys) {
+  if (!value || types.isProxy(value) || Object.getPrototypeOf(value)!==Object.prototype
+    || Reflect.ownKeys(value).length!==keys.length) fail();
+  for (const key of keys) {
+    const descriptor=Object.getOwnPropertyDescriptor(value,key);
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor,'value')) fail();
+  }
+}
+
+// Validate every Git entry, including excluded bytes, before selecting a prefix.
+// Only the reviewed six-migration suffix can be shortened, never its history.
+function projectMigrationFiles(files,projection) {
+  if (projection===undefined) return files;
+  requireProjectionFields(projection,['migrations','targetVersion']);
+  const {migrations,targetVersion}=projection;
+  if (types.isProxy(migrations) || !Array.isArray(migrations) || Object.getPrototypeOf(migrations)!==Array.prototype
+    || migrations.length!==PROJECTION_SIZE || Reflect.ownKeys(migrations).length!==PROJECTION_SIZE+1) fail();
+  const inventory=files.filter(file=>file.path!=='supabase/config.toml');
+  const versions=inventory.map(file=>file.path.match(/^supabase\/migrations\/(20[0-9]{12})_/)[1]);
+  if (versions.some((version,index)=>index>0 && version<=versions[index-1])) fail();
+  const offset=inventory.length-migrations.length;
+  if (offset<0) fail();
+  let target=-1;
+  for (let index=0;index<migrations.length;index++) {
+    const row=Object.getOwnPropertyDescriptor(migrations,index)?.value;
+    requireProjectionFields(row,['path','version','sha256']);
+    const file=inventory[offset+index];
+    if (row.path!==file.path || row.version!==versions[offset+index] || row.sha256!==file.sha256) fail();
+    if (row.version===targetVersion) target=index;
+  }
+  if (target<0) fail();
+  const excluded=new Set(inventory.slice(offset+target+1).map(file=>file.path));
+  return files.filter(file=>!excluded.has(file.path));
+}
+
 // Authenticate the COMPLETE config+migration inventory against a concrete local
 // Git commit. No caller-supplied success flag, replacement objects or lazy fetch.
-export function verifyHermeticGitSource(workspace,{repositoryRoot,approvedSha}) {
+export function verifyHermeticGitSource(workspace,{repositoryRoot,approvedSha,projection}) {
  try{
   verifyHermeticMigrationWorkspace(workspace);
   if(!isAbsolute(repositoryRoot)||typeof approvedSha!=='string'||!/^[a-f0-9]{40}$/.test(approvedSha))fail();
   const environment={GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:process.platform==='win32'?'NUL':devNull,GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'};
   for(const key of ['PATH','Path','SystemRoot','SYSTEMROOT'])if(typeof process.env[key]==='string')environment[key]=process.env[key];
   const git=args=>execFileSync('git',['--no-replace-objects','--literal-pathspecs','-c','core.fsmonitor=false',...args],{
-    cwd:repositoryRoot,env:environment,shell:false,windowsHide:true,encoding:'utf8',timeout:15000,maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe']});
-  if(git(['rev-parse','--verify',`${approvedSha}^{commit}`]).trim()!==approvedSha)fail();
-  const entries=git(['ls-tree','-r','-z','--full-tree',approvedSha,'--','supabase/config.toml','supabase/migrations']).split('\0').filter(Boolean);
+    cwd:repositoryRoot,env:environment,shell:false,windowsHide:true,timeout:15000,maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe']});
+  if(git(['rev-parse','--verify',`${approvedSha}^{commit}`]).toString('utf8').trim()!==approvedSha)fail();
+  const entries=git(['ls-tree','-r','-z','--full-tree',approvedSha,'--','supabase/config.toml','supabase/migrations']).toString('utf8').split('\0').filter(Boolean);
   const expected=states.get(workspace).expected;const sourceFiles=new Map();
+  const wanted=[...expected.keys()].filter(path=>path.startsWith('supabase/'));
+  if(entries.length<wanted.length || entries.length-wanted.length>=PROJECTION_SIZE)fail();
   for(const entry of entries){
     const match=entry.match(/^(100644|100755) blob ([a-f0-9]{40})\t(.+)$/);
-    if(!match||sourceFiles.has(match[3])||!expected.has(match[3]))fail();
-    const bytes=regularBytes(join(workspace.cwd,match[3]));
+    if(!match||sourceFiles.has(match[3]))fail();
+    const path=match[3];
+    const present=expected.has(path);
+    if(!present && (projection===undefined || path==='supabase/config.toml'))fail();
+    if(path!=='supabase/config.toml' && !/^supabase\/migrations\/20[0-9]{12}_[A-Za-z0-9][A-Za-z0-9_-]*\.sql$/.test(path))fail();
+    const bytes=present ? regularBytes(join(workspace.cwd,path)) : git(['cat-file','blob',match[2]]);
     const oid=createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`)).update(bytes).digest('hex');
-    if(oid!==match[2])fail();sourceFiles.set(match[3],oid);
+    if(oid!==match[2])fail();sourceFiles.set(path,{path,sha256:hash(bytes)});
   }
-  const wanted=[...expected.keys()].filter(path=>path.startsWith('supabase/'));
-  if(sourceFiles.size!==wanted.length||wanted.some(path=>!sourceFiles.has(path)))fail();
+  const projected=projectMigrationFiles([...sourceFiles.values()],projection);
+  if(projected.length!==wanted.length||projected.some(file=>expected.get(file.path)!==file.sha256))fail();
   verifyHermeticMigrationWorkspace(workspace);return true;
  }catch{fail();}
 }
@@ -153,7 +197,7 @@ export function verifyHermeticGitSource(workspace,{repositoryRoot,approvedSha}) 
 
 
 
-export function readApprovedMigrationFiles({repositoryRoot,approvedSha}) {
+export function readApprovedMigrationFiles({repositoryRoot,approvedSha,projection}) {
  try {
   if(!isAbsolute(repositoryRoot)||typeof approvedSha!=='string'||!/^[a-f0-9]{40}$/.test(approvedSha))fail();
   const env={GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:process.platform==='win32'?'NUL':devNull,GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'};
@@ -171,7 +215,7 @@ export function readApprovedMigrationFiles({repositoryRoot,approvedSha}) {
    paths.add(path);files.push({path,bytes,sha256:hash(bytes)});
   }
   if(!paths.has('supabase/config.toml'))fail();checkedConfig(files.find(f=>f.path==='supabase/config.toml').bytes);
-  return files;
+  return projectMigrationFiles(files,projection);
  }catch{fail();}
 }
 

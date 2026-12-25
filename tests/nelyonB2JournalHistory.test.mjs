@@ -4,7 +4,11 @@ import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
 import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
-import { createProtectedB2JournalStore } from '../scripts/nelyon-private-authority-cli.mjs';
+import { createProtectedB2JournalStore, executeB2PersistentPlanCheckpoint, executeB2PersistentGateCheckpoint,
+  executeB2PersistentAuthorityCheckpoint, executeB2PersistentMigrationsCheckpoint,
+  executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint } from '../scripts/nelyon-private-authority-cli.mjs';
+import { canonicalJson, sha256Hex, CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_NAMES,
+  CREATOR_STUDIO_FUNCTION_SCOPE } from '../scripts/nelyon-production-release.mjs';
 import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
 import { createLockedB2JournalTransport } from './fixtures/nelyonB2LockedJournalTransport.mjs';
 
@@ -607,8 +611,7 @@ function materialIdentityInput() {
     runtimeClosureSha256: '7'.repeat(64) };
 }
 
-async function trustedOwnerApproval() {
-  const materialInput = materialIdentityInput();
+async function trustedOwnerApproval(materialInput = materialIdentityInput()) {
   const { releaseId } = issuer.computeB2ReleaseMaterialScope(materialInput);
   const runId = '9020';
   const environment = { name: 'nelyon-release-owner-consent', id: 713 };
@@ -787,4 +790,289 @@ test('locked-store pre-launch failure retires the unstamped migration reservatio
     async () => assert.fail('verified migration must not replay'));
   assert.equal(replay.status, 'VERIFIED');
   assert.equal(mutations, 1);
+});
+
+// This profile shares the locked journal, owner review and renewable evidence
+// with the original B2 release. Only the synthetic provider state is mutable.
+async function creatorFixture() {
+  const profile = CREATOR_STUDIO_PROFILE;
+  const migrations = CREATOR_STUDIO_MIGRATION_NAMES.map(name => ({
+    path: 'supabase/migrations/' + name + '.sql', version: name.slice(0, 14), sha256: sha256Hex(name),
+  }));
+  const functions = CREATOR_STUDIO_FUNCTION_SCOPE.map(({ name, verifyJwt }) => ({
+    name, verify_jwt: verifyJwt, source_sha256: sha256Hex('source:' + name), config_sha256: sha256Hex('config:' + name),
+  }));
+  const manifest = { schemaVersion: 2, profile, migrations, functions,
+    cron: { name: 'process-scheduled-publications-b2', schedule: '* * * * *',
+      command: 'select public.wake_scheduled_publications_b2_v1()' },
+    web: { worker: 'nelyon-web', route: '/creators/studio', sourceSha256: sha256Hex('web-source'),
+      artifactSha256: sha256Hex('web-build') } };
+  const materialInput = { ...materialIdentityInput(), profile, integrationBaseSha: '8'.repeat(40),
+    manifestSha256: sha256Hex(canonicalJson(manifest)) };
+  const material = { ...issuer.computeB2ReleaseMaterialScope(materialInput), manifest };
+  const { releaseId } = material;
+  const { approval } = await trustedOwnerApproval(materialInput);
+  const network = createLockedB2JournalTransport();
+  const control = issuer.createB2ReleaseConsentControl(network.makeStore());
+  await control.record(approval);
+  const bytesByDigest = new Map();
+  const archive = {
+    async getBySha256(sha) {
+      assert.ok(bytesByDigest.has(sha), 'missing checkpoint');
+      return Buffer.from(bytesByDigest.get(sha));
+    },
+    async publishBySha256(sha, bytes) {
+      assert.equal(sha256Hex(bytes), sha);
+      if (bytesByDigest.has(sha)) assert.deepEqual(bytes, bytesByDigest.get(sha));
+      bytesByDigest.set(sha, Buffer.from(bytes));
+    },
+  };
+  const renewal = evidenceRenewal(releaseId);
+  const options = runId => {
+    const execution = { runId, runAttempt: 1 };
+    return { material, approval, archive, renewal, store: network.makeStore(), execution,
+      verifyExecution: async () => ({ ...execution, releaseId }) };
+  };
+  const ledger = index => sha256Hex('ledger:' + index);
+  const cronSha256 = sha256Hex('existing B2 scheduler');
+  const migrationPrestate = { ledgerSha256: ledger(0), cronSha256 };
+  const activeVersion = '22222222-2222-4222-8222-222222222222';
+  const webPrestate = { worker: 'nelyon-web', versionIds: [activeVersion], activeVersion,
+    artifactSha256: sha256Hex('previous-version') };
+  const successorCatalog = Array.from({ length: 7 }, (_, index) => sha256Hex('catalog:' + index));
+  const items = functions.filter(item => item.name !== 'get-published-reel-playback').map(item => ({
+    slug: item.name, status: 'ACTIVE', version: 4, verify_jwt: item.verify_jwt, ezbr_sha256: sha256Hex('prior:' + item.name),
+  }));
+  for (let i = 0; i < 28; i++) {
+    const slug = 'other-' + String(i).padStart(2, '0');
+    items.push({ slug, status: 'ACTIVE', version: 1, verify_jwt: true, ezbr_sha256: sha256Hex(slug) });
+  }
+  items.sort((a, b) => a.slug.localeCompare(b.slug));
+  const functionPrestate = { complete: true, count: items.length, items, sha256: sha256Hex(canonicalJson(items)) };
+  const readiness = options('9500');
+  await executeB2PersistentPlanCheckpoint({ ...readiness, capturePlan: async () => ({
+    source_sha: TEST_SHA, project_ref: materialInput.projectRef, pending_files: migrations.map(item => item.path),
+    pending_versions: migrations.map(item => item.version), remote_migration_inventory_sha256: ledger(0),
+  }) });
+  await executeB2PersistentGateCheckpoint({ ...readiness, inspectGate: async () => ({
+    manifestSha256: materialInput.manifestSha256, policySha256: materialInput.policySha256,
+    baselineSha: materialInput.baselineSha,
+  }) });
+  await executeB2PersistentAuthorityCheckpoint({ ...readiness, prepareAuthority: async () => ({
+    approvedSha: TEST_SHA, publicContractSha256: materialInput.publicContractSha256,
+    migrationPrestate, successorCatalog, functionPrestate, webPrestate,
+  }) });
+  return { material, approval, network, renewal, options, ledger, cronSha256, successorCatalog, functionPrestate, webPrestate,
+    progress: () => control.readReleaseProgress(approval) };
+}
+
+test('Creator Studio fixes its profile at consent and rejects legacy, skipped or premature stages', async () => {
+  const fixture = await creatorFixture();
+  const { approval, material, renewal, network } = fixture;
+  const progress = await fixture.progress();
+  assert.equal(progress.profile, CREATOR_STUDIO_PROFILE);
+  assert.deepEqual(progress.checkpoints.map(item => item.stage), ['plan', 'gate', 'authority']);
+  const current = JSON.parse((await network.makeStore().readHead()).bytes);
+  blocked(current, advance(current, value => { delete value.profile; }));
+  blocked(current, advance(current, value => { value.profile = 'other-profile'; }));
+  const control = issuer.createB2ReleaseConsentControl(network.makeStore(), {
+    verifyEffect: async () => assert.fail('unadmitted stage must not be reconciled'),
+  });
+  const { migrations, functions } = material.manifest;
+  const early = ['migrations', 'migration:' + migrations[1].version, 'migration:' + migrations.at(-1).version,
+    'function:' + functions[0].name, 'web:upload', 'web:promote', 'postcheck'];
+  for (const stage of early) {
+    const input = stageInput(stage, '9501', 'a'.repeat(64));
+    await assert.rejects(control.admit(approval, { ...input, evidence: await renewal.current(input.minimumValidityMs) }));
+  }
+  await assert.rejects(control.executeStage(approval,
+    stageInput('migration:' + migrations[0].version, '9502', 'a'.repeat(64)), renewal,
+    () => assert.fail('generic effect cannot substitute for a provider dispatch')));
+  assert.deepEqual(await fixture.progress(), progress);
+});
+
+test('Creator Studio resumes SQL and Edge receipts exactly once and activates only after all live readbacks', async () => {
+  const fixture = await creatorFixture();
+  const { migrations, functions } = fixture.material.manifest;
+  const { ledger, cronSha256, successorCatalog, functionPrestate } = fixture;
+  const rows = clone(functionPrestate.items);
+  const launches = [];
+  let runId = 9600;
+  let index = 0;
+  let catalogDrift = false;
+  let loseSqlAck = true;
+  let loseFunctionAck = true;
+  const options = () => ({
+    ...fixture.options(String(++runId)),
+    captureProgress: async ({ predecessor, migrations: declared }) => {
+      assert.deepEqual(declared, migrations);
+      assert.deepEqual(predecessor, { ledgerSha256: ledger(0), cronSha256 });
+      return { index, ledgerSha256: ledger(index), cronSha256 };
+    },
+    verifyCatalog: async ({ index: observed, migrations: declared }) => {
+      assert.deepEqual(declared, migrations);
+      assert.equal(observed, index);
+      return catalogDrift ? sha256Hex('divergent catalog') : successorCatalog[index];
+    },
+    verifyPrerequisites: async ({ authority, migrations: checkpoint }) => {
+      assert.deepEqual(authority.functionPrestate, functionPrestate);
+      assert.equal(checkpoint.status, 'VERIFIED');
+      assert.equal(checkpoint.stage, 'migration:' + migrations[4].version);
+      assert.ok(index >= 5);
+    },
+    readRows: async () => clone(rows),
+    readback: async ({ contract, inventoryRow, expectedVersion }) => {
+      assert.equal(inventoryRow.slug, contract.name);
+      assert.equal(inventoryRow.version, expectedVersion);
+      return { name: contract.name, version: expectedVersion, verifyJwt: inventoryRow.verify_jwt,
+        sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256 };
+    },
+    applyMigration: async ({ verifyMutation, dispatchApply, projection }) => {
+      assert.deepEqual(projection, { migrations, targetVersion: migrations[index].version });
+      const validity = { minimumValidityMs: 125_000 };
+      await verifyMutation(validity);
+      await dispatchApply(() => async () => {
+        launches.push('migration:' + projection.targetVersion);
+        index++;
+        if (loseSqlAck) {
+          loseSqlAck = false;
+          throw new Error('lost SQL acknowledgement');
+        }
+      }, validity);
+    },
+    verifyFunction: async contract => assert.deepEqual(contract, functions.find(item => item.name === contract.name)),
+    prepareLaunch: async contract => async () => {
+      launches.push('function:' + contract.name);
+      const previous = rows.find(row => row.slug === contract.name);
+      const next = { slug: contract.name, status: 'ACTIVE', version: (previous?.version ?? 0) + 1,
+        verify_jwt: contract.verify_jwt, ezbr_sha256: sha256Hex('deployed:' + contract.name) };
+      if (previous) Object.assign(previous, next);
+      else rows.push(next);
+      if (loseFunctionAck) {
+        loseFunctionAck = false;
+        throw new Error('lost Edge acknowledgement');
+      }
+      return { exitCode: 0 };
+    },
+  });
+  const migrate = () => executeB2PersistentMigrationsCheckpoint(options());
+  const deploy = () => executeB2PersistentFunctionCheckpoint(options());
+  const verified = async (operation, stage) => {
+    const { checkpoint } = await operation();
+    assert.equal(checkpoint.stage, stage);
+    assert.equal(checkpoint.status, 'VERIFIED');
+    assert.match(checkpoint.providerReceiptSha256, /^[0-9a-f]{64}$/u);
+    return checkpoint;
+  };
+  const sqlStages = migrations.map(item => 'migration:' + item.version);
+  const edgeStages = functions.map(item => 'function:' + item.name);
+  await assert.rejects(deploy);
+  catalogDrift = true;
+  await assert.rejects(migrate);
+  assert.deepEqual(launches, []);
+  catalogDrift = false;
+  await assert.rejects(migrate, /lost SQL acknowledgement/u);
+  const pendingSql = (await fixture.progress()).checkpoints.at(-1);
+  assert.equal(pendingSql.status, 'PENDING');
+  assert.ok(pendingSql.dispatchedAt);
+  catalogDrift = true;
+  await assert.rejects(migrate);
+  await assert.rejects(deploy);
+  assert.deepEqual(launches, sqlStages.slice(0, 1));
+  catalogDrift = false;
+  const recovered = await verified(migrate, sqlStages[0]);
+  assert.equal(recovered.intentId, pendingSql.intentId);
+  assert.equal(recovered.runId, pendingSql.runId);
+  for (const stage of sqlStages.slice(1, -1)) await verified(migrate, stage);
+  await assert.rejects(migrate);
+  assert.deepEqual(launches, sqlStages.slice(0, -1));
+  catalogDrift = true;
+  await assert.rejects(deploy);
+  catalogDrift = false;
+  await assert.rejects(deploy, /lost Edge acknowledgement/u);
+  const pendingEdge = (await fixture.progress()).checkpoints.at(-1);
+  assert.ok(pendingEdge.dispatchedAt);
+  await assert.rejects(migrate);
+  const first = await verified(deploy, edgeStages[0]);
+  assert.equal(first.intentId, pendingEdge.intentId);
+  for (const stage of edgeStages.slice(1)) await verified(deploy, stage);
+  assert.equal((await deploy()).complete, true);
+  const beforeActivation = [...sqlStages.slice(0, -1), ...edgeStages];
+  assert.deepEqual(launches, beforeActivation);
+  const target = rows.find(row => row.slug === functions[0].name);
+  const packageDigest = target.ezbr_sha256;
+  target.ezbr_sha256 = sha256Hex('divergent Edge package');
+  await assert.rejects(migrate);
+  target.ezbr_sha256 = packageDigest;
+  catalogDrift = true;
+  await assert.rejects(migrate);
+  catalogDrift = false;
+  assert.deepEqual(launches, beforeActivation);
+  loseSqlAck = true;
+  await assert.rejects(migrate, /lost SQL acknowledgement/u);
+  target.ezbr_sha256 = sha256Hex('changed after activation');
+  await assert.rejects(migrate);
+  assert.equal((await fixture.progress()).checkpoints.at(-1).status, 'PENDING');
+  target.ezbr_sha256 = packageDigest;
+  const activation = await verified(migrate, sqlStages.at(-1));
+  assert.equal(activation.stage, 'migration:' + migrations.at(-1).version);
+  assert.equal((await deploy()).complete, true);
+  await assert.rejects(migrate);
+  assert.deepEqual(launches, [...beforeActivation, sqlStages.at(-1)]);
+  const { webPrestate: before } = fixture;
+  const { web } = fixture.material.manifest;
+  const versionId = '33333333-3333-4333-8333-333333333333';
+  let uploaded = false;
+  let active = before.activeVersion;
+  let liveSha = before.artifactSha256;
+  let uploadedSha = web.artifactSha256;
+  let localSha = web.artifactSha256;
+  const publish = () => executeB2PersistentWebCheckpoint({ ...options(),
+    verifyArtifact: async ({ expectedSha256 }) => {
+      assert.equal(expectedSha256, web.artifactSha256);
+      return { sha256: localSha, fileCount: 57, approvedSha: TEST_SHA, sourceSha256: web.sourceSha256 };
+    },
+    readWeb: async ({ worker, versionTag }) => {
+      assert.equal(worker, web.worker);
+      const version = { id: versionId, annotations: { tag: versionTag, message: 'b:' + web.artifactSha256 } };
+      return { worker, versions: [{ id: before.activeVersion }, ...(uploaded ? [version] : [])],
+        versionView: uploaded ? version : null, deployment: { versions: [{ version_id: active, percentage: 100 }] },
+        uploadedArtifactSha256: uploadedSha, activeArtifactSha256: liveSha };
+    },
+    prepareUpload: async ({ previousVersion, artifactSha256 }) => async () => {
+      assert.equal(previousVersion, before.activeVersion);
+      assert.equal(artifactSha256, web.artifactSha256);
+      launches.push('web:upload');
+      uploaded = true;
+      throw new Error('lost upload acknowledgement');
+    },
+    preparePromotion: async request => async () => {
+      assert.equal(request.versionId, versionId);
+      launches.push('web:promote');
+      active = versionId;
+      liveSha = web.artifactSha256;
+      throw new Error('lost promotion acknowledgement');
+    },
+  });
+  localSha = sha256Hex('wrong build');
+  await assert.rejects(publish);
+  assert.equal(uploaded, false);
+  localSha = web.artifactSha256;
+  await assert.rejects(publish, /lost upload acknowledgement/u);
+  uploadedSha = sha256Hex('wrong version');
+  await assert.rejects(publish);
+  uploadedSha = web.artifactSha256;
+  await verified(publish, 'web:upload');
+  await assert.rejects(publish, /lost promotion acknowledgement/u);
+  liveSha = sha256Hex('wrong served bytes');
+  await assert.rejects(publish);
+  liveSha = web.artifactSha256;
+  await verified(publish, 'web:promote');
+  await verified(publish, 'web:promote');
+  assert.deepEqual(launches, [...beforeActivation, sqlStages.at(-1), 'web:upload', 'web:promote']);
+  const progress = await fixture.progress();
+  assert.deepEqual(progress.checkpoints.map(entry => entry.stage), ['plan', 'gate', 'authority', ...launches]);
+  assert.ok(progress.checkpoints.every(entry => entry.status === 'VERIFIED'));
+  assert.equal(progress.status, 'OPEN');
+  assert.equal(progress.approvalReference.runId, '9020');
 });

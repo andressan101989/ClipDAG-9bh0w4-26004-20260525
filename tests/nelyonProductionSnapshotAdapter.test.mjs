@@ -3389,6 +3389,98 @@ test('protected B2 plan rejects drift in earlier migration names with the same c
   await assert.rejects(capture([...rows, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
 });
 
+function creatorMigrationFixture(adapter) {
+  const names = [
+    '20261108105027_web_control_centers_c1_reel_private_drafts',
+    '20261108123459_web_control_centers_c2_reel_scheduling_adapter',
+    '20261221194946_web_control_centers_signed_reel_publication_candidate',
+    '20261221195114_web_control_centers_signed_reel_content_analysis',
+    '20261221195604_web_control_centers_creator_read_compatibility',
+    '20261225053554_web_control_centers_signed_reel_activation',
+  ];
+  const migrations = names.map(name => ({
+    path: 'supabase/migrations/' + name + '.sql', version: name.slice(0, 14), sha256: sha256(name),
+  }));
+  const pending = names.map(name => ({ version: name.slice(0, 14), name: name.slice(15) }));
+  const earlier = Array.from({ length: 367 }, (_, index) => ({
+    version: '2026' + String(index).padStart(10, '0'), name: 'historical_' + index,
+  }));
+  const previous = [...earlier, { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' }];
+  const baseline = { migration_count: previous.length, latest_migration: '20261108061946_web_control_centers_b2_scheduled_publishing',
+    evidence_digests: { migrations: sha256(canonicalJson(previous.map(row => row.version + '_' + row.name))) } };
+  const contract = adapter.B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job;
+  const job = { jobid: '57', jobname: contract.jobname, schedule: contract.schedule,
+    database: contract.database, username: contract.username, active: true, nodename: 'localhost', nodeport: 5432,
+    command_sha256: adapter.cronCommandSha256(contract.command),
+    legacy_normalized_command_sha256: contract.normalized_command_sha256 };
+  const cron = { ...cronSnapshot(), count: 1, items: [job] };
+  const predecessorSha256 = sha256(canonicalJson(previous));
+  const capture = ({ rows = previous, jobs = cron.items, confirmed = rows, ...overrides } = {}) => {
+    let reads = 0;
+    return adapter.captureCreatorStudioMigrationProgress({
+      token: 'fixture-secret', baseline, migrations, predecessorSha256, ...overrides,
+      fetchImpl: async (url, init) => {
+        assert.equal(url.origin, 'https://api.supabase.com');
+        assert.equal(init.redirect, 'error');
+        if (init.method === 'GET') {
+          assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/migrations');
+          return jsonResponse(reads++ === 0 ? rows : confirmed);
+        }
+        assert.equal(init.method, 'POST');
+        assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+        assert.deepEqual(JSON.parse(init.body), { query: adapter.CRON_SNAPSHOT_SQL });
+        return jsonResponse([{ snapshot: { ...cron, count: jobs.length, items: jobs } }], 201);
+      },
+    });
+  };
+  return { capture, previous, pending, migrations, baseline, job, cron };
+}
+
+test('Creator Studio migration progress accepts every exact prefix and binds the ledger and installed cron', async () => {
+  const adapter = await loadAdapter();
+  const { capture, previous, pending, cron } = creatorMigrationFixture(adapter);
+  for (let index = 0; index <= pending.length; index++) {
+    const rows = [...previous, ...pending.slice(0, index)];
+    assert.deepEqual(await capture({ rows }), {
+      index, ledgerSha256: sha256(canonicalJson(rows)), cronSha256: sha256(canonicalJson(cron)),
+    });
+  }
+  const unrelated = { ...cron.items[0], jobid: '58', jobname: 'other', command_sha256: sha256('other'),
+    legacy_normalized_command_sha256: sha256('other') };
+  const changed = await capture({ jobs: [...cron.items, unrelated] });
+  assert.notEqual(changed.cronSha256, sha256(canonicalJson(cron)));
+});
+
+test('Creator Studio migration progress rejects predecessor drift, gaps, unknown rows and concurrent changes', async () => {
+  const { capture, previous, pending, migrations, baseline } = creatorMigrationFixture(await loadAdapter());
+  const divergent = [{ ...previous[0], name: 'changed' }, ...previous.slice(1)];
+  for (const input of [
+    { predecessorSha256: 'f'.repeat(64) },
+    { rows: divergent, predecessorSha256: sha256(canonicalJson(divergent)) },
+    { baseline: { ...baseline, latest_migration: '20261108061946_other' } },
+    { rows: [...previous, pending[1]] },
+    { rows: [...previous, { ...pending[0], name: 'changed' }] },
+    { rows: [...previous, { ...pending[0], version: '20261108105028' }] },
+    { rows: [...previous, pending[0], pending[0]] },
+    { rows: [...previous, ...pending, { version: '20261225053555', name: 'unknown' }] },
+    { confirmed: [...previous, pending[0]] },
+    { migrations: migrations.slice(1) },
+    { migrations: [...migrations].reverse() },
+    { migrations: [{ ...migrations[0], path: migrations[0].path.replace('drafts', 'other') }, ...migrations.slice(1)] },
+    { migrations: [{ ...migrations[0], sha256: 'invalid' }, ...migrations.slice(1)] },
+  ]) await assert.rejects(capture(input), { code: 'INVALID_REMOTE_INVENTORY' });
+});
+
+test('Creator Studio migration progress requires one exact active B2 cron with no duplicate wake command', async () => {
+  const { capture, job } = creatorMigrationFixture(await loadAdapter());
+  const cases = [[], [job, { ...job, jobid: '58' }], [job, { ...job, jobid: '58', jobname: 'duplicate' }]];
+  for (const change of [{ active: false }, { username: 'unexpected' }, { schedule: '*/2 * * * *' },
+    { database: 'wrong' }, { command_sha256: sha256('other') }, { legacy_normalized_command_sha256: sha256('other') }]) {
+    cases.push([{ ...job, ...change }]);
+  }
+  for (const jobs of cases) await assert.rejects(capture({ jobs }), { code: 'REMOTE_POSTCHECK_FAILED' });
+});
+
 function b2FinanceInputFixture(adapter) {
   const controlled = structuredClone(installedPolicy);
   const functions = new Map(controlled.finance_authority.f3_foundation.functions.map(row => [row.identity, row]));

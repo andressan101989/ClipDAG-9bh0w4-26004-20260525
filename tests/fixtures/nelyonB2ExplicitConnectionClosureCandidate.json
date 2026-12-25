@@ -29,7 +29,7 @@
       },
       {
         "path": "scripts/nelyon-b2-explicit-connection.mjs",
-        "sha256": "900ab45fd9ff64d66fa952860fb432d1ba92bee154a753ac4c2872c2f14ba75c"
+        "sha256": "587a1bf9be59de3d5afb89641e106baad71dffecbe7b9354d538825f512a251a"
       },
       {
         "path": "scripts/nelyon-b2-function-deployment-proof.mjs",
@@ -37,7 +37,7 @@
       },
       {
         "path": "scripts/nelyon-b2-hermetic-workspace.mjs",
-        "sha256": "f969563db62ef4acf29d08c88a539d4fb243da464044f716f16eec42d95e7808"
+        "sha256": "bd7a59f74f068d4311a829bed602a6aeb73f9c364de732b76db95ce2189098f5"
       },
       {
         "path": "scripts/nelyon-b2-recovery-provenance.mjs",
@@ -49,11 +49,11 @@
       },
       {
         "path": "scripts/nelyon-private-authority-cli.mjs",
-        "sha256": "81b75506b2ac39bdbb04cdfa39a9c4951edf205ac450dd75236ec059f2d496c9"
+        "sha256": "ac33cb5846429cd3690a5c45e6a7104d3751b2b2474eb52e5e82ba9820c67992"
       },
       {
         "path": "scripts/nelyon-private-authority-issuer.mjs",
-        "sha256": "780861eda67df8626f049c3d5a9a064d8a3e88f00e181992b354e3a7d61cbe10"
+        "sha256": "5e84c7e7e22417c2361a56b9f6f4c7e86b0c6d3e8b00b80c56b8f38d49f1b21e"
       },
       {
         "path": "scripts/nelyon-private-authority-provider.mjs",
@@ -73,11 +73,11 @@
       },
       {
         "path": "scripts/nelyon-production-release.mjs",
-        "sha256": "81b70e71b8706d6400df750fd2f2fd9b894e4c3864c21ef0d39e328c21b73806"
+        "sha256": "ed3a30944ab7e175a041df6e5911bfca06642675f90fd86e82fc16b3d1a3f095"
       },
       {
         "path": "scripts/nelyon-production-snapshot-adapter.mjs",
-        "sha256": "324392d7b481093843f6672df492bf35d5061d407923e92f7ea50368482d39ee"
+        "sha256": "b15847676032d5017c9b6d5df268756c74f30632901549ed97ef971d8d531deb"
       },
       {
         "path": "scripts/nelyon-release-authority-context.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "29778b1b5719fdb11c0b81fb2dd334c35c67a800403581bad52d4b0d3f3fb564"
+    "closure_sha256": "0af511b03879d13710969001d4473a91c2f4bf34949f652f69b0f45045557e03"
   },
   "proposed_members": [
     {
@@ -121,7 +121,7 @@
     },
     {
       "path": "scripts/nelyon-b2-explicit-connection.mjs",
-      "sha256": "900ab45fd9ff64d66fa952860fb432d1ba92bee154a753ac4c2872c2f14ba75c"
+      "sha256": "587a1bf9be59de3d5afb89641e106baad71dffecbe7b9354d538825f512a251a"
     },
     {
       "path": "scripts/nelyon-b2-recovery-provenance.mjs",
@@ -129,11 +129,11 @@
     },
     {
       "path": "scripts/nelyon-private-authority-cli.mjs",
-      "sha256": "81b75506b2ac39bdbb04cdfa39a9c4951edf205ac450dd75236ec059f2d496c9"
+      "sha256": "ac33cb5846429cd3690a5c45e6a7104d3751b2b2474eb52e5e82ba9820c67992"
     },
     {
       "path": "scripts/nelyon-production-release.mjs",
-      "sha256": "81b70e71b8706d6400df750fd2f2fd9b894e4c3864c21ef0d39e328c21b73806"
+      "sha256": "ed3a30944ab7e175a041df6e5911bfca06642675f90fd86e82fc16b3d1a3f095"
     }
   ]
 }

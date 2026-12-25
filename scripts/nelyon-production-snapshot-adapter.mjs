@@ -24,7 +24,8 @@ import { Readable } from 'node:stream';
 // Deliberate function-only ESM edge: source provenance is minted solely by the
 // compiler's artifact verifier. Neither module invokes this edge at import time.
 import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2RecoveryPreflight,
-  verifyFinancePostcheckFromRaw } from './nelyon-production-release.mjs';
+  verifyFinancePostcheckFromRaw, CREATOR_STUDIO_MIGRATION_NAMES,
+  CREATOR_STUDIO_MIGRATION_VERSIONS } from './nelyon-production-release.mjs';
 
 // Only this module can mint a diagnostic. Readers never inspect thrown values.
 const snapshotErrors = new WeakSet();
@@ -7658,6 +7659,45 @@ async function readB2ReleaseCron({ token, fetchImpl }) {
   const result = await fixedRequest({ fetchImpl, token, path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
     method: 'POST', body: { query: CRON_SNAPSHOT_SQL }, expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 cron state' });
   return singleSnapshot(result.body, validateCronSnapshot, 'B2 cron state');
+}
+
+/** Observe a verified B2 predecessor plus an exact prefix of the reviewed
+ * Creator Studio migrations. The caller binds the complete cron digest across
+ * checkpoints. A provider ledger identifies rows, not the executed SQL bytes. */
+export async function captureCreatorStudioMigrationProgress({ token, fetchImpl, baseline, migrations, predecessorSha256 }) {
+  const rejectLedger = () => fail('INVALID_REMOTE_INVENTORY', 'Creator Studio migration history differs from the reviewed scope');
+  if (baseline?.latest_migration !== B2_INSTALLED_MIGRATION
+    || !Number.isSafeInteger(baseline.migration_count) || baseline.migration_count < 1
+    || typeof predecessorSha256 !== 'string' || !HASH_PATTERN.test(predecessorSha256)
+    || !Array.isArray(migrations) || migrations.length !== CREATOR_STUDIO_MIGRATION_VERSIONS.length) rejectLedger();
+  for (const [index, version] of CREATOR_STUDIO_MIGRATION_VERSIONS.entries()) {
+    const migration = migrations[index];
+    exactKeys(migration, ['path', 'version', 'sha256'], 'INVALID_REMOTE_INVENTORY');
+    if (migration.version !== version || migration.path !== 'supabase/migrations/' + CREATOR_STUDIO_MIGRATION_NAMES[index] + '.sql'
+      || typeof migration.sha256 !== 'string' || !HASH_PATTERN.test(migration.sha256)) rejectLedger();
+  }
+  const ledger = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  const prefix = ledger.items.slice(0, baseline.migration_count);
+  const index = ledger.count - baseline.migration_count;
+  if (index < 0 || index > migrations.length
+    || !isB2MigrationBaseline({ count: prefix.length, latest: prefix.at(-1), items: prefix }, baseline)
+    || sha256(canonicalJson(prefix)) !== predecessorSha256
+    || ledger.items.slice(baseline.migration_count).some((row, i) => baselineMigrationName(row) !== CREATOR_STUDIO_MIGRATION_NAMES[i])) {
+    rejectLedger();
+  }
+  const cron = await readB2ReleaseCron({ token, fetchImpl });
+  const transition = B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION;
+  const job = transition.cron_job;
+  const otherJobs = cron.items.filter(row => row.jobname !== job.jobname);
+  if (otherJobs.some(row => row.command_sha256 === cronCommandSha256(job.command)
+    || row.legacy_normalized_command_sha256 === job.normalized_command_sha256)) {
+    fail('REMOTE_POSTCHECK_FAILED', 'Duplicate B2 cron wake command');
+  }
+  // Reuse the existing B2 job contract to validate the already installed row.
+  verifyCronSnapshotTransition({ ...cron, count: otherJobs.length, items: otherJobs }, cron, transition);
+  const confirmed = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  if (confirmed.sha256 !== ledger.sha256) rejectLedger();
+  return Object.freeze({ index, ledgerSha256: ledger.sha256, cronSha256: sha256(canonicalJson(cron)) });
 }
 
 function verifyB2ReleaseCronBaseline(cron, baseline, advisorBaselineItems) {

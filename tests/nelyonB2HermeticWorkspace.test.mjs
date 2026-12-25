@@ -133,6 +133,95 @@ test('approved Git reader returns committed bytes not dirty working tree and rej
  }finally{rmSync(root,{recursive:true,force:true});}
 });
 
+function makeProjectionFixture(t) {
+ const {root,input}=make();
+ t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const versions=['20261108105027','20261108123459','20261221194946','20261221195114','20261221195604','20261225053554'];
+ const suffix=versions.map((version,index)=>{
+  const name=index===5?'signed_reel_activation':'predecessor_'+index;
+  const bytes=Buffer.from('select '+index+';\n');
+  return {path:'supabase/migrations/'+version+'_'+name+'.sql',bytes,sha256:hash(bytes)};
+ });
+ input.files.push(...suffix);
+ mkdirSync(join(root,'supabase','migrations'),{recursive:true});
+ for(const item of input.files)writeFileSync(join(root,item.path),item.bytes);
+ const git=args=>execFileSync('git',['-c','core.autocrlf=false','-c','core.hooksPath=/dev/null',
+  '-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],
+  {cwd:root,encoding:'utf8',windowsHide:true});
+ git(['init','--quiet']);
+ git(['add','supabase']);
+ git(['commit','--quiet','-m','synthetic projection fixture']);
+ const approvedSha=git(['rev-parse','HEAD']).trim();
+ const migrations=suffix.map(({path,sha256},index)=>({path,version:versions[index],sha256}));
+ return {input,source:{repositoryRoot:root,approvedSha},migrations,git};
+}
+
+test('projection verifies the complete Git suffix and selects precisely each approved prefix',async t=>{
+ const {readApprovedMigrationFiles,verifyHermeticGitSource}=await import('../scripts/nelyon-b2-hermetic-workspace.mjs');
+ const {input,source,migrations}=makeProjectionFixture(t);
+ for(const [index,{version:targetVersion}] of migrations.entries()){
+  const projection=Object.freeze({migrations:Object.freeze(migrations.map(Object.freeze)),targetVersion});
+  const files=readApprovedMigrationFiles({...source,projection});
+  assert.deepEqual(files,input.files.slice(0,index+3));
+  const workspace=createHermeticMigrationWorkspace({...input,files});
+  assert.equal(verifyHermeticGitSource(workspace,{...source,projection}),true);
+  if(index<5){
+   assert.throws(()=>verifyHermeticGitSource(workspace,source),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+   assert.throws(()=>verifyHermeticGitSource(workspace,{...source,projection:{
+    ...projection,targetVersion:migrations[index+1].version,
+   }}),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+  }
+ }
+ assert.deepEqual(readApprovedMigrationFiles(source),input.files);
+ const full=createHermeticMigrationWorkspace(input);
+ assert.equal(verifyHermeticGitSource(full,source),true);
+});
+
+test('projection rejects a partial, reordered, forged or ambiguous suffix even when the bad entry is excluded',async t=>{
+ const {readApprovedMigrationFiles,verifyHermeticGitSource}=await import('../scripts/nelyon-b2-hermetic-workspace.mjs');
+ const {input,source,migrations}=makeProjectionFixture(t);
+ const projection={migrations,targetVersion:migrations[0].version};
+ const workspace=createHermeticMigrationWorkspace({...input,files:input.files.slice(0,3)});
+ const invalid=[
+  null, new Proxy(projection,{}), {...projection,migrations:new Array(6)},
+  {...projection,get targetVersion(){return migrations[0].version;}},
+  {...projection,extra:true},{...projection,targetVersion:'20260102000000'},
+  {...projection,migrations:migrations.slice(0,-1)},
+  {...projection,migrations:[...migrations,migrations.at(-1)]},
+  {...projection,migrations:[...migrations].reverse()},
+  {...projection,migrations:[...migrations.slice(0,-1),migrations[0]]},
+  {...projection,migrations:[...migrations.slice(0,-1),{...migrations.at(-1),sha256:'0'.repeat(64)}]},
+  {...projection,migrations:[...migrations.slice(0,-1),{...migrations.at(-1),path:migrations[0].path}]},
+  {...projection,migrations:[...migrations.slice(0,-1),{...migrations.at(-1),version:migrations[0].version}]},
+  {...projection,migrations:[...migrations.slice(0,-1),{...migrations.at(-1),extra:true}]},
+ ];
+ for(const invalidProjection of invalid){
+  const options={...source,projection:invalidProjection};
+  assert.throws(()=>readApprovedMigrationFiles(options),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+  assert.throws(()=>verifyHermeticGitSource(workspace,options),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+ }
+});
+
+test('projection forbids premature activation, missing historical bytes and an undeclared Git tail',async t=>{
+ const {readApprovedMigrationFiles,verifyHermeticGitSource}=await import('../scripts/nelyon-b2-hermetic-workspace.mjs');
+ const {input,source,migrations,git}=makeProjectionFixture(t);
+ const projection={migrations,targetVersion:migrations[4].version};
+ const options={...source,projection};
+ const prefix=input.files.slice(0,-1);
+ for(const files of [input.files,[...prefix.slice(0,-1),input.files.at(-1)],prefix.filter((_,i)=>i!==1)]){
+  const workspace=createHermeticMigrationWorkspace({...input,files});
+  assert.throws(()=>verifyHermeticGitSource(workspace,options),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+ }
+ const workspace=createHermeticMigrationWorkspace({...input,files:prefix});
+ writeFileSync(join(source.repositoryRoot,'supabase/migrations/20261226000000_unapproved.sql'),'select 7;\n');
+ git(['add','supabase']);
+ git(['commit','--quiet','-m','synthetic trailing migration']);
+ const other={...options,approvedSha:git(['rev-parse','HEAD']).trim()};
+ assert.throws(()=>readApprovedMigrationFiles(other),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+ assert.throws(()=>verifyHermeticGitSource(workspace,other),{message:'B2_HERMETIC_WORKSPACE_INVALID'});
+ assert.equal(verifyHermeticGitSource(workspace,options),true);
+});
+
 test('workspace seeds only private disabled CLI telemetry metadata and accepts bounded timestamp refresh',()=>{
  const {root,input}=make();try{const w=createHermeticMigrationWorkspace(input);const p=join(w.homePath,'.supabase','telemetry.json');
  const initial=JSON.parse(readFileSync(p,'utf8'));assert.equal(initial.enabled,false);assert.equal(initial.schema_version,1);

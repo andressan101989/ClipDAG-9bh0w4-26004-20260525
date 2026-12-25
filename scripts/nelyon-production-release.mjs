@@ -5051,6 +5051,158 @@ function verifyInstalledB2RuntimeClosure({ cwd, policy, request, manifest, evide
   b2AssertCompilerClosure(manifest.compiler, committed);
 }
 
+export const CREATOR_STUDIO_PROFILE = 'creator-studio-v1';
+export const CREATOR_STUDIO_MIGRATION_NAMES = Object.freeze([
+  '20261108105027_web_control_centers_c1_reel_private_drafts',
+  '20261108123459_web_control_centers_c2_reel_scheduling_adapter',
+  '20261221194946_web_control_centers_signed_reel_publication_candidate',
+  '20261221195114_web_control_centers_signed_reel_content_analysis',
+  '20261221195604_web_control_centers_creator_read_compatibility',
+  '20261225053554_web_control_centers_signed_reel_activation',
+]);
+export const CREATOR_STUDIO_MIGRATION_VERSIONS = Object.freeze(CREATOR_STUDIO_MIGRATION_NAMES.map(name => name.slice(0, 14)));
+export const CREATOR_STUDIO_FUNCTION_SCOPE = Object.freeze([
+  ['cleanup-stale-media-uploads', false], ['content-safety-scan', true],
+  ['create-stream-upload', true], ['get-published-reel-playback', false],
+  ['get-stream-playback', true], ['process-scheduled-publications', false],
+  ['stream-webhook', false], ['video-semantic-index', true],
+].map(([name, verifyJwt]) => Object.freeze({ name, verifyJwt })));
+
+// This material compiler grants no release authority and never changes the
+// historical managed allowlist. Its sole additional function is local to this profile.
+export function compileCreatorStudioResources({ repositoryRoot, approvedSha, policy }) {
+  const code = 'INVALID_CREATOR_STUDIO_SCOPE';
+  const reject = () => deny(code, 'Creator Studio candidate differs from the exact material scope');
+  if (!SHA_PATTERN.test(approvedSha ?? '') || !SHA_PATTERN.test(policy?.baseline?.sha ?? '')
+    || policy.baseline.state !== 'verified') reject();
+  const runGit = args => execFileSync('git', ['--no-replace-objects', ...args], {
+    cwd: repositoryRoot, env: gitChildEnvironment(), stdio: 'pipe',
+    encoding: args.includes('-z') ? 'buffer' : 'utf8',
+  });
+  const read = path => execFileSync('git', ['--no-replace-objects', 'show', `${approvedSha}:${path}`], {
+    cwd: repositoryRoot, env: gitChildEnvironment(), stdio: 'pipe',
+  });
+  if (repositoryFromRemote(runGit(['remote', 'get-url', 'origin']).trim())?.toLowerCase()
+    !== policy.repository?.toLowerCase()
+    || canonicalJson(JSON.parse(read('.github/nelyon-production-release-policy.json')))
+      !== canonicalJson(policy)) reject();
+  runGit(['cat-file', '-e', `${approvedSha}^{commit}`]);
+  runGit(['merge-base', '--is-ancestor', policy.baseline.sha, approvedSha]);
+  const changes = parseNameStatusZ(runGit(['diff', '--name-status', '-z', '--no-renames', policy.baseline.sha, approvedSha, '--']))
+    .map(change => ({ ...change, fileType: fileTypeAtCommit(runGit, repositoryRoot, approvedSha, change.path) }));
+  const classified = classifyChangedPaths(changes);
+  const allowedSupabase = new Map([
+    ...CREATOR_STUDIO_MIGRATION_NAMES.map(name => [`supabase/migrations/${name}.sql`, 'A']),
+    ['supabase/config.toml', 'M'],
+    ['supabase/functions/_shared/premiumStreamSecurity.ts', 'M'],
+    ['supabase/functions/_shared/publishedReelPlayback.ts', 'A'],
+    ['supabase/functions/cleanup-stale-media-uploads/index.ts', 'M'],
+    ['supabase/functions/content-safety-scan/audioPipeline.mjs', 'M'],
+    ['supabase/functions/content-safety-scan/index.ts', 'M'],
+    ['supabase/functions/create-stream-upload/index.ts', 'M'],
+    ['supabase/functions/get-published-reel-playback/index.ts', 'A'],
+    ['supabase/functions/get-stream-playback/index.ts', 'M'],
+    ['supabase/functions/process-scheduled-publications/reelAdapter.ts', 'A'],
+    ['supabase/functions/process-scheduled-publications/worker.ts', 'M'],
+    ['supabase/functions/video-semantic-index/embeddingPipeline.mjs', 'M'],
+    ['supabase/functions/video-semantic-index/index.ts', 'M'],
+    ['supabase/functions/video-semantic-index/visualSemanticPipeline.mjs', 'M'],
+  ]);
+  const allowedClient = new Set([
+    'app/(tabs)/profile.tsx', 'app/my-content.tsx',
+    'apps/business-web/package.json', 'apps/business-web/package-lock.json',
+    'apps/business-web/src/creator/CreatorStudio.tsx', 'apps/business-web/src/creator/creatorApi.ts',
+    'apps/business-web/src/creator/creatorReelApi.ts', 'apps/business-web/src/creator/creatorStudio.css',
+    'apps/business-web/src/main.tsx', 'apps/public-web/src/data/productPages.ts',
+    'apps/public-web/src/lib/publicCtas.ts', 'apps/public-web/src/lib/routeContract.mjs',
+    'apps/web-frontdoor/src/worker.mjs', 'apps/web-frontdoor/scripts/assemble.mjs',
+    'components/feature/VideoCard.native.tsx', 'components/feature/usePublishedReelMedia.ts',
+    'services/cloudflareTusUrl.ts', 'services/publicationDraftService.ts', 'services/publicationScheduleService.ts',
+    'services/publishedReelPlayback.ts', 'services/reelDraftUploadSession.ts',
+    'services/reelDraftUploadSessionStorage.web.ts', 'shared/publication/draftRpc.ts',
+    'shared/publication/scheduleRpc.ts', 'shared/web-routing/paths.json',
+  ]);
+  const executorPaths = ['scripts/nelyon-private-authority-issuer.mjs', 'scripts/nelyon-private-authority-cli.mjs',
+    'scripts/nelyon-b2-hermetic-workspace.mjs', 'scripts/nelyon-b2-explicit-connection.mjs',
+    'scripts/nelyon-production-snapshot-adapter.mjs'];
+  const webTests = new Set(['apps/business-web/src/creator/CreatorStudio.test.tsx',
+    'apps/business-web/src/creator/creatorApi.test.ts', 'apps/business-web/src/creator/creatorReelApi.test.ts',
+    'apps/public-web/tests/routing.test.mjs', 'apps/web-frontdoor/tests/worker.test.mjs']);
+  if (classified.productive.length !== allowedSupabase.size
+    || classified.productive.some(item => allowedSupabase.get(item.path) !== item.status)
+    || changes.some(item => item.fileType !== 'file')) reject();
+  for (const { path } of changes) {
+    if (allowedSupabase.has(path) || allowedClient.has(path) || executorPaths.includes(path)
+      || path.startsWith('tests/') || webTests.has(path)
+      || path.startsWith('scripts/prove-web-control-centers-')
+      || path === 'scripts/web-control-centers-disposable-postgres.mjs'
+      || path === 'scripts/nelyon-production-release.mjs'
+      || path === '.github/nelyon-production-release-policy.json'
+      || path === '.github/workflows/nelyon-b2-oci-authority-validation.yml') continue;
+    reject();
+  }
+  const migrations = validateMigrationDelta({ changes, baselineLatestMigration: policy.baseline.latest_migration })
+    .map(item => ({ ...item, sha256: sha256Hex(read(item.path)) }));
+  if (canonicalJson(migrations.map(item => item.version)) !== canonicalJson(CREATOR_STUDIO_MIGRATION_VERSIONS)) reject();
+  const configBeforeBytes = runGit(['show', `${policy.baseline.sha}:supabase/config.toml`]);
+  const configBytes = read('supabase/config.toml');
+  const configBefore = parseFunctionConfig(configBeforeBytes);
+  const configAfter = parseFunctionConfig(configBytes.toString('utf8'));
+  const playback = 'get-published-reel-playback';
+  if (Object.hasOwn(configBefore, playback) || policy.supabase.managed_functions.includes(playback)
+    || canonicalJson(configAfter) !== canonicalJson({ ...configBefore, [playback]: { verify_jwt: false } })) reject();
+  const graph = buildFunctionGraph(collectCommittedFunctionSources(runGit, approvedSha));
+  const affectedFunctions = resolveAffectedFunctions({ changes, graph,
+    managedFunctions: [...policy.supabase.managed_functions, playback],
+    forbiddenFunctions: policy.supabase.forbidden_functions, configBefore, configAfter });
+  if (canonicalJson(affectedFunctions) !== canonicalJson(CREATOR_STUDIO_FUNCTION_SCOPE.map(item => item.name))) reject();
+  const functionContracts = buildFunctionContracts({ affectedFunctions, graph, configBefore, configAfter, changes });
+  if (functionContracts.some((item, index) => item.verify_jwt !== CREATOR_STUDIO_FUNCTION_SCOPE[index].verifyJwt)) reject();
+  const reproducibility = analyzeFunctionReproducibility({ affectedFunctions, graph });
+  if (!reproducibility.allowed) reject();
+  const roots = ['apps/business-web', 'apps/public-web', 'apps/web-frontdoor',
+    'shared', 'services', 'lib', 'types', 'constants', 'assets', 'docs/legal',
+    'supabase/functions/_shared', 'package.json', 'package-lock.json', '.nvmrc'];
+  const entries = runGit(['ls-tree', '-r', '-z', approvedSha, '--', ...roots])
+    .toString('utf8').split('\0').filter(Boolean).map(record => {
+      const match = record.match(/^(100644|100755) blob ([0-9a-f]{40})\t(.+)$/u);
+      if (!match) reject();
+      return { blob: match[2], path: match[3] };
+    }).sort((a, b) => a.path.localeCompare(b.path));
+  const sourcePaths = entries.map(item => item.path);
+  const blobs = execFileSync('git', ['--no-replace-objects', 'cat-file', '--batch'], {
+    cwd: repositoryRoot, env: gitChildEnvironment(), stdio: ['pipe', 'pipe', 'pipe'],
+    input: entries.map(item => item.blob).join('\n') + '\n', maxBuffer: 256 * 1024 * 1024,
+  });
+  let offset = 0;
+  const sourceFiles = entries.map(({ blob, path }) => {
+    const end = blobs.indexOf(10, offset);
+    const header = blobs.subarray(offset, end).toString('ascii').match(/^([0-9a-f]{40}) blob ([0-9]+)$/u);
+    if (end < offset || !header || header[1] !== blob) reject();
+    const size = Number(header[2]);
+    offset = end + 1;
+    if (!Number.isSafeInteger(size) || offset + size >= blobs.length || blobs[offset + size] !== 10) reject();
+    const sha256 = sha256Hex(blobs.subarray(offset, offset + size));
+    offset += size + 1;
+    return { path, sha256 };
+  });
+  if (offset !== blobs.length) reject();
+  for (const path of ['apps/web-frontdoor/wrangler.jsonc', 'apps/business-web/package-lock.json',
+    'apps/public-web/package-lock.json', 'apps/web-frontdoor/scripts/assemble.mjs']) {
+    if (!sourcePaths.includes(path)) reject();
+  }
+  const worker = JSON.parse(read('apps/web-frontdoor/wrangler.jsonc'));
+  if (worker.name !== 'nelyon-web' || worker.main !== 'src/worker.mjs') reject();
+  const runtimeClosure = compileReviewedRuntimeClosure(repositoryRoot, approvedSha);
+  if (executorPaths.some(path => !runtimeClosure.files.some(item => item.path === path))) reject();
+  return { migrations, functionContracts,
+    productiveChanges: changes.filter(item => allowedSupabase.has(item.path) || allowedClient.has(item.path))
+      .map(({ path, status }) => ({ path, status, sha256: sha256Hex(read(path)) })).sort((a, b) => a.path.localeCompare(b.path)),
+    reproducibility, runtimeClosure,
+    config: { beforeSha256: sha256Hex(configBeforeBytes), sha256: sha256Hex(configBytes), functions: configAfter },
+    web: { worker: 'nelyon-web', route: '/creators/studio', sourceFiles, sourceSha256: sha256Hex(canonicalJson(sourceFiles)) } };
+}
+
 export function compileLocalEvidence({ cwd, policy, request, generatedAt = new Date().toISOString() }) {
   // Keep failing Git diagnostics captured: execFileSync otherwise echoes stderr
   // before callers can turn a private preparation failure into a generic result.
