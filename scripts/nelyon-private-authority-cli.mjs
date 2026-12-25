@@ -2279,8 +2279,15 @@ export async function executeB2PersistentFunctionCheckpoint({ material, store, a
  * Supabase configuration enters the build; deployment credentials stay out. */
 export async function verifyCreatorStudioWebBuild({ material, repositoryRoot, npmEntrypoint, environment }) {
   const { scope, manifest } = material;
+  const nodeRoot = path.dirname(realpathSync(process.execPath));
+  const npmRoot = process.platform === 'win32' ? nodeRoot : path.resolve(nodeRoot, '..', 'lib');
+  const bundledNpm = path.join(npmRoot, 'node_modules', 'npm', 'bin', 'npm-cli.js');
   if (scope.profile !== CREATOR_STUDIO_PROFILE || process.versions.node !== '24.21.0'
-    || !path.isAbsolute(npmEntrypoint) || path.basename(npmEntrypoint) !== 'npm-cli.js') throw new Error('blocked');
+    || (npmEntrypoint !== undefined && (!path.isAbsolute(npmEntrypoint) || path.normalize(npmEntrypoint) !== bundledNpm))
+    || realpathSync(bundledNpm) !== bundledNpm
+    || sha256Hex(readFileSync(bundledNpm)) !== '3ce7cba6f5128dd5f54c98b6a5036b0f850496878cc2e21044b675fe3c594e3e') {
+    throw new Error('blocked');
+  }
   readReviewedB2FunctionManifest(material);
   const root = realpathSync(repositoryRoot);
   if (root !== realpathSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..'))) throw new Error('blocked');
@@ -2304,7 +2311,7 @@ export async function verifyCreatorStudioWebBuild({ material, repositoryRoot, np
     if (typeof environment[key] === 'string') buildEnvironment[key] = environment[key];
   }
   for (const app of ['public-web', 'business-web']) {
-    execFileSync(process.execPath, [npmEntrypoint, 'run', 'build'], { cwd: path.join(root, 'apps', app),
+    execFileSync(process.execPath, [bundledNpm, 'run', 'build'], { cwd: path.join(root, 'apps', app),
       env: buildEnvironment, stdio: 'pipe', timeout: 180_000, maxBuffer: 8 * 1024 * 1024 });
   }
   const { prepareBusinessDeployment } = await import('../apps/business-web/deployment/prepare.mjs');

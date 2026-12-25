@@ -6,7 +6,7 @@ import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
 import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
 import { createProtectedB2JournalStore, executeB2PersistentPlanCheckpoint, executeB2PersistentGateCheckpoint,
   executeB2PersistentAuthorityCheckpoint, executeB2PersistentMigrationsCheckpoint,
-  executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint } from '../scripts/nelyon-private-authority-cli.mjs';
+  executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint, verifyCreatorStudioWebBuild } from '../scripts/nelyon-private-authority-cli.mjs';
 import { canonicalJson, sha256Hex, CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_NAMES,
   CREATOR_STUDIO_FUNCTION_SCOPE } from '../scripts/nelyon-production-release.mjs';
 import { createB2ReleaseEvidenceRenewal } from '../scripts/nelyon-production-snapshot-adapter.mjs';
@@ -865,6 +865,14 @@ async function creatorFixture() {
   return { material, approval, network, renewal, options, ledger, cronSha256, successorCatalog, functionPrestate, webPrestate,
     progress: () => control.readReleaseProgress(approval) };
 }
+
+test('Creator Studio refuses an arbitrary npm executable before touching the build', async () => {
+  await assert.rejects(verifyCreatorStudioWebBuild({
+    material: { scope: { profile: CREATOR_STUDIO_PROFILE }, manifest: {} },
+    repositoryRoot: process.cwd(), npmEntrypoint: new URL('../npm-cli.js', import.meta.url).pathname,
+    environment: {},
+  }), { message: 'blocked' });
+});
 
 test('Creator Studio fixes its profile at consent and rejects legacy, skipped or premature stages', async () => {
   const fixture = await creatorFixture();
