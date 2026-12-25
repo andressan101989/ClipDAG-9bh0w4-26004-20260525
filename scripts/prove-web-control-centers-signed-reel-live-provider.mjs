@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { posix } from 'node:path';
 import vm from 'node:vm';
@@ -262,8 +263,26 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     assert.ok(Number.isSafeInteger(claims.exp) && claims.exp>Date.now()/1000 && claims.exp<=Date.now()/1000+301);
     assert.ok(verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),publicKey,Buffer.from(parts[2],'base64url')));
   }
+  let stage = 'provider_ready';
+  let httpStatus, resource;
+  function begin(name) {
+    stage = name;
+    httpStatus = undefined;
+    resource = undefined;
+  }
   function authorizedResource(url, type) {
-    const parsed=streamUrl(url);
+    // Classify before rejecting, without recording provider-controlled strings.
+    const candidate = new URL(url);
+    const [,tokenPart,group,...rest] = candidate.pathname.split('/');
+    const extension = rest.at(-1)?.split('.').at(-1);
+    resource = {
+      expectedHost: candidate.hostname === meta.host,
+      signedPath: tokenPart?.split('.').length === 3,
+      group: ['manifest','segments','thumbnails'].includes(group) ? group : 'other',
+      extension: ['m3u8','m4s','mp4','ts','aac','jpg'].includes(extension) ? extension : 'other',
+      query: Boolean(candidate.search),
+    };
+    const parsed=streamUrl(candidate);
     assert.ok(!parsed.pathname.includes('%'));
     const parts=parsed.pathname.slice(1).split('/');
     const first=parts.shift();
@@ -275,23 +294,29 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     else assert.fail('Invalid resource class');
     return parsed;
   }
-  async function providerFetch(url,type) {
+  async function providerFetch(url,type,label) {
+    begin(label+'_url');
     if(type==='unsigned') {
       const parsed=streamUrl(url);
       assert.ok(parsed.pathname==='/'+uid+'/manifest/video.m3u8' && !parsed.search);
     } else authorizedResource(url,type);
-    return providerTransport(url, { signal: AbortSignal.timeout(15_000), redirect: 'error' });
+    stage = label+'_transport';
+    // Inspect the status without following a redirect to another resource.
+    const response = await providerTransport(url, { signal: AbortSignal.timeout(15_000), redirect: 'manual' });
+    httpStatus = response.status;
+    stage = label+'_http';
+    return response;
   }
-  async function unsignedCheck() {
-    const response = await providerFetch('https://' + meta.host + '/' + uid + '/manifest/video.m3u8','unsigned');
+  async function unsignedCheck(label) {
+    const response = await providerFetch('https://' + meta.host + '/' + uid + '/manifest/video.m3u8','unsigned',label);
     assert.ok([400,401,403,404].includes(response.status), 'Unsigned Stream manifest did not fail closed');
     await response.body?.cancel();
     return response.status;
   }
 
-  evidence.unsignedBeforeStatus = await unsignedCheck();
+  evidence.unsignedBeforeStatus = await unsignedCheck('unsigned_before');
   let edge;
-  let stage = 'provider_ready';
+  begin('provider_ready');
   function checkSignedUrl(value, suffix) {
     const parsed = streamUrl(value);
     const match = /^\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\//.exec(parsed.pathname);
@@ -299,8 +324,10 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     checkToken(match[1]);
   }
   async function signedManifest(url, tag) {
-    const response = await providerFetch(url,'manifest');
+    const label = tag === 'ownerDraftManifest' ? 'draft_manifest' : tag === 'publishedManifest' ? 'published_manifest' : 'variant_manifest';
+    const response = await providerFetch(url,'manifest',label);
     assert.equal(response.status, 200);
+    stage = label+'_body';
     const bytes = await boundedRead(response, 262144);
     const playlist = bytes.toString('utf8');
     assert.match(playlist, /^#EXTM3U/);
@@ -312,13 +339,15 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     let playlist = await signedManifest(url,'publishedManifest');
     let playlistUrl = url;
     for (let depth=0; playlist.includes('#EXT-X-STREAM-INF:') && depth<2; depth++) {
+      begin('variant_playlist');
       const lines = playlist.split(/\r?\n/).map(line=>line.trim());
       const marker = lines.findIndex(line=>line.startsWith('#EXT-X-STREAM-INF:'));
       const uri = lines.slice(marker+1).find(line=>line && !line.startsWith('#'));
       assert.ok(uri);
-      playlistUrl = streamUrl(new URL(uri,playlistUrl)).href;
+      playlistUrl = new URL(uri,playlistUrl).href;
       playlist = await signedManifest(playlistUrl,'variantManifest'+depth);
     }
+    begin('segment_playlist');
     const lines = playlist.split(/\r?\n/).map(line=>line.trim());
     const marker = lines.findIndex(line=>line.startsWith('#EXTINF:'));
     assert.ok(marker>=0);
@@ -326,8 +355,9 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
     assert.ok(Number.isFinite(advertisedSeconds) && advertisedSeconds > 0 && advertisedSeconds <= 8.5);
     const segment = lines.slice(marker+1).find(line=>line && !line.startsWith('#'));
     assert.ok(segment);
-    const response = await providerFetch(streamUrl(new URL(segment, playlistUrl)).href,'segment');
+    const response = await providerFetch(new URL(segment, playlistUrl).href,'segment','video_segment');
     assert.equal(response.status, 200);
+    stage = 'video_segment_body';
     const bytes = await boundedRead(response, 16 * 1024 * 1024);
     assert.ok(bytes[0]===0x47 || ['styp','moof','ftyp','sidx'].includes(bytes.subarray(4,8).toString('ascii')),
       'Provider segment was not an MPEG-TS or fMP4 media segment');
@@ -338,7 +368,7 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
   }
   function bind(context) {
     assert.equal(context.first.actor,owner);
-    stage = 'draft_authorization';
+    begin('draft_authorization');
     edge = localEdgeHandlers({ read, ...context, customerCode, keyId, jwkB64 });
     evidence.exactEdgeSourceSha256 = edge.sourceDigests;
   }
@@ -348,12 +378,15 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
       uid, durationSeconds: meta.duration, assetId, draftId,
       sizeBytes: clipBytes,
     },
-    stage: () => stage,
+    diagnostic: () => ({stage,httpStatus,resource}),
     async beforeCommit(context) {
       bind(context);
       const { first } = context;
+      begin('draft_public_denial');
       await checkPublicDenied(first.draft.id, 'preCommitPublicDenied');
+      begin('draft_non_owner_denial');
       evidence.receipts.nonOwnerDraftDenied = await expectDenied(await edge.authenticated({draft_id:first.draft.id},'other'));
+      begin('draft_owner_grant');
       const grant = await expectGrant(await edge.authenticated({draft_id:first.draft.id},'owner'));
       assert.ok(grant.draftId===first.draft.id && grant.assetId===first.asset);
       checkSignedUrl(grant.hlsUrl,'/manifest/video.m3u8');
@@ -361,58 +394,67 @@ export async function prepareSignedReelLiveProviderProof({ read, environment = p
       evidence.receipts.ownerDraftAuthorized = true;
     },
     async afterCommit({ post, first, roleScalar }) {
-      stage = 'published_provider_playback';
+      begin('published_receipt');
       const receipt = parseJsonScalar(roleScalar('anon',"select public.get_published_reel_playback_v1('"+post+"')"));
       assert.ok(receipt?.post_id===post && receipt.asset_id===first.asset && receipt.owner_id===first.actor);
       evidence.receiptSha256 = sha256(JSON.stringify(receipt));
+      begin('published_redirect');
       const response = await edge.public(post);
+      httpStatus = response.status;
       assert.equal(response.status,307);
       assert.match(response.headers.get('Cache-Control')??'',/no-store/);
+      begin('published_redirect_signature');
       const url = response.headers.get('Location');
       checkSignedUrl(url,'/manifest/video.m3u8');
       await postMedia(url);
+      begin('thumbnail_redirect');
       const thumbnail = await edge.public(post,'thumbnail.jpg');
+      httpStatus = thumbnail.status;
       assert.equal(thumbnail.status,307);
       assert.match(thumbnail.headers.get('Cache-Control')??'',/no-store/);
+      begin('thumbnail_redirect_signature');
       const thumbnailUrl=thumbnail.headers.get('Location');
       checkSignedUrl(thumbnailUrl,'/thumbnails/thumbnail.jpg');
-      const thumbnailResponse=await providerFetch(thumbnailUrl,'thumbnail');
+      const thumbnailResponse=await providerFetch(thumbnailUrl,'thumbnail','thumbnail');
       assert.equal(thumbnailResponse.status,200);
+      stage = 'thumbnail_body';
       const thumbnailBytes=await boundedRead(thumbnailResponse,4*1024*1024);
       assert.ok(thumbnailBytes[0]===0xff && thumbnailBytes[1]===0xd8);
       evidence.deliveries.thumbnail={status:thumbnailResponse.status,bytes:thumbnailBytes.length,sha256:sha256(thumbnailBytes)};
+      begin('authenticated_post_grant');
       const grant=await expectGrant(await edge.authenticated({post_id:post},'other'));
       assert.ok(grant.postId===post);
       checkSignedUrl(grant.hlsUrl,'/manifest/video.m3u8');
       evidence.receipts.publicRedirect = response.status;
       evidence.receipts.authenticatedPostAuthorized = true;
+      begin('provider_metadata_recheck');
       const rechecked=await providerMetadata();
       assert.ok(rechecked.duration===meta.duration && rechecked.host===meta.host && rechecked.size===meta.size);
-      evidence.unsignedAfterStatus=await unsignedCheck();
+      evidence.unsignedAfterStatus=await unsignedCheck('unsigned_after');
     },
     async afterPrivate({post}) {
-      stage='private_profile_authorization';
+      begin('private_profile_authorization');
       await checkPublicDenied(post,'privateProfilePublicDenied');
       evidence.receipts.privateProfileNonFollowerDenied=await expectDenied(await edge.authenticated({post_id:post},'other'));
     },
     async afterFollow({post}) {
-      stage='follower_authorization';
+      begin('follower_authorization');
       const grant=await expectGrant(await edge.authenticated({post_id:post},'other'));
       assert.ok(grant.postId===post);
       checkSignedUrl(grant.hlsUrl,'/manifest/video.m3u8');
       evidence.receipts.followerAuthorized=true;
     },
     async afterBlock({post}) {
-      stage='blocked_viewer_authorization';
+      begin('blocked_viewer_authorization');
       evidence.receipts.blockedViewerDenied=await expectDenied(await edge.authenticated({post_id:post},'other'));
     },
     async afterModeration({post}) {
-      stage='moderation_authorization';
+      begin('moderation_authorization');
       await checkPublicDenied(post,'moderatedPublicDenied');
       evidence.receipts.moderatedOwnerDenied=await expectDenied(await edge.authenticated({post_id:post},'owner'));
     },
     finish({checks}) {
-      stage='final';
+      begin('final');
       evidence.sqlChecks=checks;
       evidence.providerWrites=0;
       evidence.providerVideoSegmentsFetched=1;

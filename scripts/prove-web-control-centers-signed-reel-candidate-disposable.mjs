@@ -88,7 +88,8 @@ try{
 if(failure) {
   if(!liveRequested) throw failure;
   // Never expose raw provider URLs, JWK, token, UID, SQL or SDK errors.
-  console.error('SIGNED_REEL_LIVE_PROVIDER_FAIL '+JSON.stringify({stage:liveProvider?.stage()??'provider_setup',containerRemoved:true}));
+  const diagnostic=liveProvider?.diagnostic() ?? {stage:'provider_setup'};
+  console.error('SIGNED_REEL_LIVE_PROVIDER_FAIL '+JSON.stringify({...diagnostic,containerRemoved:true}));
   process.exitCode=1;
 } else if(liveProvider) {
   const evidence=liveProvider.finish({checks});

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
+import { prepareSignedReelLiveProviderProof } from '../scripts/prove-web-control-centers-signed-reel-live-provider.mjs';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
@@ -327,4 +330,80 @@ test('the prior grant expires during a pending refresh and stale replies cannot 
   await hook.settle();
   assert.equal(hook.bound(),null);
   assert.equal(hook.timers(),0);
+});
+
+const qaSigningKey=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey;
+const qaUid='1'.repeat(32);
+const qaName='nelyon-creator-qa-11111111-1111-4111-8111-111111111111';
+const qaAsset='54000000-0000-4000-8000-000000000002';
+const qaDraft='54000000-0000-4000-8000-000000000099';
+
+// Exercise the actual signing and playback handlers with a synthetic transport.
+// No credentials, PostgreSQL or provider requests are needed for these failures.
+async function playbackProbe({variant='variant.m3u8',segment='chunk.mp4',segmentStatus=200,thumbnailStatus=200}={}){
+  const host='customer-qatest.cloudflarestream.com';
+  const inputs={
+    ACCOUNT_ID:'2'.repeat(32),TOKEN:'qa-test-only',UID:qaUid,SIGNING_KEY_ID:'3'.repeat(32),
+    SIGNING_KEY_JWK_B64:Buffer.from(JSON.stringify(qaSigningKey.export({format:'jwk'}))).toString('base64'),
+    NAME:qaName,CLIP_BYTES:'1234',CLIP_SHA256:'a'.repeat(64),
+  };
+  const environment=Object.fromEntries(Object.entries(inputs).map(([key,value])=>['NELYON_CREATOR_QA_STREAM_'+key,value]));
+  const requested=[];
+  const fetchImpl=async(url,options)=>{
+    const parsed=new URL(url);
+    if(parsed.hostname==='api.cloudflare.com'){
+      assert.equal(options.headers.Authorization,'Bearer qa-test-only');
+      return Response.json({success:true,result:{uid:qaUid,readyToStream:true,requireSignedURLs:true,status:{state:'ready'},
+        creator:postId,meta:{name:qaName,asset_id:qaAsset,draft_id:qaDraft,environment:'development',purpose:'publication_draft_video'},
+        duration:8,size:1234,playback:{hls:'https://'+host+'/'+qaUid+'/manifest/video.m3u8'}}});
+    }
+    requested.push(parsed.pathname.split('/').at(-1));
+    assert.equal(parsed.hostname,host);
+    assert.equal(options.headers,undefined);
+    if(parsed.pathname.startsWith('/'+qaUid+'/'))return new Response(null,{status:403});
+    if(parsed.pathname.endsWith('/video.m3u8'))return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=60000\n'+variant+'\n');
+    if(parsed.pathname.endsWith('/variant.m3u8'))return new Response('#EXTM3U\n#EXTINF:4.0,\n'+segment+'\n');
+    if(parsed.pathname.endsWith('/chunk.mp4'))return new Response(Buffer.from('0000moof'),{status:segmentStatus});
+    if(parsed.pathname.endsWith('/thumbnail.jpg'))return new Response(Buffer.from([255,216,255,217]),{status:thumbnailStatus});
+    throw new Error('unexpected synthetic route');
+  };
+  const proof=await prepareSignedReelLiveProviderProof({read,environment,fetchImpl});
+  const first={actor:postId,asset:qaAsset,draft:{id:qaDraft}};
+  const roleScalar=(role,query,actor)=>{
+    if(query.includes('get_my_publication_draft_v1'))return actor===postId?JSON.stringify({kind:'reel',state:'draft',asset_ids:[qaAsset]}):'null';
+    if(query.includes('video_asset_links'))return JSON.stringify([{asset_id:qaAsset,owner_id:postId}]);
+    if(query.includes('video_assets'))return JSON.stringify([{...asset,id:qaAsset,owner_id:postId,cloudflare_uid:qaUid,duration_seconds:8}]);
+    if(query.includes('get_published_reel_playback_v1'))return query.includes(qaDraft)?'null':JSON.stringify({post_id:viewerId,owner_id:postId,asset_id:qaAsset});
+    throw new Error('unexpected synthetic query');
+  };
+  const context={first,roleScalar,otherOwner:ownerId,post:viewerId};
+  await proof.beforeCommit(context);
+  return {proof,requested,play:()=>proof.afterCommit(context)};
+}
+
+test('Stream proof distinguishes rejected child URLs from provider HTTP failures without logging signed URLs',async()=>{
+  for(const [options,stage,httpStatus] of [
+    [{variant:'https://outside.invalid/private-value.m3u8'},'variant_manifest_url',undefined],
+    [{segment:'/'+qaUid+'/segments/chunk.mp4'},'video_segment_url',undefined],
+    [{segmentStatus:403},'video_segment_http',403],
+    [{thumbnailStatus:503},'thumbnail_http',503],
+  ]){
+    const {proof,requested,play}=await playbackProbe(options);
+    await assert.rejects(play());
+    const diagnostic=proof.diagnostic();
+    assert.equal(diagnostic.stage,stage);
+    assert.equal(diagnostic.httpStatus,httpStatus);
+    assert.doesNotMatch(JSON.stringify(diagnostic),/https?:|private-value|qa-test-only|[0-9a-f]{32}|eyJ/);
+    if(!httpStatus)assert.ok(!requested.includes('chunk.mp4')&&!requested.includes('private-value.m3u8'));
+  }
+});
+
+test('signed child playlist and fMP4 segment succeed with a synthetic transport only',async()=>{
+  const {proof,requested,play}=await playbackProbe({variant:'variant.m3u8?quality=auto',segment:'../segments/chunk.mp4'});
+  await play();
+  const report=proof.finish({checks:0});
+  assert.equal(report.actualCloudflareStream,false);
+  assert.equal(report.receipts.publicRedirect,307);
+  assert.equal(report.deliveries.videoSegment.status,200);
+  assert.equal(requested.filter(value=>value==='chunk.mp4').length,1);
 });
