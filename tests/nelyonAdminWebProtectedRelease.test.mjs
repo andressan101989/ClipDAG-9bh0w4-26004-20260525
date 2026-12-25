@@ -19,6 +19,7 @@ import {
   verifyRemoteBuildArtifacts,
   verifyRouteInventory,
   verifyUploadedVersionIdentity,
+  verifyCreatorWebPrestate,
   createCreatorStudioWebReadAdapter,
 } from '../scripts/nelyon-admin-production-release.mjs';
 
@@ -95,6 +96,103 @@ test('Creator web adapter rejects redirects incomplete version inventories and u
   assert.throws(() => createCreatorStudioWebReadAdapter({ token: 'synthetic-read-token-00000',
     fetchImpl: async () => assert.fail('must reject before network'), previousArtifact: poisoned,
     candidateArtifact: f.candidateArtifact }), /creator_web_inventory_invalid/);
+});
+
+function creatorRollbackFixture() {
+  const f = creatorWebReadFixture();
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const files = [
+    { path: '404.html', urlPath: '/404', sha256: digest('missing'), bytes: 7 },
+    { path: 'business/shell.html', urlPath: '/creators/studio', sha256: digest('new studio'), bytes: 10 },
+    { path: 'index.html', urlPath: '/', sha256: digest('home'), bytes: 4 },
+    { path: 'login.html', urlPath: '/login', redirectTo: '/business/login', sha256: digest('hidden'), bytes: 6 },
+  ];
+  const candidateArtifact = { files, sha256: digest(JSON.stringify(files.map(row => [row.path, row.sha256]))) };
+  const deploymentId = '99999999-9999-4999-8999-999999999999';
+  const state = { version: f.old, eligible: true, code: 'previous source', enabled: false, home: 'home',
+    redirect: '/business/login', deploymentId, flags: [], hostname: 'nelyon.app', active: f.old, status: 200 };
+  const fetchImpl = async (url, options) => {
+    const { hostname, pathname, search } = new URL(url);
+    assert.equal(options.method, 'GET');
+    assert.equal(options.redirect, 'manual');
+    if (hostname === 'nelyon.app') {
+      assert.equal(options.headers.Authorization, undefined);
+      if (pathname === '/login') return Response.redirect('https://nelyon.app' + state.redirect, 308);
+      const status = pathname === '/creators/studio' ? 404 : state.status;
+      return new Response(pathname === '/' ? state.home : 'missing', { status, headers: { 'Content-Type': 'text/html' } });
+    }
+    assert.equal(hostname, 'api.cloudflare.com');
+    const reply = result => Response.json({ success: true, errors: [], result });
+    if (pathname.endsWith('/deployments')) {
+      return reply({ deployments: [{ id: state.deploymentId, strategy: 'percentage',
+        versions: [{ version_id: state.active, percentage: 100 }] }] });
+    }
+    if (pathname.endsWith('/versions/' + f.old)) {
+      assert.equal(search, '?include=modules');
+      return reply({ id: state.version, main_module: 'index.js', compatibility_date: '2026-09-21',
+        compatibility_flags: state.flags, bindings: [{ name: 'ASSETS', type: 'assets' }],
+        assets: { jwt: 'synthetic-private-upload', config: {
+          html_handling: 'drop-trailing-slash', not_found_handling: '404-page', run_worker_first: true,
+        } },
+        modules: [{ name: 'index.js', content_type: 'application/javascript+module',
+          content_base64: Buffer.from(state.code).toString('base64') }] });
+    }
+    if (search === '?deployable=true') return reply({ items: state.eligible ? [{ id: f.old }] : [] });
+    if (pathname.endsWith('/subdomain')) return reply({ enabled: state.enabled, previews_enabled: false });
+    if (pathname.endsWith('/domains')) {
+      return reply([state.hostname, 'www.nelyon.app'].map(name => ({ hostname: name, zone_id: 'a'.repeat(32),
+        zone_name: 'nelyon.app', service: 'nelyon-web', environment: 'production', enabled: true })));
+    }
+    return f.fetchImpl(url, options);
+  };
+  const adapter = createCreatorStudioWebReadAdapter({ fetchImpl, token: 'synthetic-read-token-00000', candidateArtifact });
+  return { adapter, state, request: { ...f.request, artifactSha256: candidateArtifact.sha256 }, deploymentId, old: f.old };
+}
+
+test('Creator web adapter pins a native rollback without inventing a predecessor asset digest', async () => {
+  const f = creatorRollbackFixture();
+  const before = await f.adapter.captureWebPrestate();
+  assert.equal(before.activeVersion, f.old);
+  assert.equal(before.artifactSha256, undefined);
+  assert.equal(before.rollback.deploymentId, f.deploymentId);
+  assert.equal(before.rollback.versionId, f.old);
+  assert.equal(before.rollback.redirectCount, 1);
+  assert.equal(before.rollback.missingCount, 1);
+  assert.equal(before.rollback.servedCount, 2);
+  assert.doesNotMatch(JSON.stringify(before), /synthetic-private-upload|previous source/u);
+  const observed = await f.adapter.readWeb(f.request);
+  assert.deepEqual(observed.rollback, before.rollback);
+  assert.equal(observed.activeArtifactSha256, undefined);
+  assert.equal(f.adapter.preparePromotion, undefined);
+  for (const [field, value] of [['code', 'new code'], ['flags', ['nodejs_compat']], ['home', 'new home'],
+    ['deploymentId', '55555555-5555-4555-8555-555555555555']]) {
+    const saved = f.state[field];
+    f.state[field] = value;
+    const changed = await f.adapter.readWeb(f.request);
+    assert.throws(() => verifyCreatorWebPrestate(before, changed), /creator_web_rollback_drift/u);
+    f.state[field] = saved;
+  }
+});
+
+test('Creator web adapter recognizes a restored version only with a new deployment and the same public state', async () => {
+  const f = creatorRollbackFixture();
+  const initial = await f.adapter.captureWebPrestate();
+  await assert.rejects(f.adapter.verifyRestoration(initial), /creator_web_restoration_mismatch/u);
+  f.state.deploymentId = '55555555-5555-4555-8555-555555555555';
+  const restored = await f.adapter.verifyRestoration(initial);
+  assert.equal(restored.rollback.deploymentId, f.state.deploymentId);
+  assert.equal(restored.activeVersion, initial.activeVersion);
+  f.state.home = 'new home';
+  await assert.rejects(f.adapter.verifyRestoration(initial), /creator_web_restoration_mismatch/u);
+});
+
+test('Creator web adapter refuses an unavailable or mismatched rollback target and unexpected HTTP responses', async () => {
+  for (const [key, value] of [['eligible', false], ['version', 'wrong'], ['hostname', 'other.example'],
+    ['enabled', true], ['redirect', '/wrong'], ['status', 404], ['active', 'unknown']]) {
+    const f = creatorRollbackFixture();
+    f.state[key] = value;
+    await assert.rejects(f.adapter.captureWebPrestate(), /creator_web_|admin_active_deployment_not_atomic/u);
+  }
 });
 
 async function exerciseDirectUpload({ missing = false, dedup = false, revoked = false, badBucket = false } = {}) {

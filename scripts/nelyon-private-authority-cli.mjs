@@ -9,7 +9,8 @@ import { types } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { buildPrivateRuntimeClosure } from './nelyon-private-runtime-closure.mjs';
-import { createCreatorStudioWebReadAdapter, identifyUploadedVersion, parseActiveDeployment, verifyUploadedVersionIdentity } from './nelyon-admin-production-release.mjs';
+import { createCreatorStudioWebReadAdapter, identifyUploadedVersion, parseActiveDeployment,
+  verifyCreatorWebPrestate, verifyUploadedVersionIdentity } from './nelyon-admin-production-release.mjs';
 
 import {
   bootstrapPrivateAuthorityRuntime,
@@ -1930,11 +1931,10 @@ async function readCreatorSqlChain({ material, release, archive }) {
     || authority.value.gateSha256 !== gate.sha256 || authority.value.approvedSha !== scope.reviewedSourceSha
     || authority.value.publicContractSha256 !== scope.publicContractSha256
     || !Array.isArray(catalog) || catalog.length !== manifest.migrations.length + 1 || !catalog.every(validDigest)
-    || webPrestate?.worker !== manifest.web.worker || !validDigest(webPrestate.artifactSha256)
-    || !Array.isArray(webPrestate.versionIds) || !webPrestate.versionIds.includes(webPrestate.activeVersion)
-    || new Set(webPrestate.versionIds).size !== webPrestate.versionIds.length) {
+    || webPrestate?.worker !== manifest.web.worker) {
     throw new Error('blocked');
   }
+  verifyCreatorWebPrestate(webPrestate);
   const verified = [];
   let previous = { ledgerSha256: predecessor.ledgerSha256, cronSha256: predecessor.cronSha256, catalogSha256: catalog[0] };
   for (const [index, migration] of manifest.migrations.entries()) {
@@ -1946,7 +1946,7 @@ async function readCreatorSqlChain({ material, release, archive }) {
     }));
     if (checkpoint && checkpoint.expectedPostStateSha256 !== expected) throw new Error('blocked');
     if (checkpoint?.status !== 'VERIFIED') {
-      return { verified, next: { stage, migration, index, expected, checkpoint }, predecessor, catalog, previous };
+      return { verified, next: { stage, migration, index, expected, checkpoint }, predecessor, catalog, previous, webPrestate };
     }
     const archived = await readB2ReadinessCheckpoint(archive, material, stage + ':provider-receipt', checkpoint.providerReceiptSha256);
     const { receipt } = archived;
@@ -1977,6 +1977,13 @@ async function observeCreatorSqlState({ material, captureProgress, verifyCatalog
   return { index, ledgerSha256, cronSha256, catalogSha256 };
 }
 
+async function verifyCreatorRollbackBeforeMutation(webPrestate, captureWebPrestate) {
+  if (!webPrestate.rollback) return;
+  if (typeof captureWebPrestate !== 'function' || types.isProxy(captureWebPrestate)) throw new Error('blocked');
+  const current = await captureWebPrestate();
+  if (canonicalJson(current) !== canonicalJson(webPrestate)) throw new Error('creator_web_rollback_drift');
+}
+
 async function executeCreatorSqlCheckpoint(options, release) {
   const { material, approval, execution, store, archive, renewal, verifyExecution, applyMigration } = options;
   const { releaseId, manifest } = material;
@@ -1995,6 +2002,7 @@ async function executeCreatorSqlCheckpoint(options, release) {
     await verifyB2PersistentRun(material, execution, verifyExecution);
     await verifyEdge();
     if ((await observeCreatorSqlState(options, chain)).index !== index) throw new Error('blocked');
+    await verifyCreatorRollbackBeforeMutation(chain.webPrestate, options.captureWebPrestate);
   };
   const control = createB2ReleaseConsentControl(store, { verifyEffect: async intent => {
     if (intent.releaseId !== releaseId || intent.stage !== stage || intent.expectedPostStateSha256 !== expected) {
@@ -2032,7 +2040,8 @@ async function executeCreatorSqlCheckpoint(options, release) {
 /** Consume the verified readiness chain at the existing migration boundary.
  * A lost acknowledgment can be resolved only by observing the exact SQL effect. */
 export async function executeB2PersistentMigrationsCheckpoint({ material, store, archive, approval, execution,
-  renewal, captureProgress, applyMigration, verifyExecution, verifyCatalog, readRows, readback, verifyPrerequisites }) {
+  renewal, captureProgress, applyMigration, verifyExecution, verifyCatalog, readRows, readback, verifyPrerequisites,
+  captureWebPrestate }) {
   if ([captureProgress, applyMigration, verifyExecution].some(callback => typeof callback !== 'function')) throw new Error('blocked');
   const { releaseId } = material;
   async function verifyRun() {
@@ -2048,7 +2057,7 @@ export async function executeB2PersistentMigrationsCheckpoint({ material, store,
   if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256) throw new Error('blocked');
   if (release.profile === CREATOR_STUDIO_PROFILE) {
     return executeCreatorSqlCheckpoint({ material, store, archive, approval, execution, renewal, captureProgress,
-      applyMigration, verifyExecution, verifyCatalog, readRows, readback, verifyPrerequisites }, release);
+      applyMigration, verifyExecution, verifyCatalog, readRows, readback, verifyPrerequisites, captureWebPrestate }, release);
   }
   async function readStage(kind) {
     const checkpoint = release.checkpoints.find(item => item.stage === kind && item.status === 'VERIFIED');
@@ -2212,7 +2221,7 @@ async function verifyB2PersistentRun(material, execution, verifyExecution) {
  * checkpoint pins the actual provider receipt independently of its expected plan. */
 export async function executeB2PersistentFunctionCheckpoint({ material, store, archive, approval, execution,
   renewal, verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch, adoption,
-  providerNativeArchiveProof = false, captureProgress, verifyCatalog }) {
+  providerNativeArchiveProof = false, captureProgress, verifyCatalog, captureWebPrestate }) {
   if ([verifyExecution, verifyPrerequisites, verifyFunction, readRows, readback, prepareLaunch]
     .some(callback => typeof callback !== 'function' || types.isProxy(callback))) throw new Error('blocked');
   const { releaseId } = material;
@@ -2263,8 +2272,10 @@ export async function executeB2PersistentFunctionCheckpoint({ material, store, a
   const result = await control.executeFunctionStage(approval, { stage, expectedPostStateSha256: expected,
     runId: execution.runId, runAttempt: execution.runAttempt, minimumValidityMs }, renewal, (permit, dispatch) => dispatch(async () => {
     await verifyB2PersistentRun(material, execution, verifyExecution);
-    if (release.profile === CREATOR_STUDIO_PROFILE) await readChain();
-    else await verifyPrerequisites(prerequisites);
+    if (release.profile === CREATOR_STUDIO_PROFILE) {
+      await readChain();
+      await verifyCreatorRollbackBeforeMutation(authority.webPrestate, captureWebPrestate);
+    } else await verifyPrerequisites(prerequisites);
     await requireBefore();
     await verifyFunction(contract);
     const launch = await prepareLaunch(contract);
@@ -2366,7 +2377,7 @@ async function readCreatorWebChain(options, release) {
     }
     const additional = versionIds.filter(id => !before.versionIds.includes(id));
     if (additional.length > 1 || (stage === 'web:promote' && additional.length !== 1)) throw new Error('blocked');
-    if (activeVersion === before.activeVersion && activeArtifactSha256 !== before.artifactSha256) throw new Error('blocked');
+    verifyCreatorWebPrestate(before, observed);
     if (additional.length === 0) {
       if (activeVersion !== before.activeVersion) throw new Error('blocked');
       return null;
@@ -2454,7 +2465,7 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
   const verifyPrerequisites = async ({ authority }) => {
     const { functionPrestate, migrationPrestate, successorCatalog, webPrestate } = authority;
     verifyB2FunctionBaselinePrestate(functionPrestate.items, policy);
-    if (webPrestate.artifactSha256 !== previousArtifact.sha256
+    if (webPrestate.artifactSha256 !== previousArtifact?.sha256
       || migrationPrestate.ledgerSha256 !== authority.financePrestate?.ledgerSha256) throw new Error('blocked');
     const progress = await captureProgress({ predecessor: migrationPrestate, migrations: catalog.migrations,
       includeInventory: true });
@@ -2497,7 +2508,8 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
       finance: finance.verification, baselineFinance, inventory: proof.inventory, lastMutationAt, runIds };
   }
   const readers = { captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback, observePostcheck,
-    readWeb: web.readWeb, captureWebPrestate: web.captureWebPrestate };
+    readWeb: web.readWeb, captureWebPrestate: web.captureWebPrestate,
+    ...(web.verifyRestoration ? { verifyRestoration: web.verifyRestoration } : {}) };
   if (!direct) return Object.freeze({ ...readers, preflight: web.preflight });
   const executeWeb = options => executeB2PersistentWebCheckpoint({ ...options, ...readers, material,
     verifyArtifact: () => verifyCreatorStudioWebBuild({ material, repositoryRoot: root, environment }),

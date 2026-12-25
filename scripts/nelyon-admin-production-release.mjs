@@ -599,6 +599,54 @@ function verifyCreatorUploadReceipt(receipt, request, candidate, modules) {
   }
 }
 
+// Only the native Worker version contains the old asset set. Hash the
+// observable modules/configuration separately, never claim a full asset hash.
+function creatorRollbackVersion(version, versionId) {
+  const { modules, main_module: mainModule, compatibility_date: compatibilityDate, compatibility_flags: flags = [] } = version;
+  const config = version.assets?.config;
+  if (version.id !== versionId || !UUID_PATTERN.test(versionId) || !/^\d{4}-\d{2}-\d{2}$/.test(compatibilityDate)
+    || !Array.isArray(flags) || flags.some(flag => typeof flag !== 'string')
+    || canonicalJson(version.bindings) !== canonicalJson(CREATOR_BINDINGS)
+    || !config || (config.base_path ?? '/') !== '/' || config.html_handling !== CREATOR_ASSET_CONFIG.html_handling
+    || config.not_found_handling !== CREATOR_ASSET_CONFIG.not_found_handling || config.run_worker_first !== true
+    || !Array.isArray(modules) || !modules.length || !modules.some(row => row.name === mainModule)
+    || new Set(modules.map(row => row.name)).size !== modules.length) fail('creator_web_rollback_version_invalid');
+  const inventory = modules.map(({ name, content_type: type, content_base64: encoded }) => {
+    const bytes = Buffer.from(encoded ?? '', 'base64');
+    if (!name || !type || !bytes.length || bytes.toString('base64') !== encoded) fail('creator_web_rollback_module_invalid');
+    return { name, type, sha256: sha256(bytes) };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  return { versionId, moduleSha256: sha256(canonicalJson(inventory)), configSha256: sha256(canonicalJson({
+    mainModule, compatibilityDate, flags, bindings: version.bindings, config, limits: version.limits ?? null,
+    placement: version.placement ?? null, observability: version.observability ?? null,
+  })) };
+}
+
+export function verifyCreatorWebPrestate(value, observation) {
+  const { worker, activeVersion, versionIds, artifactSha256, rollback } = value ?? {};
+  if (worker !== 'nelyon-web' || !UUID_PATTERN.test(activeVersion ?? '') || !Array.isArray(versionIds)
+    || !versionIds.includes(activeVersion) || new Set(versionIds).size !== versionIds.length
+    || versionIds.some(id => !UUID_PATTERN.test(id))) fail('creator_web_prestate_invalid');
+  if (!rollback) {
+    if (!SHA256_PATTERN.test(artifactSha256 ?? '')
+      || (observation && (observation.rollback || (parseActiveDeployment(observation.deployment) === activeVersion
+        && observation.activeArtifactSha256 !== artifactSha256)))) fail('creator_web_prestate_invalid');
+    return;
+  }
+  const { deploymentId, httpSha256, servedCount, redirectCount, missingCount, ...identity } = rollback;
+  if (artifactSha256 !== undefined || identity.versionId !== activeVersion || !UUID_PATTERN.test(deploymentId ?? '')
+    || ![identity.moduleSha256, identity.configSha256, identity.routingSha256, httpSha256].every(digest => SHA256_PATTERN.test(digest ?? ''))
+    || ![servedCount, redirectCount, missingCount].every(n => Number.isSafeInteger(n) && n >= 0)
+    || servedCount === 0) fail('creator_web_prestate_invalid');
+  if (observation) {
+    // After promotion only the immutable version and routing are re-readable.
+    const expected = parseActiveDeployment(observation.deployment) === activeVersion ? rollback : identity;
+    if (!observation.rollback || canonicalJson(observation.rollback) !== canonicalJson(expected)) {
+      fail('creator_web_rollback_drift');
+    }
+  }
+}
+
 /** A read-only observer unless the protected caller supplies the verified
  * build and Worker modules. The tag alone never authenticates assets.
  * https://developers.cloudflare.com/workers/static-assets/direct-upload/
@@ -632,7 +680,8 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
     }
     return Object.freeze({ sha256: value.sha256, files: Object.freeze(files) });
   };
-  const previous = inventory(previousArtifact), candidate = inventory(candidateArtifact);
+  const previous = previousArtifact === undefined ? null : inventory(previousArtifact);
+  const candidate = inventory(candidateArtifact);
   const worker = 'nelyon-web';
   const prefix = `/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${worker}`;
   const versionsPath = `/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/workers/${worker}/versions`;
@@ -699,8 +748,7 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
       }
       if (confirmedUpload && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
         !== CREATOR_CONTENT_TYPES.get(posix.extname(file.path))) blocked('creator_web_content_type_mismatch');
-      const expectedStatus = file.path === '404.html' ? 404 : 200;
-      if (response.status !== expectedStatus) blocked('creator_web_served_bytes_mismatch');
+      if (response.status !== 200) blocked('creator_web_served_bytes_mismatch');
       const body = await boundedBytes(response, file.bytes);
       if (body.length !== file.bytes || sha256(body) !== file.sha256) blocked('creator_web_served_bytes_mismatch');
     }
@@ -710,12 +758,80 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
     if (a.activeVersion !== b.activeVersion || canonicalJson(a.versionIds) !== canonicalJson(b.versionIds)
       || canonicalJson(a.deployment) !== canonicalJson(b.deployment)) blocked('creator_web_observation_drift');
   };
+  const readRollbackIdentity = async versionId => {
+    const [version, allowed, domains, subdomain] = await Promise.all([
+      api(versionsPath + '/' + versionId + '?include=modules'),
+      api(prefix + '/versions?deployable=true'),
+      api('/accounts/' + CLOUDFLARE_ACCOUNT_ID + '/workers/domains?service=' + worker),
+      api(prefix + '/subdomain'),
+    ]);
+    const deployable = allowed.result.items;
+    if (!Array.isArray(deployable) || deployable.filter(row => row.id === versionId).length !== 1) {
+      blocked('creator_web_rollback_unavailable');
+    }
+    const hosts = domains.result;
+    if (!Array.isArray(hosts) || hosts.length !== 2 || (domains.result_info?.total_pages ?? 1) !== 1
+      || hosts.some(row => row.service !== worker || row.environment !== 'production' || row.enabled !== true
+        || row.zone_name !== 'nelyon.app' || !/^[0-9a-f]{32}$/.test(row.zone_id))
+      || new Set(hosts.map(row => row.zone_id)).size !== 1
+      || hosts.map(row => row.hostname).sort().join(',') !== 'nelyon.app,www.nelyon.app'
+      || subdomain.result.enabled !== false || subdomain.result.previews_enabled !== false) {
+      blocked('creator_web_rollback_routes_invalid');
+    }
+    const routes = hosts.map(({ hostname, zone_id }) => ({ hostname, zone_id })).sort((a, b) => a.hostname.localeCompare(b.hostname));
+    return { ...creatorRollbackVersion(version.result, versionId), routingSha256: sha256(canonicalJson(routes)) };
+  };
+  const readRollback = async (before, versionId) => {
+    const identity = await readRollbackIdentity(versionId);
+    if (versionId !== before.activeVersion) return identity;
+    if (!UUID_PATTERN.test(before.deployment.id ?? '') || before.deployment.strategy !== 'percentage') {
+      blocked('creator_web_rollback_deployment_invalid');
+    }
+    const routes = [];
+    for (const file of candidate.files) {
+      const response = await fetchImpl(PRODUCTION_ORIGIN + file.urlPath, { method: 'GET', redirect: 'manual',
+        headers: { 'Cache-Control': 'no-cache', Accept: '*/*' }, signal: AbortSignal.timeout(ADMIN_HTTP_TIMEOUT_MS) });
+      const { status } = response;
+      if (file.redirectTo) {
+        const location = response.headers.get('location');
+        if (status !== 308 || location !== PRODUCTION_ORIGIN + file.redirectTo) blocked('creator_web_redirect_mismatch');
+        await response.body?.cancel();
+        routes.push([file.urlPath, status, location]);
+        continue;
+      }
+      // New Creator paths may be absent on the predecessor. The public
+      // /404 document itself is a normal file; an absent URL returns 404.
+      if (status !== 200 && !(status === 404 && file.path.startsWith('business/'))) {
+        blocked('creator_web_rollback_http_invalid');
+      }
+      const bytes = await boundedBytes(response, 16 * 1024 * 1024);
+      if (status === 200 && !bytes.length) blocked('creator_web_rollback_http_invalid');
+      routes.push([file.urlPath, status, response.headers.get('content-type'), sha256(bytes)]);
+    }
+    const count = status => routes.filter(row => row[1] === status).length;
+    return { ...identity, deploymentId: before.deployment.id, httpSha256: sha256(canonicalJson(routes)),
+      servedCount: count(200), redirectCount: count(308), missingCount: count(404) };
+  };
   const captureWebPrestate = async () => {
     const before = await snapshot();
-    const artifactSha256 = await served(previous);
+    const evidence = previous ? { artifactSha256: await served(previous) }
+      : { rollback: Object.freeze(await readRollback(before, before.activeVersion)) };
     sameSnapshot(before, await snapshot());
-    return Object.freeze({ worker, artifactSha256, activeVersion: before.activeVersion,
-      versionIds: Object.freeze(before.versionIds) });
+    const prestate = { worker, ...evidence, activeVersion: before.activeVersion, versionIds: Object.freeze(before.versionIds) };
+    verifyCreatorWebPrestate(prestate);
+    return Object.freeze(prestate);
+  };
+  // A native rollback creates a different deployment pointing at the saved
+  // version. Keep the deployment ID strict for normal release observations.
+  const verifyRestoration = async original => {
+    verifyCreatorWebPrestate(original);
+    const restored = await captureWebPrestate();
+    if (!original.rollback || !restored.rollback || restored.activeVersion !== original.activeVersion
+      || restored.rollback.deploymentId === original.rollback.deploymentId
+      || canonicalJson(restored.rollback) !== canonicalJson({ ...original.rollback, deploymentId: restored.rollback.deploymentId })) {
+      blocked('creator_web_restoration_mismatch');
+    }
+    return restored;
   };
   const checkRequest = request => {
     if (request?.worker !== worker || request.route !== '/creators/studio'
@@ -852,7 +968,9 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
       verifyUploadedVersionIdentity({ versionView, versionId: current, versionTag: request.versionTag,
         buildSha256: candidate.sha256 });
     }
-    const activeArtifactSha256 = await served(isPrevious ? previous : candidate, !isPrevious && Boolean(operations && receipt));
+    const rollback = previous ? undefined : await readRollback(before, request.previousVersion);
+    const activeArtifactSha256 = isPrevious ? (previous ? await served(previous) : undefined)
+      : await served(candidate, Boolean(operations && receipt));
     if (!isPrevious) {
       const shell = candidate.files.find(file => file.path === 'business/shell.html');
       if (!shell) blocked('creator_web_studio_shell_missing');
@@ -872,11 +990,13 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
       ...(row.annotations?.['workers/tag'] ? { annotations: { 'workers/tag': row.annotations['workers/tag'] } } : {}),
     }));
     return { worker, versions, deployment: before.deployment, versionView, activeArtifactSha256,
+      ...(rollback ? { rollback } : {}),
       ...(operations && receipt ? { uploadedArtifactSha256: candidate.sha256 } : {}) };
   };
-  if (operations) return Object.freeze({ captureWebPrestate, readWeb,
+  const readers = { captureWebPrestate, readWeb, ...(previous ? {} : { verifyRestoration }) };
+  if (operations) return Object.freeze({ ...readers,
     prepareUpload: operations.prepareUpload, preparePromotion: operations.preparePromotion });
-  return Object.freeze({ captureWebPrestate, readWeb,
+  return Object.freeze({ ...readers,
     preflight: Object.freeze({ result: 'BLOCKED', code: 'CREATOR_WEB_UNPROMOTED_ASSETS_UNVERIFIABLE',
       requiredMaterial: Object.freeze(['worker-module-inventory', 'provider-asset-manifest',
         'asset-upload-completion-receipts', 'version-attachment-receipt']) }) });

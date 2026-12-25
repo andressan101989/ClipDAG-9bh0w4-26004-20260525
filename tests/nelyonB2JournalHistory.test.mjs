@@ -795,7 +795,7 @@ test('locked-store pre-launch failure retires the unstamped migration reservatio
 
 // This profile shares the locked journal, owner review and renewable evidence
 // with the original B2 release. Only the synthetic provider state is mutable.
-async function creatorFixture() {
+async function creatorFixture({ nativeRollback = false } = {}) {
   const profile = CREATOR_STUDIO_PROFILE;
   const migrations = CREATOR_STUDIO_MIGRATION_NAMES.map(name => ({
     path: 'supabase/migrations/' + name + '.sql', version: name.slice(0, 14), sha256: sha256Hex(name),
@@ -839,7 +839,12 @@ async function creatorFixture() {
   const migrationPrestate = { ledgerSha256: ledger(0), cronSha256 };
   const activeVersion = '22222222-2222-4222-8222-222222222222';
   const webPrestate = { worker: 'nelyon-web', versionIds: [activeVersion], activeVersion,
-    artifactSha256: sha256Hex('previous-version') };
+    ...(nativeRollback ? { rollback: {
+      versionId: activeVersion, deploymentId: '44444444-4444-4444-8444-444444444444',
+      moduleSha256: sha256Hex('old code'), configSha256: sha256Hex('old config'),
+      routingSha256: sha256Hex('old domains'), httpSha256: sha256Hex('old responses'),
+      servedCount: 40, redirectCount: 13, missingCount: 4,
+    } } : { artifactSha256: sha256Hex('previous-version') }) };
   const successorCatalog = Array.from({ length: 7 }, (_, index) => sha256Hex('catalog:' + index));
   const items = functions.filter(item => item.name !== 'get-published-reel-playback').map(item => ({
     slug: item.name, status: 'ACTIVE', version: 4, verify_jwt: item.verify_jwt, ezbr_sha256: sha256Hex('prior:' + item.name),
@@ -900,8 +905,8 @@ test('Creator Studio fixes its profile at consent and rejects legacy, skipped or
   assert.deepEqual(await fixture.progress(), progress);
 });
 
-async function exerciseCreatorRelease({ loseUploadReceipt }) {
-  const fixture = await creatorFixture();
+async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = false }) {
+  const fixture = await creatorFixture({ nativeRollback });
   const { material } = fixture;
   const { migrations, functions } = material.manifest;
   const { ledger, cronSha256, successorCatalog, functionPrestate } = fixture;
@@ -912,8 +917,14 @@ async function exerciseCreatorRelease({ loseUploadReceipt }) {
   let catalogDrift = false;
   let loseSqlAck = true;
   let loseFunctionAck = true;
+  let rollbackDrift = false;
   const options = () => ({
     ...fixture.options(String(++runId)),
+    captureWebPrestate: async () => {
+      const observed = clone(fixture.webPrestate);
+      if (rollbackDrift) observed.rollback.configSha256 = sha256Hex('changed config');
+      return observed;
+    },
     captureProgress: async ({ predecessor, migrations: declared }) => {
       assert.deepEqual(declared, migrations);
       assert.deepEqual(predecessor, { ledgerSha256: ledger(0), cronSha256 });
@@ -982,6 +993,12 @@ async function exerciseCreatorRelease({ loseUploadReceipt }) {
   await assert.rejects(migrate);
   assert.deepEqual(launches, []);
   catalogDrift = false;
+  if (nativeRollback) {
+    rollbackDrift = true;
+    await assert.rejects(migrate, /creator_web_rollback_drift/u);
+    assert.deepEqual(launches, []);
+    rollbackDrift = false;
+  }
   await assert.rejects(migrate, /lost SQL acknowledgement/u);
   const pendingSql = (await fixture.progress()).checkpoints.at(-1);
   assert.equal(pendingSql.status, 'PENDING');
@@ -1000,6 +1017,12 @@ async function exerciseCreatorRelease({ loseUploadReceipt }) {
   catalogDrift = true;
   await assert.rejects(deploy);
   catalogDrift = false;
+  if (nativeRollback) {
+    rollbackDrift = true;
+    await assert.rejects(deploy, /creator_web_rollback_drift/u);
+    assert.deepEqual(launches, sqlStages.slice(0, -1));
+    rollbackDrift = false;
+  }
   await assert.rejects(deploy, /lost Edge acknowledgement/u);
   const pendingEdge = (await fixture.progress()).checkpoints.at(-1);
   assert.ok(pendingEdge.dispatchedAt);
@@ -1047,7 +1070,14 @@ async function exerciseCreatorRelease({ loseUploadReceipt }) {
       if (uploaded && !loseUploadReceipt) assert.equal(confirmation?.versionId, versionId);
       assert.equal(worker, web.worker);
       const version = { id: versionId, annotations: { tag: versionTag, message: 'b:' + web.artifactSha256 } };
-      return { worker, versions: [{ id: before.activeVersion }, ...(uploaded ? [version] : [])],
+      let rollback;
+      if (nativeRollback) {
+        const { versionId: priorId, moduleSha256, configSha256, routingSha256 } = before.rollback;
+        rollback = active === before.activeVersion ? clone(before.rollback)
+          : { versionId: priorId, moduleSha256, configSha256, routingSha256 };
+        if (rollbackDrift) rollback.moduleSha256 = sha256Hex('different code');
+      }
+      return { worker, rollback, versions: [{ id: before.activeVersion }, ...(uploaded ? [version] : [])],
         versionView: uploaded ? version : null, deployment: { versions: [{ version_id: active, percentage: 100 }] },
         uploadedArtifactSha256: uploadedSha, activeArtifactSha256: liveSha };
     },
@@ -1086,6 +1116,12 @@ async function exerciseCreatorRelease({ loseUploadReceipt }) {
     return;
   }
   await verified(publish, 'web:upload');
+  if (nativeRollback) {
+    rollbackDrift = true;
+    await assert.rejects(publish, /creator_web_rollback_drift/u);
+    assert.equal(active, before.activeVersion);
+    rollbackDrift = false;
+  }
   uploadedSha = sha256Hex('wrong version');
   await assert.rejects(publish);
   uploadedSha = web.artifactSha256;
@@ -1122,6 +1158,11 @@ async function exerciseCreatorRelease({ loseUploadReceipt }) {
   assert.equal(proof.catalogSha256, successorCatalog[6]);
   assert.deepEqual(proof.database.catalog, { count: 104, sha256: proof.catalogSha256 });
   assert.equal(proof.mutationRunIds.length, 16);
+  if (nativeRollback) {
+    rollbackDrift = true;
+    await assert.rejects(readPostcheck, /creator_web_rollback_drift/u);
+    rollbackDrift = false;
+  }
   liveSha = sha256Hex('drift after promotion');
   await assert.rejects(readPostcheck);
   liveSha = web.artifactSha256;
@@ -1135,6 +1176,9 @@ async function exerciseCreatorRelease({ loseUploadReceipt }) {
 
 test('Creator Studio resumes SQL and Edge receipts exactly once and activates only after all live readbacks',
   () => exerciseCreatorRelease({ loseUploadReceipt: false }));
+
+test('Creator Studio binds and rechecks a native Cloudflare rollback before promotion and at postcheck',
+  () => exerciseCreatorRelease({ loseUploadReceipt: false, nativeRollback: true }));
 
 test('Creator Studio blocks missing Cloudflare acknowledgements even with a matching tag and refuses replay',
   () => exerciseCreatorRelease({ loseUploadReceipt: true }));
