@@ -6,7 +6,8 @@ import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
 import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
 import { createProtectedB2JournalStore, executeB2PersistentPlanCheckpoint, executeB2PersistentGateCheckpoint,
   executeB2PersistentAuthorityCheckpoint, executeB2PersistentMigrationsCheckpoint,
-  executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint, verifyCreatorStudioWebBuild,
+  executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint, executeB2PersistentTerminalCheckpoint,
+  verifyCreatorStudioWebBuild,
   readCreatorStudioPostcheckInputs } from '../scripts/nelyon-private-authority-cli.mjs';
 import { canonicalJson, sha256Hex, CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_NAMES,
   CREATOR_STUDIO_FUNCTION_SCOPE } from '../scripts/nelyon-production-release.mjs';
@@ -920,6 +921,7 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   let rollbackDrift = false;
   const options = () => ({
     ...fixture.options(String(++runId)),
+    providerNativeArchiveProof: true,
     captureWebPrestate: async () => {
       const observed = clone(fixture.webPrestate);
       if (rollbackDrift) observed.rollback.configSha256 = sha256Hex('changed config');
@@ -947,7 +949,11 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
       assert.equal(inventoryRow.slug, contract.name);
       assert.equal(inventoryRow.version, expectedVersion);
       return { name: contract.name, version: expectedVersion, verifyJwt: inventoryRow.verify_jwt,
-        sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256 };
+        sourceSha256: contract.source_sha256, providerPackageSha256: inventoryRow.ezbr_sha256,
+        archiveReadback: { schemaVersion: 1, representation: 'PROVIDER_DECODED_ESZIP',
+          decodedSha256: sha256Hex('decoded:' + contract.name), decodedSize: 1024,
+          providerDeclaredEzbrSha256: inventoryRow.ezbr_sha256, providerDeclaredEzbrSize: 512,
+          deploymentId: 'aewwdlvbwpczqyvkwvvj_' + inventoryRow.id + '_' + expectedVersion } };
     },
     applyMigration: async ({ verifyMutation, dispatchApply, projection }) => {
       assert.deepEqual(projection, { migrations, targetVersion: migrations[index].version });
@@ -967,6 +973,7 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
       launches.push('function:' + contract.name);
       const previous = rows.find(row => row.slug === contract.name);
       const next = { slug: contract.name, status: 'ACTIVE', version: (previous?.version ?? 0) + 1,
+        id: '01010101-0202-0303-0404-' + sha256Hex(contract.name).slice(0, 12),
         verify_jwt: contract.verify_jwt, ezbr_sha256: sha256Hex('deployed:' + contract.name) };
       if (previous) Object.assign(previous, next);
       else rows.push(next);
@@ -1101,6 +1108,16 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   });
   const publish = () => executeB2PersistentWebCheckpoint(webOptions());
   const readPostcheck = () => readCreatorStudioPostcheckInputs(webOptions());
+  const closePostcheck = () => executeB2PersistentTerminalCheckpoint({ ...webOptions(), stage: 'postcheck',
+    observe: async ({ binding, lastMutationAt, runIds, web: liveWeb }) => {
+      const proof = await readPostcheck();
+      assert.deepEqual(binding, { ...proof.binding, previous: {} });
+      assert.equal(lastMutationAt, proof.lastMutationAt);
+      assert.deepEqual(liveWeb, proof.web);
+      assert.ok(proof.mutationRunIds.every(id => runIds.includes(id)));
+      return { result: 'POSTCHECK_VERIFIED', ...proof.binding, operation: { web: liveWeb } };
+    },
+  });
   await assert.rejects(readPostcheck);
   localSha = sha256Hex('wrong build');
   await assert.rejects(publish);
@@ -1116,6 +1133,8 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
     return;
   }
   await verified(publish, 'web:upload');
+  await assert.rejects(closePostcheck);
+  assert.equal((await fixture.progress()).checkpoints.at(-1).stage, 'web:upload');
   if (nativeRollback) {
     rollbackDrift = true;
     await assert.rejects(publish, /creator_web_rollback_drift/u);
@@ -1139,6 +1158,11 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   assert.equal(progress.status, 'OPEN');
   assert.equal(progress.approvalReference.runId, '9020');
   await assert.rejects(readCreatorStudioPostcheckInputs({ ...webOptions(), verifyPrerequisites: async () => undefined }));
+  await assert.rejects(readCreatorStudioPostcheckInputs({ ...webOptions(), providerNativeArchiveProof: false }));
+  await assert.rejects(readCreatorStudioPostcheckInputs({ ...webOptions(), readback: async input => {
+    const value = await options().readback(input);
+    return { ...value, archiveReadback: { ...value.archiveReadback, decodedSha256: sha256Hex('different archive') } };
+  } }));
   const proof = await readPostcheck();
   assert.deepEqual(proof.web, { worker: web.worker, route: web.route, versionId, artifactSha256: web.artifactSha256 });
   assert.equal(proof.binding.authoritySha256, progress.checkpoints.find(entry => entry.stage === 'authority').expectedPostStateSha256);
@@ -1172,6 +1196,17 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   target.ezbr_sha256 = sha256Hex('drift after promotion');
   await assert.rejects(readPostcheck);
   assert.deepEqual(await fixture.progress(), progress);
+  if (nativeRollback) {
+    await assert.rejects(closePostcheck);
+    target.ezbr_sha256 = packageDigest;
+    const postcheck = await verified(closePostcheck, 'postcheck');
+    assert.deepEqual(await verified(closePostcheck, 'postcheck'), postcheck);
+    const release = await fixture.progress();
+    assert.equal(release.checkpoints.at(-1).stage, 'postcheck');
+    assert.equal(release.status, 'OPEN');
+    liveSha = sha256Hex('unverified active version');
+    await assert.rejects(closePostcheck);
+  }
 }
 
 test('Creator Studio resumes SQL and Edge receipts exactly once and activates only after all live readbacks',

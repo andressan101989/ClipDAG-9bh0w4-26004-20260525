@@ -65,7 +65,7 @@ test('Creator Studio compiler binds exact candidate migrations functions config 
 });
 
 test('Creator Studio readbacks bind to the reviewed Git material and never authorize an unverified web version', async () => {
-  const { prepareB2ReleaseMaterialScope } = await import('../scripts/nelyon-private-authority-issuer.mjs');
+  const { prepareB2ReleaseMaterialScope, prepareProtectedB2ReleaseMaterial } = await import('../scripts/nelyon-private-authority-issuer.mjs');
   const { createCreatorStudioReadbacks } = await import('../scripts/nelyon-private-authority-cli.mjs');
   const repositoryRoot = fileURLToPath(root);
   const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
@@ -75,6 +75,12 @@ test('Creator Studio readbacks bind to the reviewed Git material and never autho
   const candidateArtifact = { files: [asset], sha256: hash(JSON.stringify([[asset.path, asset.sha256]])) };
   const material = prepareB2ReleaseMaterialScope({ repositoryRoot, approvedSha, approvedTreeSha, profile: gate.CREATOR_STUDIO_PROFILE,
     integrationBaseSha: '55c92bcd97a9aaa708bc2805db70daf12438582d', webArtifactSha256: candidateArtifact.sha256 });
+  const reviewed = prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha, webArtifactSha256: candidateArtifact.sha256 });
+  assert.equal(reviewed.scope.integrationBaseSha, policy.baseline.sha);
+  assert.equal(reviewed.scope.reviewedSourceTreeSha, approvedTreeSha);
+  assert.deepEqual(reviewed.manifest, material.manifest);
+  assert.throws(() => prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha }));
+  assert.throws(() => prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha, webArtifactSha256: 'mismatch' }));
   const input = { material, repositoryRoot, policy, candidateArtifact, previousArtifact: candidateArtifact,
     environment: { SUPABASE_ACCESS_TOKEN: 'synthetic-supabase-token', CLOUDFLARE_API_TOKEN: 'synthetic-cloudflare-token' },
     fetchImpl: async () => assert.fail('The local wrapper must not contact a provider') };

@@ -12,12 +12,14 @@ import {
   CREATOR_STUDIO_PROFILE,
   CREATOR_STUDIO_FUNCTION_SCOPE,
   CREATOR_STUDIO_MIGRATION_VERSIONS,
+  CREATOR_STUDIO_MIGRATION_NAMES,
   canonicalJson,
   parseB2ReleaseDescriptor,
   parseFunctionConfig,
   validatePolicy,
 } from './nelyon-production-release.mjs';
-import { verifyB2AuthorityObservation, verifyFreshB2ReleaseEvidence } from './nelyon-production-snapshot-adapter.mjs';
+import { prepareCreatorStudioCatalog, prepareCreatorStudioCatalogEvidence,
+  verifyB2AuthorityObservation, verifyFreshB2ReleaseEvidence } from './nelyon-production-snapshot-adapter.mjs';
 import {
   B2_ADVISOR_AUTHORIZATION_CONTRACT_SHA256,
   B2_ADVISOR_CHANGED_OBJECT_IDENTITIES,
@@ -539,12 +541,15 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
         ['authority', 'Prepare B2 technical authority with persistent consent'],
         ['migrations', 'Apply reviewed B2 migration with persistent consent'],
         ['functions', 'Deploy reviewed B2 functions with persistent consent'],
+        ['web', 'Verify and publish Creator Studio web with persistent consent'],
         ['postcheck', 'Verify B2 production postcheck with persistent consent'],
         ['baseline', 'Reconcile protected B2 baseline with persistent consent'],
         ['final-plan', 'Verify final B2 plan with persistent consent'],
       ]).get(stage);
       if (!jobName) reject();
       const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
+      if (stage === 'web' && scope.profile !== CREATOR_STUDIO_PROFILE) reject();
+      if (scope.profile === CREATOR_STUDIO_PROFILE && keys.includes('runtimeCorrectionSha')) reject();
       const runtimeAnchorSha = input.runtimeCorrectionSha ?? scope.reviewedSourceSha;
       if (keys.includes('runtimeCorrectionSha') && (!['migrations', 'functions', 'postcheck', 'baseline', 'final-plan'].includes(stage)
         || typeof runtimeAnchorSha !== 'string' || !SHA40.test(runtimeAnchorSha)
@@ -2539,6 +2544,28 @@ function buildCreatorStudioMaterial(input, policy) {
     runtimeClosureSha256: reviewedRuntimeClosure(root, approvedSha).closure_sha256 };
 }
 
+/** Re-derive the protected material from the reviewed tree at all three
+ * boundaries (review, registration and execution). A Creator candidate must
+ * include the byte identity from its own build, never fall back to B2.
+ */
+export function prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha, webArtifactSha256 }) {
+  if (!SHA40.test(approvedSha ?? '')) reject();
+  const root = realpathSync(repositoryRoot);
+  const approvedTreeSha = gitText(root, ['rev-parse', approvedSha + '^{tree}']).trim();
+  const policy = parseJson(gitBlob(root, approvedSha, BASELINE_POLICY_PATH));
+  validatePolicy(policy);
+  const candidate = gitText(root, ['ls-tree', '--name-only', approvedSha, '--',
+    'supabase/migrations/' + CREATOR_STUDIO_MIGRATION_NAMES.at(-1) + '.sql']).trim();
+  if (candidate) {
+    if (typeof webArtifactSha256 !== 'string' || !HEX64.test(webArtifactSha256)) reject();
+    return prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha, approvedTreeSha,
+      integrationBaseSha: policy.baseline.sha, profile: CREATOR_STUDIO_PROFILE, webArtifactSha256 });
+  }
+  if (webArtifactSha256 !== undefined && webArtifactSha256 !== '') reject();
+  return prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha, approvedTreeSha,
+    integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+}
+
 /** Prepare the public owner-review document without contacting providers. */
 export function prepareB2ReleaseMaterialScope(input) {
   const creator = Object.hasOwn(plain(input), 'profile');
@@ -2601,8 +2628,28 @@ export function createB2PersistentAuthorityPreparation({ input, material, approv
     || canonicalJson(approved.scope) !== canonicalJson(material.scope)
     || input.approvedSha !== approved.scope.reviewedSourceSha
     || input.approvedTreeSha !== approved.scope.reviewedSourceTreeSha) reject();
-  // The single-migration B2 proof cannot authenticate a Creator Studio catalog.
-  if (approved.scope.profile) reject();
+  if (approved.scope.profile === CREATOR_STUDIO_PROFILE) {
+    // A caller cannot pass an inventory or a digest in place of the Git-derived capability.
+    capabilityState(reviewedB2FunctionManifests, material);
+    const { repositoryRoot, approvedSha, approvedTreeSha, integrationBaseSha } = input;
+    const reviewed = prepareB2ReleaseMaterialScope({ repositoryRoot, approvedSha, approvedTreeSha, integrationBaseSha,
+      profile: CREATOR_STUDIO_PROFILE, webArtifactSha256: material.manifest.web.artifactSha256 });
+    if (canonicalJson(reviewed) !== canonicalJson(material)) reject();
+    const catalog = prepareCreatorStudioCatalog({ repositoryRoot, approvedSha, migrations: reviewed.manifest.migrations });
+    let successorCatalog;
+    return async observation => {
+      const observed = verifyB2AuthorityObservation(observation, approved.scope.profile);
+      if (observed.approvedSha !== approvedSha || observed.approvedTreeSha !== approvedTreeSha) reject();
+      if (!successorCatalog) {
+        const { runCreatorStudioDisposableCatalogProof } = await import('./prove-web-control-centers-signed-reel-candidate-disposable.mjs');
+        const proof = await runCreatorStudioDisposableCatalogProof({ catalog });
+        successorCatalog = prepareCreatorStudioCatalogEvidence({ catalog, states: proof.states });
+      }
+      return { approvedSha, publicContractSha256: reviewed.scope.publicContractSha256, successorCatalog,
+        functionPrestate: observed.functionInventory, securityAdvisor: observed.securityAdvisor };
+    };
+  }
+  if (approved.scope.profile !== undefined) reject();
   let prepared;
   let proofs;
   return observation => {

@@ -3499,13 +3499,64 @@ function creatorCatalogFixture(adapter) {
     ['function', 'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text,text)', sha256('fixture-stream-reservation')],
     ['relation', 'private.publication_drafts', sha256('fixture-owner-and-grants')],
   ];
-  const before = { records, policy: null };
+  const before = { records, policy: null, advisor: [] };
   const installed = {
     records: [...records, ['relation', 'private.publication_reel_schedule_policy', sha256('fixture-policy')]],
+    advisor: [['relation', 'private.publication_reel_schedule_policy']],
     policy: ['not_proven', false, 'stream_require_signed_urls_transition', 1, '0'.repeat(64), 5, 5],
   };
   return { input, catalog, before, installed };
 }
+
+test('Creator Studio closure accepts only the exact matched catalog and its independently derived Advisor delta', async () => {
+  const adapter = await loadAdapter();
+  const { catalog, installed } = creatorCatalogFixture(adapter);
+  const { capture, previous, pending, baseline, cron } = creatorMigrationFixture(adapter);
+  const sql = adapter.creatorStudioCatalogQuery(catalog, 6);
+  const names = pattern => [...sql.match(pattern)[1].matchAll(/'([^']+)'/gu)].map(match => match[1]);
+  const relations = names(/relname in \(([^)]+)\)/u);
+  const routines = names(/proname in \(([^)]+)\)/u);
+  const records = [...installed.records];
+  for (const identity of relations) {
+    if (!records.some(row => row[1] === identity)) records.push(['relation', identity, sha256(identity)]);
+  }
+  for (const name of routines) {
+    if (!records.some(row => row[1].startsWith(name + '('))) records.push(['function', name + '()', sha256(name)]);
+  }
+  const activation = gitSql(catalog.migrations.at(-1).path).toString().match(/evidence_digest='([a-f0-9]{64})'/u)[1];
+  const snapshot = { records, advisor: installed.advisor,
+    policy: ['proven', true, 'signed_post_authorization_v1', 1, activation, 5, 5] };
+  const body = [{ snapshot }];
+  const expectedSha256 = adapter.readCreatorStudioCatalogSnapshot({ catalog, index: 6, body }).catalogSha256;
+  const readback = await adapter.captureCreatorStudioCatalog({ catalog, index: 6, expectedSha256, token: 'fixture-secret',
+    fetchImpl: async () => jsonResponse(body, 201) });
+  const progress = await capture({ rows: [...previous, ...pending], includeInventory: true });
+  const database = { ...progress, catalog: adapter.creatorStudioCatalogReceipt(readback) };
+  const pre = { name: 'auth_mfa', level: 'WARN', facing: 'EXTERNAL', categories: ['SECURITY'],
+    metadata: { type: 'auth', entity: 'mfa' } };
+  const added = { name: 'rls_enabled_no_policy', level: 'INFO', facing: 'EXTERNAL', categories: ['SECURITY'],
+    metadata: { schema: 'private', name: 'publication_reel_schedule_policy', type: 'table' } };
+  const securityAdvisor = adapter.normalizeB2AuthoritySecurityAdvisor({ lints: [pre] });
+  const historicalAdvisorItems = securityAdvisor.baselineItems;
+  baseline.evidence_digests.cron_security = sha256(canonicalJson({ complete: true,
+    cron: adapter.projectCronBaselineItems(cron.items, true), security_findings: historicalAdvisorItems }));
+  const authority = { approvedSha: catalog.approvedSha, securityAdvisor,
+    successorCatalog: [...pending.map(row => sha256(row.version)), expectedSha256],
+    migrationPrestate: { ledgerSha256: sha256(canonicalJson(previous)), historicalAdvisorItems, cronSha256: progress.cronSha256 } };
+  const input = { authority, database, policy: { baseline }, advisorBody: { lints: [added, pre] },
+    effectiveExceptions: [], attestedRpcIdentities: new Set() };
+  const project = changes => adapter.projectCreatorStudioAdvisorBaseline({ ...input, ...changes });
+  assert.deepEqual(project({}).security_findings, adapter.normalizeSecurityAdvisors(input.advisorBody).items);
+  for (const lints of [[pre], [added], [pre, added, { ...pre, name: 'unexpected' }],
+    [pre, { ...added, metadata: { ...added.metadata, name: 'unreviewed' } }]]) {
+    assert.throws(() => project({ advisorBody: { lints } }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  }
+  for (const change of [{ catalog: { ...database.catalog } }, { index: 5 }, { cronSha256: sha256('other') },
+    { ledgerSha256: sha256('other') }]) {
+    assert.throws(() => project({ database: { ...database, ...change } }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  }
+  assert.throws(() => project({ authority: { ...authority, approvedSha: 'a'.repeat(40) } }), { code: 'REMOTE_POSTCHECK_FAILED' });
+});
 
 test('Creator Studio catalog preparation binds the exact Git blobs and only the two fixed SQL forms', async () => {
   const adapter = await loadAdapter();
@@ -3549,6 +3600,12 @@ test('Creator Studio readback compares the same local fingerprint using only the
     assert.deepEqual(captured, { index, catalogSha256: expectedSha256, recordCount: snapshot.records.length,
       activation: snapshot.policy?.[0] ?? null, matches: true });
     assert.equal(await adapter.verifyCreatorStudioCatalog(options), expectedSha256);
+    assert.deepEqual(adapter.creatorStudioCatalogReceipt(captured), { count: snapshot.records.length, sha256: expectedSha256 });
+    assert.throws(() => adapter.creatorStudioCatalogReceipt({ ...captured }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+    const other = { ...snapshot, advisor: [['relation', 'private.publication_drafts']] };
+    const mismatched = await adapter.captureCreatorStudioCatalog({ ...options, fetchImpl: async () => jsonResponse([{ snapshot: other }], 201) });
+    assert.equal(mismatched.matches, false);
+    assert.throws(() => adapter.creatorStudioCatalogReceipt(mismatched), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
     const changed = structuredClone(snapshot);
     changed.records[0][2] = sha256('changed ACL or definition');
     const drift = { ...options, fetchImpl: async () => jsonResponse([{ snapshot: changed }], 201) };
