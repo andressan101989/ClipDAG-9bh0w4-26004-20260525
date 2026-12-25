@@ -1089,6 +1089,7 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
   assert.ok(progress.checkpoints.every(entry => entry.status === 'VERIFIED'));
   assert.equal(progress.status, 'OPEN');
   assert.equal(progress.approvalReference.runId, '9020');
+  await assert.rejects(readCreatorStudioPostcheckInputs({ ...webOptions(), verifyPrerequisites: async () => undefined }));
   const proof = await readPostcheck();
   assert.deepEqual(proof.web, { worker: web.worker, route: web.route, versionId, artifactSha256: web.artifactSha256 });
   assert.deepEqual(proof.binding.migrationReceiptSha256s, sqlStages.map(stage =>

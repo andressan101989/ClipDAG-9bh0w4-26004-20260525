@@ -3445,6 +3445,12 @@ test('Creator Studio migration progress accepts every exact prefix and binds the
       index, ledgerSha256: sha256(canonicalJson(rows)), cronSha256: sha256(canonicalJson(cron)),
     });
   }
+  const complete = await capture({ rows: [...previous, ...pending], includeInventory: true });
+  assert.equal(complete.index, pending.length);
+  assert.equal(complete.ledger.sha256, complete.ledgerSha256);
+  assert.deepEqual(complete.cron, cron);
+  assert.equal(complete.cronSha256, sha256(canonicalJson(complete.cron)));
+  await assert.rejects(capture({ includeInventory: 'yes' }));
   const unrelated = { ...cron.items[0], jobid: '58', jobname: 'other', command_sha256: sha256('other'),
     legacy_normalized_command_sha256: sha256('other') };
   const changed = await capture({ jobs: [...cron.items, unrelated] });

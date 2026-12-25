@@ -2400,7 +2400,12 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     || sha256Hex(canonicalJson(manifest)) !== scope.manifestSha256) throw new Error('blocked');
   const functionManifest = readReviewedB2FunctionManifest(material);
   const root = realpathSync(repositoryRoot);
-  const policyBytes = boundedRead(path.join(root, '.github', 'nelyon-production-release-policy.json'), 2 * 1024 * 1024);
+  // Use the policy committed with the approved release as the predecessor.
+  // The separate successor verification must still authenticate current main.
+  const policyBytes = execFileSync('git', ['--no-replace-objects', 'show',
+    scope.reviewedSourceSha + ':.github/nelyon-production-release-policy.json'], {
+    cwd: root, maxBuffer: 2 * 1024 * 1024, stdio: 'pipe', timeout: 15_000,
+  });
   if (sha256Hex(policyBytes) !== scope.policySha256 || canonicalJson(jsonBytes(policyBytes)) !== canonicalJson(policy)) {
     throw new Error('blocked');
   }
@@ -2409,8 +2414,8 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     token: environmentText(environment, 'CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]{20,512}$/u) });
   const catalog = prepareCreatorStudioCatalog({ repositoryRoot: root, approvedSha: scope.reviewedSourceSha,
     migrations: manifest.migrations });
-  const captureProgress = ({ predecessor, migrations }) => captureCreatorStudioMigrationProgress({
-    token, fetchImpl, baseline: policy.baseline, migrations, predecessorSha256: predecessor.ledgerSha256,
+  const captureProgress = ({ predecessor, migrations, includeInventory = false }) => captureCreatorStudioMigrationProgress({
+    token, fetchImpl, baseline: policy.baseline, migrations, predecessorSha256: predecessor.ledgerSha256, includeInventory,
   });
   const verifyCatalog = async ({ index, migrations }) => {
     if (canonicalJson(migrations) !== canonicalJson(catalog.migrations)) throw new Error('blocked');
@@ -2421,7 +2426,8 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     verifyB2FunctionBaselinePrestate(functionPrestate.items, policy);
     if (webPrestate.artifactSha256 !== previousArtifact.sha256
       || migrationPrestate.ledgerSha256 !== authority.financePrestate?.ledgerSha256) throw new Error('blocked');
-    const progress = await captureProgress({ predecessor: migrationPrestate, migrations: catalog.migrations });
+    const progress = await captureProgress({ predecessor: migrationPrestate, migrations: catalog.migrations,
+      includeInventory: true });
     const observed = await captureCreatorStudioCatalog({ token, fetchImpl, catalog, index: progress.index,
       expectedSha256: successorCatalog[progress.index] });
     if (!observed.matches || progress.cronSha256 !== migrationPrestate.cronSha256) throw new Error('blocked');
@@ -2434,7 +2440,32 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     return captureReviewedB2FunctionReadback({ ...target, projectRef: scope.projectRef,
       contract: source, token, fetchImpl, readArchive: readB2EdgeArchive });
   };
-  return Object.freeze({ captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback,
+  async function observePostcheck(options) {
+    const { approval, execution, store } = options;
+    const provider = { token, fetchImpl };
+    const inputs = { ...options, material, captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback,
+      readWeb: web.readWeb };
+    const proof = await readCreatorStudioPostcheckInputs(inputs);
+    const { authority, database, lastMutationAt, binding } = proof;
+    const { cron, ledger, catalog: expectedCreatorCatalog } = database;
+    if (ledger?.sha256 !== proof.ledgerSha256 || sha256Hex(canonicalJson(cron)) !== proof.cronSha256) throw new Error('blocked');
+    const observed = await captureB2ReleaseCronOperation({ ...provider, cron, after: lastMutationAt });
+    if (observed === null) return null;
+    const tick = verifyV2CronOperation(observed, { cron, after: lastMutationAt });
+    const release = await createB2ReleaseConsentControl(store).readReleaseProgress(approval);
+    const runIds = [...new Set([authority.financePrestate.runId, ...proof.mutationRunIds,
+      ...release.checkpoints.map(entry => entry.runId), execution.runId])]
+      .sort((left, right) => left.length - right.length || left.localeCompare(right));
+    const finance = await captureB2ReleaseFinancePostcheck({ ...provider, policy, releaseId: material.releaseId,
+      runIds, ledgerSha256: proof.ledgerSha256, predecessor: authority.financePrestate });
+    const confirmed = await readCreatorStudioPostcheckInputs(inputs);
+    if (canonicalJson(confirmed.binding) !== canonicalJson(binding)
+      || canonicalJson(confirmed.database) !== canonicalJson(database)
+      || canonicalJson(confirmed.web) !== canonicalJson(proof.web)) throw new Error('blocked');
+    return { binding, expectedCreatorCatalog, ledger, cron, tick, web: proof.web,
+      finance: finance.verification, inventory: proof.inventory, lastMutationAt, runIds };
+  }
+  return Object.freeze({ captureProgress, verifyCatalog, verifyPrerequisites, readRows, readback, observePostcheck,
     readWeb: web.readWeb, captureWebPrestate: web.captureWebPrestate, preflight: web.preflight });
 }
 
@@ -2472,11 +2503,11 @@ export async function readCreatorStudioPostcheckInputs(options) {
     artifactSha256: receipt.artifactSha256 };
   const lastMutationAt = prior.verifiedAt;
   const mutationRunIds = [...new Set(mutations.map(entry => entry.runId))];
-  if (edge.database && (edge.database.index !== sql.verified.length
+  if (!edge.database || edge.database.index !== sql.verified.length
     || edge.database.ledgerSha256 !== sql.previous.ledgerSha256
     || edge.database.cronSha256 !== sql.previous.cronSha256
     || edge.database.catalog?.sha256 !== sql.previous.catalogSha256
-    || !Number.isSafeInteger(edge.database.catalog.count) || edge.database.catalog.count < 1)) {
+    || !Number.isSafeInteger(edge.database.catalog.count) || edge.database.catalog.count < 1) {
     throw new Error('blocked');
   }
   return { binding, web, lastMutationAt, mutationRunIds, database: edge.database,

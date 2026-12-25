@@ -7875,9 +7875,10 @@ export async function verifyCreatorStudioCatalog(options) {
 /** Observe a verified B2 predecessor plus an exact prefix of the reviewed
  * Creator Studio migrations. The caller binds the complete cron digest across
  * checkpoints. A provider ledger identifies rows, not the executed SQL bytes. */
-export async function captureCreatorStudioMigrationProgress({ token, fetchImpl, baseline, migrations, predecessorSha256 }) {
+export async function captureCreatorStudioMigrationProgress({ token, fetchImpl, baseline, migrations,
+  predecessorSha256, includeInventory = false }) {
   const rejectLedger = () => fail('INVALID_REMOTE_INVENTORY', 'Creator Studio migration history differs from the reviewed scope');
-  if (baseline?.latest_migration !== B2_INSTALLED_MIGRATION
+  if (typeof includeInventory !== 'boolean' || baseline?.latest_migration !== B2_INSTALLED_MIGRATION
     || !Number.isSafeInteger(baseline.migration_count) || baseline.migration_count < 1
     || typeof predecessorSha256 !== 'string' || !HASH_PATTERN.test(predecessorSha256)
     || !Array.isArray(migrations) || migrations.length !== CREATOR_STUDIO_MIGRATION_VERSIONS.length) rejectLedger();
@@ -7908,7 +7909,8 @@ export async function captureCreatorStudioMigrationProgress({ token, fetchImpl, 
   verifyCronSnapshotTransition({ ...cron, count: otherJobs.length, items: otherJobs }, cron, transition);
   const confirmed = await readB2ReleaseMigrationLedger({ token, fetchImpl });
   if (confirmed.sha256 !== ledger.sha256) rejectLedger();
-  return Object.freeze({ index, ledgerSha256: ledger.sha256, cronSha256: sha256(canonicalJson(cron)) });
+  return Object.freeze({ index, ledgerSha256: ledger.sha256, cronSha256: sha256(canonicalJson(cron)),
+    ...(includeInventory ? { ledger, cron } : {}) });
 }
 
 function verifyB2ReleaseCronBaseline(cron, baseline, advisorBaselineItems) {
