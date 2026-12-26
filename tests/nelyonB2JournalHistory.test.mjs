@@ -7,7 +7,7 @@ import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '.
 import { createProtectedB2JournalStore, executeB2PersistentPlanCheckpoint, executeB2PersistentGateCheckpoint,
   executeB2PersistentAuthorityCheckpoint, executeB2PersistentMigrationsCheckpoint,
   executeB2PersistentFunctionCheckpoint, executeB2PersistentWebCheckpoint, executeB2PersistentTerminalCheckpoint,
-  verifyCreatorStudioWebBuild,
+  verifyCreatorStudioNpmBytes, verifyCreatorStudioWebBuild,
   readCreatorStudioPostcheckInputs } from '../scripts/nelyon-private-authority-cli.mjs';
 import { canonicalJson, sha256Hex, CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_NAMES,
   CREATOR_STUDIO_FUNCTION_SCOPE } from '../scripts/nelyon-production-release.mjs';
@@ -872,6 +872,17 @@ async function creatorFixture({ nativeRollback = false } = {}) {
   return { material, approval, network, renewal, options, ledger, cronSha256, successorCatalog, functionPrestate, webPrestate,
     progress: () => control.readReleaseProgress(approval) };
 }
+
+test('Creator Studio pins the exact bundled npm bytes for each supported platform', () => {
+  const linux = Buffer.from("#!/usr/bin/env node\nrequire('../lib/cli.js')(process)\n");
+  const windows = Buffer.from(linux.toString().replaceAll('\n', '\r\n'));
+  verifyCreatorStudioNpmBytes('linux', linux);
+  verifyCreatorStudioNpmBytes('win32', windows);
+  assert.throws(() => verifyCreatorStudioNpmBytes('win32', linux), { message: 'blocked' });
+  assert.throws(() => verifyCreatorStudioNpmBytes('linux', windows), { message: 'blocked' });
+  assert.throws(() => verifyCreatorStudioNpmBytes('linux', Buffer.concat([linux, Buffer.from(' ')])), { message: 'blocked' });
+  assert.throws(() => verifyCreatorStudioNpmBytes('darwin', linux), { message: 'blocked' });
+});
 
 test('Creator Studio refuses an arbitrary npm executable before touching the build', async () => {
   await assert.rejects(verifyCreatorStudioWebBuild({

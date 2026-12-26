@@ -2341,6 +2341,14 @@ async function readProtectedCreatorBuild(material, repositoryRoot) {
   return { ...verified, approvedSha: material.scope.reviewedSourceSha, sourceSha256: material.manifest.web.sourceSha256 };
 }
 
+export function verifyCreatorStudioNpmBytes(platform, bytes) {
+  // The official Node 24.21.0 bundles use CRLF on Windows and LF on Linux.
+  const digest = sha256Hex(bytes);
+  if ((platform === 'win32' && digest === '3ce7cba6f5128dd5f54c98b6a5036b0f850496878cc2e21044b675fe3c594e3e')
+    || (platform === 'linux' && digest === '8e5f6f3429f8cdbe693cdc29904e9d5a7b127a494bd15c804bd54c7403bfcbe7')) return;
+  throw new Error('blocked');
+}
+
 /** Rebuild the two SPAs from the clean, reviewed checkout. Only the public
  * Supabase configuration enters the build; deployment credentials stay out. */
 export async function verifyCreatorStudioWebBuild({ material, repositoryRoot, npmEntrypoint, environment }) {
@@ -2350,10 +2358,10 @@ export async function verifyCreatorStudioWebBuild({ material, repositoryRoot, np
   const bundledNpm = path.join(npmRoot, 'node_modules', 'npm', 'bin', 'npm-cli.js');
   if (scope.profile !== CREATOR_STUDIO_PROFILE || process.versions.node !== '24.21.0'
     || (npmEntrypoint !== undefined && (!path.isAbsolute(npmEntrypoint) || path.normalize(npmEntrypoint) !== bundledNpm))
-    || realpathSync(bundledNpm) !== bundledNpm
-    || sha256Hex(readFileSync(bundledNpm)) !== '3ce7cba6f5128dd5f54c98b6a5036b0f850496878cc2e21044b675fe3c594e3e') {
+    || realpathSync(bundledNpm) !== bundledNpm) {
     throw new Error('blocked');
   }
+  verifyCreatorStudioNpmBytes(process.platform, readFileSync(bundledNpm));
   const root = verifyCreatorStudioGitSource(material, repositoryRoot);
   const { resolvePublicSupabaseBuildEnv } = await import('../shared/web-deployment/publicSupabaseBuildEnv.mjs');
   const config = await resolvePublicSupabaseBuildEnv({ environment, loadFallbackFile: false });
