@@ -49,7 +49,7 @@
       },
       {
         "path": "scripts/nelyon-private-authority-cli.mjs",
-        "sha256": "658168b93b970c1562ec369a812e008675e5da10862113eb38a3ed1741e87877"
+        "sha256": "6ac9ab8657e9fd9d6999545105689d120319fd0b9a5c7ef456b5e9dcac62b6fa"
       },
       {
         "path": "scripts/nelyon-private-authority-issuer.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "565512909ac528a4a24ad52ae2959d8155b1b7bff0b44ff53d98aa4579d7488a"
+    "closure_sha256": "e4709a34079d36e5a9d2d05e5bac081334be87e0535ca96702c7212f2bf46d23"
   },
   "proposed_members": [
     {
@@ -129,7 +129,7 @@
     },
     {
       "path": "scripts/nelyon-private-authority-cli.mjs",
-      "sha256": "658168b93b970c1562ec369a812e008675e5da10862113eb38a3ed1741e87877"
+      "sha256": "6ac9ab8657e9fd9d6999545105689d120319fd0b9a5c7ef456b5e9dcac62b6fa"
     },
     {
       "path": "scripts/nelyon-production-release.mjs",
