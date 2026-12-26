@@ -28,6 +28,7 @@ function harness({capability=true,projection=detail,links=[link],assets=[asset],
     async rpc(name,args){rpcCalls.push({name,args});if(name==='admin_actor_has_capability')return{data:capability,error:null};assert.equal(name,'get_admin_story_detail');return{data:projection,error:null}}};
   const db={from(table){privilegedReads++;return rowsChain(table==='video_asset_links'?links:assets)}};
   const modules={
+    '../_shared/publishedReelPlayback.ts':{getPublishedReelPlaybackGrant:()=>{throw new Error('unexpected_published_reel_grant');}},
     '../_shared/mediaAuth.ts':{authenticatedUser:async()=>({id:otherId}),authenticatedClient:()=>caller,admin:()=>db,corsHeaders:{},json:(body,status=200)=>new Response(JSON.stringify(body),{status})},
     '../_shared/premiumStreamSecurity.ts':{CREATOR_PREMIUM_STREAM_PURPOSE:'creator_premium_video',STORY_STREAM_PURPOSE:'story_video',isPrivateStreamPurpose:purpose=>['story_video','creator_premium_video'].includes(purpose),createPrivateStreamPlaybackGrant:async input=>{grantCalls.push(input);return grant}},
     '../_shared/stream.ts':{isUuid:value=>typeof value==='string'&&/^[0-9a-f-]{36}$/.test(value),streamCustomerCode:()=> 'code',sanitizeProviderError:()=>({code:'unavailable',status:503})},

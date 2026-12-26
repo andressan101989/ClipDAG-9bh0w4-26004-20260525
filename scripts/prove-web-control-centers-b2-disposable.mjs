@@ -979,9 +979,12 @@ try {
     const { proveB2V2DisposableRecovery } = await import('../tests/fixtures/nelyonB2V2DisposableRecovery.mjs');
     const git = (...args) => execFileSync('git', ['--no-replace-objects', ...args],
       { cwd: repo, env: inheritedEnvironment, timeout: 15_000, windowsHide: true });
-    const approvedSha = git('rev-parse', 'HEAD').toString('utf8').trim();
+    // This isolated recovery proof exercises the installed B2 source and its
+    // exact historical manifest, even when HEAD includes later products.
+    const approvedSha = '55c92bcd97a9aaa708bc2805db70daf12438582d';
+    const approvedTreeSha = '90e7dade854ff0199eae517c5d3ff954e45001ce';
     const material = prepareB2ReleaseMaterialScope({ repositoryRoot: repo, approvedSha,
-      approvedTreeSha: git('rev-parse', 'HEAD^{tree}').toString('utf8').trim(), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+      approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
     assert.equal(sha256(b2Migration), material.manifest.migration.sha256, 'proof must apply the approved migration bytes');
     sql('create schema supabase_migrations; create table supabase_migrations.schema_migrations (version text primary key)');
     const recovery = await proveB2V2DisposableRecovery({ material, scratch,

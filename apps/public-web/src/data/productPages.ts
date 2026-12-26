@@ -85,7 +85,7 @@ export const productPages: Record<'features' | 'business' | 'ads' | 'marketplace
     headline: 'Make space for your point of view.',
     lead: 'A profile, content and community can move with you across discovery, LIVE and product moments in Nelyon.',
     heroImage: `${media}/feed-1120.webp`, heroImageMobile: `${media}/feed-720.webp`, heroAlt: 'Illustrative fictional creator scene', heroLabel: 'Create · Share · Connect', theme: 'creators',
-    primaryCta: { label: 'Explore creator tools', href: '#explore' }, secondaryCta: { label: 'Discover LIVE', href: publicCtas.live },
+    primaryCta: { label: 'Open Creator Studio', href: publicCtas.creatorStudio }, secondaryCta: { label: 'Discover LIVE', href: publicCtas.live },
     bridge: { eyebrow: 'Creator identity', title: 'Your presence travels across formats.', body: 'Profiles, published content and community interaction give creators a consistent presence throughout Nelyon.', links: [{ label: 'Explore features', href: publicCtas.features }, { label: 'Discover LIVE', href: publicCtas.live }] },
     sections: [
       { eyebrow: 'Content + profile', title: 'Show what makes your perspective yours.', body: 'Publish content, shape your profile and help people discover your work through Feed and search.', image: `${media}/feed-720.webp`, imageAlt: 'Illustrative fictional creator artwork', points: ['Content publishing', 'Creator profile', 'Feed and search'] },

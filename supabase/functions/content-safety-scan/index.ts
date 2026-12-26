@@ -71,7 +71,7 @@ async function workersAi(audio: Uint8Array) {
   return normalizeWhisperResult(payload)
 }
 
-async function streamAudioDownload(uid: string, targetType: unknown) {
+async function streamAudioDownload(uid: string, targetType: unknown, signedReel = false) {
   const canonicalTargetType = validateStreamAudioTargetType(targetType)
   const audio = await loadStreamAudioDescriptor({ uid, streamFetchImpl: streamFetch })
   const route = await selectStreamAudioDownloadRoute({
@@ -80,6 +80,7 @@ async function streamAudioDownload(uid: string, targetType: unknown) {
     customerCode: streamCustomerCode(),
     providerUrl: audio.url,
     createPrivateGrant: createPrivateStreamAudioDownloadGrant,
+    signedReel,
   })
   return downloadStreamAudioBytes({ route })
 }
@@ -220,7 +221,15 @@ Deno.serve(async req => {
     }
     let stage = 'stream_audio'
     try {
-      const audio = await streamAudioDownload(scan.cloudflare_uid, scan.target_type)
+      const signedReel = scan.signed_reel === true
+      if (Object.hasOwn(scan, 'signed_reel')) {
+        if (!signedReel || scan.target_type !== 'video' || !uuid(scan.target_id)) throw new AudioPipelineError('invalid_signed_reel_audio_claim')
+        const { data: authorized, error } = await admin.rpc('is_committed_signed_reel_source_v1', {
+          p_video_id: scan.target_id, p_asset_id: scan.source_asset_id, p_cloudflare_uid: scan.cloudflare_uid,
+        })
+        if (error || authorized !== true) throw new AudioPipelineError('signed_reel_audio_source_unavailable', { retryable: Boolean(error) })
+      }
+      const audio = await streamAudioDownload(scan.cloudflare_uid, scan.target_type, signedReel)
       stage = 'workers_ai'
       const result = await workersAi(audio)
       stage = 'transcript_persistence'
@@ -296,7 +305,15 @@ Deno.serve(async req => {
       const frameCursor = Number(scan.frame_cursor ?? 0)
       const isPremium = scan.target_type === 'creator_premium'
       const isStory = scan.target_type === 'story'
-      const isPrivateStream = isPremium || isStory
+      const signedReel = scan.signed_reel === true
+      if (Object.hasOwn(scan, 'signed_reel')) {
+        if (!signedReel || scan.target_type !== 'video' || sourceKind !== 'eligible_stream_video' || !uuid(scan.target_id) || !uuid(scan.video_asset_id) || typeof scan.cloudflare_uid !== 'string') throw new VisualPipelineError('invalid_signed_reel_visual_claim')
+        const { data: authorized, error } = await admin.rpc('is_committed_signed_reel_source_v1', {
+          p_video_id: scan.target_id, p_asset_id: scan.video_asset_id, p_cloudflare_uid: scan.cloudflare_uid,
+        })
+        if (error || authorized !== true) throw new VisualPipelineError('signed_reel_visual_source_unavailable', { retryable: Boolean(error) })
+      }
+      const isPrivateStream = isPremium || isStory || signedReel
       let bytes: Uint8Array, mimeType: string, timestampMs: number | null = null, timestamps: number[] = []
       if (sourceKind === 'eligible_image') {
         if (!uuid(scan.media_asset_id) || typeof scan.bucket_name !== 'string' || typeof scan.object_key !== 'string' ||
@@ -314,7 +331,7 @@ Deno.serve(async req => {
         timestamps = sampleVideoFrameTimestamps(scan.duration_seconds)
         if (!Number.isInteger(frameCursor) || frameCursor < 0 || frameCursor >= timestamps.length) throw new VisualPipelineError('invalid_visual_frame_cursor')
         timestampMs = timestamps[frameCursor]
-        // Both Premium and Story Stream assets are private. Content Safety gets
+        // Premium, Story and committed signed Reel assets remain private. Content Safety gets
         // the same bounded provider grant used by playback; no provider UID or
         // signed URL is exposed to the client.
         const signedThumbnailUrl = isPrivateStream

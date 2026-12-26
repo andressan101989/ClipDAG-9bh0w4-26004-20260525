@@ -8,6 +8,8 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { buildPrivateRuntimeClosure } from '../scripts/nelyon-private-runtime-closure.mjs';
 import {
   B2_ADVISOR_AUTHORIZATION_CONTRACT_SHA256,
@@ -22,23 +24,122 @@ const MARKER = 'SYNTHETIC_COMPILER_PRIVATE_MARKER';
 const AT = '2026-11-08T12:00:00.000Z';
 // Candidate negative tests use the immutable historical public fixture.
 const historicalCandidateBytes = readFileSync(new URL('./fixtures/nelyonB2CandidateDescriptor.json', import.meta.url));
-const currentCandidateBytes = readFileSync(new URL('../.github/nelyon-web-control-centers-b2-release-descriptor.json', import.meta.url));
+// Keep the historical B2 fixture internally consistent as later releases
+// change the scheduler and introduce their own Edge configuration.
+const b2Candidate = 'a4e7752ac0a191f97ac8228c9621fff5659f6a67';
+const b2Git = (...args) => execFileSync('git', ['--no-replace-objects', ...args], { cwd: root, stdio: 'pipe' });
+const b2Blob = path => b2Git('show', b2Candidate + ':' + path);
+const currentCandidateBytes = b2Blob('.github/nelyon-web-control-centers-b2-release-descriptor.json');
+let b2Sources;
 const hash = gate.sha256Hex;
+
+test('Creator Studio compiler binds exact candidate migrations functions config and reproducible Git web sources', () => {
+  const repositoryRoot = fileURLToPath(root);
+  const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const policy = JSON.parse(execFileSync('git', ['show', `${approvedSha}:.github/nelyon-production-release-policy.json`], { cwd: root }));
+  const original = structuredClone(policy);
+  const material = gate.compileCreatorStudioResources({ repositoryRoot, approvedSha, policy });
+  assert.equal(gate.CREATOR_STUDIO_PROFILE, 'creator-studio-v1');
+  assert.equal(material.migrations.length, 6);
+  assert.deepEqual(material.migrations.map(item => item.version), gate.CREATOR_STUDIO_MIGRATION_VERSIONS);
+  for (const migration of material.migrations) assert.equal(migration.sha256,
+    hash(execFileSync('git', ['show', `${approvedSha}:${migration.path}`], { cwd: root })));
+  assert.deepEqual(material.functionContracts.map(({ name, verify_jwt }) => ({ name, verifyJwt: verify_jwt })),
+    gate.CREATOR_STUDIO_FUNCTION_SCOPE);
+  assert.equal(material.functionContracts.length, 8);
+  assert.equal(material.reproducibility.allowed, true);
+  assert.deepEqual(policy, original, 'profile enrollment must never mutate global policy');
+  assert.equal(policy.supabase.managed_functions.includes('get-published-reel-playback'), false);
+  assert.equal(material.web.worker, 'nelyon-web');
+  assert.equal(material.web.route, '/creators/studio');
+  assert.equal(material.web.sourceSha256, hash(gate.canonicalJson(material.web.sourceFiles)));
+  assert.ok(material.web.sourceFiles.some(item => item.path === 'apps/business-web/package-lock.json'));
+  assert.ok(material.web.sourceFiles.some(item => item.path === 'shared/web-routing/paths.json'));
+  assert.ok(material.web.sourceFiles.some(item => item.path === 'supabase/functions/_shared/mediaPurposes.ts'),
+    'Creator Studio imports this shared validation source into the browser bundle');
+  for (const path of ['scripts/nelyon-private-authority-issuer.mjs', 'scripts/nelyon-private-authority-cli.mjs',
+    'scripts/nelyon-b2-hermetic-workspace.mjs', 'scripts/nelyon-b2-explicit-connection.mjs',
+    'scripts/nelyon-production-snapshot-adapter.mjs']) assert.ok(material.runtimeClosure.files.some(item => item.path === path));
+  assert.ok(material.productiveChanges.every(item => /^[0-9a-f]{64}$/.test(item.sha256)));
+  assert.ok(!material.productiveChanges.some(item => item.path === '.github/nelyon-production-release-policy.json'));
+});
+
+test('Creator Studio readbacks bind to the reviewed Git material and never authorize an unverified web version', async () => {
+  const { prepareB2ReleaseMaterialScope, prepareProtectedB2ReleaseMaterial } = await import('../scripts/nelyon-private-authority-issuer.mjs');
+  const { createCreatorStudioReadbacks } = await import('../scripts/nelyon-private-authority-cli.mjs');
+  const repositoryRoot = fileURLToPath(root);
+  const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const approvedTreeSha = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: root, encoding: 'utf8' }).trim();
+  const policy = JSON.parse(execFileSync('git', ['show', approvedSha + ':.github/nelyon-production-release-policy.json'], { cwd: root }));
+  const asset = { path: 'business/shell.html', urlPath: '/creators/studio', bytes: 5, sha256: hash('hello') };
+  const candidateArtifact = { files: [asset], sha256: hash(JSON.stringify([[asset.path, asset.sha256]])) };
+  const material = prepareB2ReleaseMaterialScope({ repositoryRoot, approvedSha, approvedTreeSha, profile: gate.CREATOR_STUDIO_PROFILE,
+    integrationBaseSha: '55c92bcd97a9aaa708bc2805db70daf12438582d', webArtifactSha256: candidateArtifact.sha256 });
+  const reviewed = prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha, webArtifactSha256: candidateArtifact.sha256 });
+  assert.equal(reviewed.scope.integrationBaseSha, policy.baseline.sha);
+  assert.equal(reviewed.scope.reviewedSourceTreeSha, approvedTreeSha);
+  assert.deepEqual(reviewed.manifest, material.manifest);
+  assert.throws(() => prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha }));
+  assert.throws(() => prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha, webArtifactSha256: 'mismatch' }));
+  const input = { material, repositoryRoot, policy, candidateArtifact, previousArtifact: candidateArtifact,
+    environment: { SUPABASE_ACCESS_TOKEN: 'synthetic-supabase-token', CLOUDFLARE_API_TOKEN: 'synthetic-cloudflare-token' },
+    fetchImpl: async () => assert.fail('The local wrapper must not contact a provider') };
+  const reader = createCreatorStudioReadbacks(input);
+  assert.equal(reader.preflight.code, 'CREATOR_WEB_UNPROMOTED_ASSETS_UNVERIFIABLE');
+  assert.equal(reader.preflight.result, 'BLOCKED');
+  assert.equal(reader.prepareUpload, undefined);
+  assert.equal(reader.preparePromotion, undefined);
+  assert.throws(() => createCreatorStudioReadbacks({ ...input, material: structuredClone(material) }));
+  assert.throws(() => createCreatorStudioReadbacks({ ...input, candidateArtifact: { ...candidateArtifact, sha256: '1'.repeat(64) } }));
+  assert.throws(() => createCreatorStudioReadbacks({ ...input, policy: { ...policy, owner: 'unexpected' } }));
+  await assert.rejects(reader.verifyCatalog({ index: 0, migrations: material.manifest.migrations.slice(1) }));
+});
+
+test('Creator Studio compiler rejects caller policy drift and incomplete historical candidate', () => {
+  const repositoryRoot = fileURLToPath(root);
+  const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const policy = JSON.parse(execFileSync('git', ['show', `${approvedSha}:.github/nelyon-production-release-policy.json`], { cwd: root }));
+  const changed = structuredClone(policy);
+  changed.supabase.managed_functions.push('get-published-reel-playback');
+  assert.throws(() => gate.compileCreatorStudioResources({ repositoryRoot, approvedSha, policy: changed }),
+    error => error.code === 'INVALID_CREATOR_STUDIO_SCOPE');
+  assert.throws(() => gate.compileCreatorStudioResources({ repositoryRoot, approvedSha: 'HEAD', policy }),
+    error => error.code === 'INVALID_CREATOR_STUDIO_SCOPE');
+  const previousSha = 'c6b53db';
+  const historicalSha = execFileSync('git', ['rev-parse', previousSha], { cwd: root, encoding: 'utf8' }).trim();
+  const historicalPolicy = JSON.parse(execFileSync('git', ['show', `${historicalSha}:.github/nelyon-production-release-policy.json`], { cwd: root }));
+  assert.throws(() => gate.compileCreatorStudioResources({ repositoryRoot, approvedSha: historicalSha, policy: historicalPolicy }),
+    error => error.code === 'INVALID_CREATOR_STUDIO_SCOPE');
+});
+
+test('Creator Studio compiler rejects an unrelated productive Git delta without expanding global scope', t => {
+  const repositoryRoot = fileURLToPath(root);
+  const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const policy = JSON.parse(execFileSync('git', ['show', `${approvedSha}:.github/nelyon-production-release-policy.json`], { cwd: root }));
+  const actual = childProcess.execFileSync;
+  const mocked = t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    const result = actual(command, args, options);
+    return command === 'git' && args.includes('--name-status')
+      ? Buffer.concat([result, Buffer.from('M\0apps/public-web/src/pages/index.astro\0')]) : result;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => gate.compileCreatorStudioResources({ repositoryRoot, approvedSha, policy }),
+      error => error.code === 'INVALID_CREATOR_STUDIO_SCOPE');
+  } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+});
+
 function fixture(at = AT, backupLifetimeHours = 22, approvalLifetimeHours = 23) {
   const descriptor = JSON.parse(currentCandidateBytes);
   const c = descriptor.contract;
-  const policy = JSON.parse(execFileSync('git', ['--no-replace-objects', 'show', 'a4e7752ac0a191f97ac8228c9621fff5659f6a67:.github/nelyon-production-release-policy.json'], { cwd: root }));
-  const sources = {};
-  function walk(path) {
-    for (const entry of readdirSync(new URL(path, root), { withFileTypes: true })) {
-      const child = `${path}/${entry.name}`;
-      if (entry.isDirectory()) walk(child);
-      else if (/\.(ts|tsx|js|mjs|json)$/.test(child)) sources[child] = readFileSync(new URL(child, root), 'utf8').replace(/\r\n/g, '\n');
-    }
+  const policy = JSON.parse(b2Blob('.github/nelyon-production-release-policy.json'));
+  if (!b2Sources) {
+    const paths = b2Git('ls-tree', '-r', '-z', '--name-only', b2Candidate, '--', 'supabase/functions')
+      .toString('utf8').split('\0').filter(Boolean);
+    b2Sources = Object.fromEntries(paths.map(path => [path, b2Blob(path).toString('utf8')]));
   }
-  walk('supabase/functions');
-  const graph = gate.buildFunctionGraph(sources);
-  const configAfter = gate.parseFunctionConfig(readFileSync(new URL('supabase/config.toml', root), 'utf8'));
+  const graph = gate.buildFunctionGraph(b2Sources);
+  const configAfter = gate.parseFunctionConfig(b2Blob('supabase/config.toml').toString('utf8'));
   const configBefore = structuredClone(configAfter); delete configBefore['process-scheduled-publications'];
   const changes = c.productive_changes.map(({ path, status }) => ({ path, status, fileType: 'file' }));
   const affectedFunctions = c.functions.map(f => f.name);
@@ -84,7 +185,7 @@ function fixture(at = AT, backupLifetimeHours = 22, approvalLifetimeHours = 23) 
   const input = { descriptorBytes, expectedDescriptorSha256, graph, configBefore, configAfter, changes, gitState, policy,
     runtimeClosure,
     ancestry: { baseline: true, reviewedSource: true, integrationBase: true },
-    productiveFiles: changes.map(({ path, status }) => ({ path, status, type: 'file', bytes: Buffer.from(readFileSync(new URL(path, root), 'utf8').replace(/\r\n/g, '\n')) })) };
+    productiveFiles: changes.map(({ path, status }) => ({ path, status, type: 'file', bytes: b2Blob(path) })) };
   const context = () => createReleaseAuthorityContext({ descriptorBytes, expectedDescriptorSha256,
     phase: c.to_phase, transitionId: c.id, baselineSha: c.baseline_sha,
     reviewedSourceSha: c.reviewed_source_sha, integrationBaseSha: c.integration_base_sha,

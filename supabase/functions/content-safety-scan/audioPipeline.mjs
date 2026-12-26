@@ -171,10 +171,11 @@ export async function loadStreamAudioDescriptor({ uid, streamFetchImpl }) {
   return audio
 }
 
-export async function selectStreamAudioDownloadRoute({ targetType, uid, customerCode, providerUrl, createPrivateGrant }) {
+export async function selectStreamAudioDownloadRoute({ targetType, uid, customerCode, providerUrl, createPrivateGrant, signedReel = false }) {
   const canonicalTargetType = validateStreamAudioTargetType(targetType)
   const canonicalProviderUrl = validateStreamAudioUrl(providerUrl, uid, customerCode)
-  if (canonicalTargetType === 'video') {
+  if (signedReel && canonicalTargetType !== 'video') throw new AudioPipelineError('stream_audio_target_type_invalid', { status: 422 })
+  if (canonicalTargetType === 'video' && !signedReel) {
     const canonicalIdentity = new URL(canonicalProviderUrl).pathname.split('/').filter(Boolean)[0]
     return {
       access: 'public',
@@ -192,7 +193,7 @@ export async function selectStreamAudioDownloadRoute({ targetType, uid, customer
     throw new AudioPipelineError('stream_audio_url_untrusted_host')
   }
   return {
-    access: canonicalTargetType === 'story' ? 'story_private' : 'premium_private',
+    access: signedReel ? 'signed_reel_private' : canonicalTargetType === 'story' ? 'story_private' : 'premium_private',
     url: signedAudioUrl,
     validateRedirect: value => validateStreamAudioDeliveryRedirect(value, uid, signedAudioUrl),
   }

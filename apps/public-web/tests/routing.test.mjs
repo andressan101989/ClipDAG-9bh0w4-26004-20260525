@@ -7,6 +7,9 @@ test('public roots remain public and unknown routes are not sent to Business', (
     assert.equal(classifyRoute(path).surface, 'public', path);
   }
   assert.deepEqual(classifyRoute('/business/'), { surface: 'redirect', destination: '/business' });
+  assert.equal(classifyRoute('/creators/studio').surface, 'creator');
+  assert.deepEqual(classifyRoute('/creators/studio/'), { surface: 'redirect', destination: '/creators/studio' });
+  assert.equal(classifyRoute('/creators/studio/unknown').surface, 'not-found');
   assert.equal(classifyRoute('/totally-unknown').surface, 'not-found');
   assert.equal(classifyRoute('/store/test-slug').surface, 'reserved-public');
   assert.equal(classifyRoute('/whats-new/product-update').surface, 'reserved-public');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
-import { loadStoryQaModule } from './helpers/loadStoryQaModule.mjs';
+import { loadStoryQaModule, storyQaModuleUrl } from './helpers/loadStoryQaModule.mjs';
 import { loadStoryQaComponent } from './helpers/loadStoryQaComponent.mjs';
 import { mount } from './helpers/storyQaHostRenderer.mjs';
 
@@ -34,6 +34,7 @@ async function service(respond = () => ({ data: row, error: null })) {
   } };
   const api = await loadStoryQaModule('services/publicationScheduleService.ts', {
     '@/template': dataModule(`export const getSupabaseClient=()=>globalThis.__b2Fixtures[${key}];`),
+    '@/shared/publication/scheduleRpc': storyQaModuleUrl('shared/publication/scheduleRpc.ts'),
   });
   return { api, calls };
 }

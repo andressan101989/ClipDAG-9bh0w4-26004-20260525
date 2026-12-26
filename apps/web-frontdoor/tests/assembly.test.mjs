@@ -27,13 +27,13 @@ test('assembles Public at root and Business under /business without overwriting 
   const result = await assemble({ publicDist, businessDist, iconSource, output, allowedRoot: root });
 
   assert.equal(await readFile(join(output, 'business.html'), 'utf8'), 'public-business');
-  assert.equal(await readFile(join(output, 'business', 'index.html'), 'utf8'), 'business-spa');
+  assert.equal(await readFile(join(output, 'business', 'shell.html'), 'utf8'), 'business-spa');
   assert.equal(await readFile(join(output, 'business', 'assets', 'app.js'), 'utf8'), 'business-js');
   assert.equal(await readFile(join(output, 'favicon.png'), 'utf8'), 'nelyon-icon');
   assert.deepEqual(result.requiredFiles, [
     'index.html',
     'business.html',
-    'business/index.html',
+    'business/shell.html',
     '404.html',
     'robots.txt',
     'sitemap.xml',

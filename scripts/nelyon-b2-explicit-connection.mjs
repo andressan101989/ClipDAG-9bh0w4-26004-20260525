@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { types } from 'node:util';
 import { B2_AUTHORITY_EDGE_FUNCTION_SCOPE } from './nelyon-b2-authority-preparation.mjs';
 import { verifyHermeticMigrationWorkspace, verifyHermeticMigrationManifest, verifyHermeticGitSource } from './nelyon-b2-hermetic-workspace.mjs';
-import { canonicalJson, canonicalB2MigrationConnectionDiagnostic, sha256Hex, verifyMigrationDryRun, executeB2ProtectedMutation, verifyB2ProtectedReleaseMutation } from './nelyon-production-release.mjs';
+import { CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_FUNCTION_SCOPE, canonicalJson, canonicalB2MigrationConnectionDiagnostic, sha256Hex, verifyMigrationDryRun, executeB2ProtectedMutation, verifyB2ProtectedReleaseMutation } from './nelyon-production-release.mjs';
 import {
   beginB2FunctionDeploymentAttempt,
   B2_AI_HANDOFF_V42_ADOPTION_SHA256,
@@ -1066,14 +1066,16 @@ const B2_FUNCTION_DEPLOY_TIMEOUT_MS = 120_000;
 const B2_FUNCTION_DEPLOY_MAX_BUFFER = 1_048_576;
 const b2FunctionPlans = new WeakSet();
 
-function approvedB2Function(name) {
-  return B2_AUTHORITY_EDGE_FUNCTION_SCOPE.find(candidate => candidate.name === name);
+function approvedB2Function(name, profile) {
+  if (profile !== undefined && profile !== CREATOR_STUDIO_PROFILE) functionDeploymentFail();
+  const scope = profile === CREATOR_STUDIO_PROFILE ? CREATOR_STUDIO_FUNCTION_SCOPE : B2_AUTHORITY_EDGE_FUNCTION_SCOPE;
+  return scope.find(candidate => candidate.name === name);
 }
 
 /** Prepare the existing protected CLI invocation. Only the caller holding the
  * deployment permit may launch it; the closure can be consumed once. */
-export function prepareB2FunctionLaunch({ projectRef, binaryPath, repositoryRoot, token, name, execute }) {
-  if (projectRef !== PROJECT || !approvedB2Function(name)
+export function prepareB2FunctionLaunch({ projectRef, binaryPath, repositoryRoot, token, name, execute, profile }) {
+  if (projectRef !== PROJECT || !approvedB2Function(name, profile)
     || typeof binaryPath !== 'string' || !isAbsolute(binaryPath)
     || typeof repositoryRoot !== 'string' || !isAbsolute(repositoryRoot)
     || typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token)
@@ -1108,14 +1110,15 @@ function b2FunctionInventory(rows) {
 
 /** Resolve the next expected version from the archived predecessor and the
  * reviewed Git contract, independently of any provider response. */
-export function planB2FunctionStage({ beforeRows, contract }) {
+export function planB2FunctionStage({ beforeRows, contract, profile }) {
   const { name, verify_jwt: verifyJwt, source_sha256: sourceSha256, config_sha256: configSha256 } = contract ?? {};
-  if (typeof verifyJwt !== 'boolean' || approvedB2Function(name)?.verifyJwt !== verifyJwt
+  if (typeof verifyJwt !== 'boolean' || approvedB2Function(name, profile)?.verifyJwt !== verifyJwt
     || typeof sourceSha256 !== 'string' || !B2_FUNCTION_DIGEST.test(sourceSha256)
     || typeof configSha256 !== 'string' || !B2_FUNCTION_DIGEST.test(configSha256)) functionDeploymentFail();
   const inventory = b2FunctionInventory(beforeRows);
   const before = inventory.get(name)?.identity ?? null;
-  if ((before === null) !== (name === B2_SCHEDULER_FUNCTION) || before?.version === Number.MAX_SAFE_INTEGER) {
+  const newFunction = profile === CREATOR_STUDIO_PROFILE ? 'get-published-reel-playback' : B2_SCHEDULER_FUNCTION;
+  if ((before === null) !== (name === newFunction) || before?.version === Number.MAX_SAFE_INTEGER) {
     functionDeploymentFail();
   }
   const beforeInventory = Object.freeze([...inventory.keys()].sort().map(slug => inventory.get(slug).identity));

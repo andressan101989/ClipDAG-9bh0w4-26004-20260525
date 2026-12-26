@@ -1,6 +1,8 @@
 import { authenticatedClient,authenticatedUser,admin,corsHeaders,json } from '../_shared/mediaAuth.ts';
+import { getPublishedReelPlaybackGrant,publishedReelError } from '../_shared/publishedReelPlayback.ts';
 import {
-  CREATOR_PREMIUM_STREAM_PURPOSE,STORY_STREAM_PURPOSE,
+  CREATOR_PREMIUM_STREAM_PURPOSE,PUBLICATION_DRAFT_VIDEO_STREAM_MAX_DURATION_SECONDS,
+  PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE,STORY_STREAM_PURPOSE,
   createPrivateStreamPlaybackGrant,createPremiumStreamPlaybackGrant,
   isPrivateStreamPurpose,reconcilePrivateStreamVideo,
 } from '../_shared/premiumStreamSecurity.ts';
@@ -37,7 +39,9 @@ function descriptor(asset:Record<string,unknown>) {
     ...(asset.purpose===CREATOR_PREMIUM_STREAM_PURPOSE
       ?{playbackMode:'premium_entitlement_required'}
       :asset.purpose===STORY_STREAM_PURPOSE
-        ?{playbackMode:'story_visibility_required'}:{}),
+        ?{playbackMode:'story_visibility_required'}
+        :asset.purpose===PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE
+          ?{playbackMode:'publication_draft_owner_required'}:{}),
   };
 }
 
@@ -63,16 +67,90 @@ Deno.serve(async(req)=>{
   if(req.method==='OPTIONS') return new Response(null,{status:204,headers:corsHeaders});
   if(req.method!=='POST') return json({error:'method_not_allowed'},405);
   const user=await authenticatedUser(req); if(!user) return json({error:'unauthorized'},401);
-  const body=await req.json().catch(()=>({})) as Record<string,unknown>;
+  const rawBody:unknown=await req.json().catch(()=>null);
+  if(!rawBody||typeof rawBody!=='object'||Array.isArray(rawBody)) return json({error:'invalid_request'},400);
+  const body=rawBody as Record<string,unknown>;
   const hasAsset=body.asset_id!==undefined;
   const hasPremiumContent=body.premium_content_id!==undefined;
   const hasStory=body.story_id!==undefined;
+  const hasDraft=body.draft_id!==undefined;
+  const hasPost=body.post_id!==undefined;
   const hasAdminReview=body.admin_review!==undefined;
-  if(Number(hasAsset)+Number(hasPremiumContent)+Number(hasStory)!==1) {
+  if(Number(hasAsset)+Number(hasPremiumContent)+Number(hasStory)+Number(hasDraft)+Number(hasPost)!==1) {
     return json({error:'invalid_request'},400);
   }
   if(hasAdminReview&&body.admin_review!==true) return json({error:'invalid_request'},400);
   if(hasAdminReview&&!hasPremiumContent&&!hasStory) return json({error:'invalid_request'},400);
+
+  if(hasPost) {
+    if(hasAdminReview||Object.keys(body).length!==1||!isUuid(body.post_id)) {
+      return premiumJson({error:'invalid_request'},400);
+    }
+    const caller=authenticatedClient(req);
+    if(!caller) return premiumJson({error:'unauthorized'},401);
+    try {
+      const grant=await getPublishedReelPlaybackGrant(caller,String(body.post_id));
+      return premiumJson({success:true,data:grant});
+    } catch(error) {
+      const safe=publishedReelError(error);
+      return premiumJson({error:safe.code},safe.status);
+    }
+  }
+
+  if(hasDraft) {
+    if(hasAdminReview) return premiumJson({error:'invalid_request'},400);
+    if(!isUuid(body.draft_id)) return premiumJson({error:'invalid_publication_draft'},400);
+    const draftId=String(body.draft_id);
+    const caller=authenticatedClient(req);
+    if(!caller) return premiumJson({error:'unauthorized'},401);
+    const {data:draftData,error:draftError}=await caller.rpc(
+      'get_my_publication_draft_v1',{p_draft_id:draftId},
+    );
+    if(draftError||!draftData) return premiumJson({error:'not_found'},404);
+    const draft=(Array.isArray(draftData)?draftData[0]:draftData) as Record<string,unknown>|null;
+    if(!draft) return premiumJson({error:'not_found'},404);
+    if(draft.kind!=='reel'||draft.state!=='draft') {
+      return premiumJson({error:'publication_draft_video_forbidden'},403);
+    }
+
+    const db=admin();
+    const {data:links,error:linksError}=await db.from('video_asset_links')
+      .select('asset_id,owner_id').eq('entity_type','publication_draft').eq('entity_id',draftId)
+      .eq('slot','media').eq('position',0).limit(2);
+    if(linksError) return premiumJson({error:'publication_draft_video_unavailable'},503);
+    if(!links?.length) return premiumJson({error:'not_found'},404);
+    if(links.length!==1) return premiumJson({error:'publication_draft_video_ambiguous'},409);
+    const link=links[0] as Record<string,unknown>;
+    if(link.owner_id!==user.id) return premiumJson({error:'publication_draft_video_forbidden'},403);
+    const projectedIds=Array.isArray(draft.asset_ids)?draft.asset_ids:[];
+    if(projectedIds.length!==1||projectedIds[0]!==link.asset_id) {
+      return premiumJson({error:'publication_draft_video_forbidden'},403);
+    }
+    const {data:asset,error:assetError}=await db.from('video_assets')
+      .select('*').eq('id',link.asset_id).maybeSingle();
+    if(assetError) return premiumJson({error:'publication_draft_video_unavailable'},503);
+    if(!asset) return premiumJson({error:'not_found'},404);
+    const streamAsset=asset as Record<string,unknown>;
+    if(streamAsset.owner_id!==user.id
+      ||streamAsset.deleted_at!==null
+      ||!hasPrivateProviderProof(streamAsset,PUBLICATION_DRAFT_VIDEO_STREAM_PURPOSE)) {
+      return premiumJson({error:'publication_draft_video_forbidden'},403);
+    }
+    const duration=Number(streamAsset.duration_seconds);
+    if(streamAsset.status!=='ready'||!Number.isFinite(duration)||duration<=0
+      ||duration>PUBLICATION_DRAFT_VIDEO_STREAM_MAX_DURATION_SECONDS) {
+      return premiumJson({error:'publication_draft_video_unavailable'},409);
+    }
+    try {
+      const grant=await createPrivateStreamPlaybackGrant({
+        cloudflareUid:String(streamAsset.cloudflare_uid),customerCode:streamCustomerCode(),
+      });
+      return premiumJson({success:true,data:{draftId,assetId:streamAsset.id,...grant}});
+    } catch(error) {
+      const safe=sanitizeProviderError(error);
+      return premiumJson({error:safe.code},safe.status);
+    }
+  }
 
   if(hasStory) {
     if(!isUuid(body.story_id)) return premiumJson({error:'invalid_story'},400);

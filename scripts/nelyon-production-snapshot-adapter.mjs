@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { get as httpsGet } from 'node:https';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { publicAuthorityReceipt, assertAuthorityReceiptMatch } from './nelyon-release-authority-context.mjs';
@@ -24,7 +24,8 @@ import { Readable } from 'node:stream';
 // Deliberate function-only ESM edge: source provenance is minted solely by the
 // compiler's artifact verifier. Neither module invokes this edge at import time.
 import { b2HistoricalSnapshotBinding, verifyB2RecoveryOperation, verifyB2RecoveryPreflight,
-  verifyFinancePostcheckFromRaw } from './nelyon-production-release.mjs';
+  verifyFinancePostcheckFromRaw, CREATOR_STUDIO_PROFILE, CREATOR_STUDIO_MIGRATION_NAMES,
+  CREATOR_STUDIO_MIGRATION_VERSIONS } from './nelyon-production-release.mjs';
 
 // Only this module can mint a diagnostic. Readers never inspect thrown values.
 const snapshotErrors = new WeakSet();
@@ -660,7 +661,8 @@ const B2_EXISTING_EDGE_SCOPE = Object.freeze([
   'video-semantic-index',
 ]);
 
-function verifyB2AuthorityFunctionInventory(inventory) {
+function verifyB2AuthorityFunctionInventory(inventory, profile) {
+  const creator = profile === CREATOR_STUDIO_PROFILE;
   exactKeys(inventory, ['schemaVersion', 'complete', 'count', 'items', 'sha256'], 'INVALID_AUTHORITY_OBSERVATION');
   if (inventory.schemaVersion !== 1 || inventory.complete !== true || !Number.isSafeInteger(inventory.count)
     || inventory.count < B2_EXISTING_EDGE_SCOPE.length || !Array.isArray(inventory.items)
@@ -679,7 +681,9 @@ function verifyB2AuthorityFunctionInventory(inventory) {
     names.add(item.slug);
     previous = item.slug;
   }
-  if (names.has('process-scheduled-publications')
+  if ((profile !== undefined && !creator)
+    || names.has('process-scheduled-publications') !== creator
+    || (creator && names.has('get-published-reel-playback'))
     || B2_EXISTING_EDGE_SCOPE.some(name => !names.has(name))
     || inventory.sha256 !== sha256(canonicalJson(inventory.items))) {
     fail('INVALID_AUTHORITY_OBSERVATION', 'authority Edge function inventory is not the B2 prestate');
@@ -687,9 +691,9 @@ function verifyB2AuthorityFunctionInventory(inventory) {
   return inventory;
 }
 
-export function normalizeB2AuthorityFunctionInventory(body) {
+export function normalizeB2AuthorityFunctionInventory(body, profile) {
   const normalized = normalizeFunctions(body);
-  return verifyB2AuthorityFunctionInventory({ schemaVersion: 1, ...normalized });
+  return verifyB2AuthorityFunctionInventory({ schemaVersion: 1, ...normalized }, profile);
 }
 
 function verifyB2AuthoritySecurityAdvisor(advisor) {
@@ -5968,6 +5972,16 @@ function activeManagedScopeTransition({ policy, manifest }) {
   return F2_MANAGED_SCOPE_TRANSITION;
 }
 
+// Project only the verified snapshot. Transaction details remain private.
+export function projectB2ReleaseFinancePoststate({ finance, verification }, latestMigration) {
+  if (verification?.integrity !== 'PASS' || verification.financeSha256 !== sha256(canonicalJson(finance))
+    || !HASH_PATTERN.test(finance.schema_sha256) || RECONCILIATION_KEYS.some(key => finance.reconciliation?.[key] !== 0)) {
+    fail('FINANCE_AUTHORITY_MISMATCH', 'The baseline must use the verified, reconciled Finance snapshot');
+  }
+  return { ...projectProductionBaselineFinance(finance, latestMigration),
+    premium_transaction_count: finance.premium_transaction_count };
+}
+
 export function projectProductionBaselineFinance(finance, latestMigration) {
   const f4GeneralBaseline = latestMigration
     >= '20261026030000_creator_premium_f4_general_bdag_activation';
@@ -7660,25 +7674,360 @@ async function readB2ReleaseCron({ token, fetchImpl }) {
   return singleSnapshot(result.body, validateCronSnapshot, 'B2 cron state');
 }
 
+function creatorStudioCatalogScope(migrations) {
+  const relations = new Set();
+  const functions = new Set();
+  for (const { source } of migrations) {
+    for (const [, kind, identity] of source.matchAll(/^(?:create(?: or replace)?|alter) (table|function) ((?:public|private)\.[a-z0-9_]+)/gm)) {
+      (kind === 'table' ? relations : functions).add(identity);
+    }
+    for (const [, schema, renamed] of source.matchAll(/^alter function (public|private)\.[a-z0-9_]+\([^)]*\)\s+rename to ([a-z0-9_]+);/gm)) {
+      functions.add(schema + '.' + renamed);
+    }
+  }
+  return { relations: [...relations].sort(), functions: [...functions].sort() };
+}
+
+function creatorStudioCatalogSql(scope, installed) {
+  const policy = installed ? `(select jsonb_build_array(activation_state,publication_boundary_enabled,
+    capability,adapter_version,evidence_digest,max_active_schedules_per_owner,max_reconciliation_attempts)
+    from private.publication_reel_schedule_policy where singleton)` : 'null';
+  const scopeList = names => names.map(name => "'" + name + "'").join(',');
+  // Hash definitions and grants in PostgreSQL. Only stable identities and
+  // fingerprints leave the database, never function bodies or raw ACLs.
+  return `with canonical_context as materialized (
+    select pg_catalog.set_config('search_path','',true) as search_path
+  ), relations as (
+  select c.*, n.nspname || '.' || c.relname as identity
+  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join canonical_context
+  where c.relkind in ('r','p') and n.nspname || '.' || c.relname in (${scopeList(scope.relations)})
+), routines as (
+  select p.*, n.nspname || '.' || p.proname as name
+  from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace cross join canonical_context
+  where p.prokind = 'f' and n.nspname || '.' || p.proname in (${scopeList(scope.functions)})
+), records as (
+  select 'relation' as kind, identity,
+    jsonb_build_array(pg_get_userbyid(relowner), relrowsecurity, relforcerowsecurity,
+      (select jsonb_agg(jsonb_build_array(role_name,
+        has_table_privilege(role_name,r.oid,'SELECT'),has_table_privilege(role_name,r.oid,'INSERT'),
+        has_table_privilege(role_name,r.oid,'UPDATE'),has_table_privilege(role_name,r.oid,'DELETE'),
+        has_table_privilege(role_name,r.oid,'TRUNCATE'),has_table_privilege(role_name,r.oid,'REFERENCES'),
+        has_table_privilege(role_name,r.oid,'TRIGGER')) order by role_name)
+       from unnest(array['anon','authenticated','service_role']) role_name),
+      (select jsonb_agg(jsonb_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull,
+        pg_get_expr(d.adbin,d.adrelid)) order by a.attnum)
+       from pg_attribute a left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum
+       where a.attrelid=r.oid and a.attnum>0 and not a.attisdropped),
+      (select jsonb_agg(jsonb_build_array(k.conname,pg_get_constraintdef(k.oid)) order by k.conname)
+       from pg_constraint k where k.conrelid=r.oid)) as definition,
+    coalesce(relacl,acldefault('r',relowner)) as acl
+  from relations r
+  union all select 'function', p.oid::regprocedure::text,
+    jsonb_build_array(pg_get_userbyid(proowner),prosecdef,proconfig,pg_get_functiondef(p.oid),
+      has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('authenticated',p.oid,'EXECUTE'),
+      has_function_privilege('service_role',p.oid,'EXECUTE')),
+    coalesce(proacl,acldefault('f',proowner)) from routines p
+  union all select 'index', r.identity || '.' || i.relname,
+    jsonb_build_array(pg_get_indexdef(i.oid),x.indisvalid,x.indisready),null
+    from relations r join pg_index x on x.indrelid=r.oid join pg_class i on i.oid=x.indexrelid
+  union all select 'trigger', r.identity || '.' || t.tgname,
+    jsonb_build_array(pg_get_triggerdef(t.oid),t.tgenabled),null
+    from relations r join pg_trigger t on t.tgrelid=r.oid where not t.tgisinternal
+  union all select 'policy', r.identity || '.' || p.polname,
+    jsonb_build_array(p.polcmd,p.polpermissive,pg_get_expr(p.polqual,p.polrelid),pg_get_expr(p.polwithcheck,p.polrelid),
+      (select jsonb_agg(grantee order by grantee) from (
+        select case when role=0 then 'PUBLIC' else pg_get_userbyid(role) end as grantee
+        from unnest(p.polroles) role) roles)),null
+    from relations r join pg_policy p on p.polrelid=r.oid
+)
+select jsonb_build_object('policy',${policy},
+  'advisor', (select coalesce(jsonb_agg(finding order by finding::text),'[]'::jsonb) from (
+    select jsonb_build_array('relation',r.identity) as finding
+    from relations r where r.identity like 'private.%' and r.relrowsecurity and r.relforcerowsecurity
+      and not exists (select 1 from pg_policy p where p.polrelid=r.oid)
+      and not exists (select 1 from aclexplode(coalesce(r.relacl,acldefault('r',r.relowner))) a
+        where a.grantee<>r.relowner or a.is_grantable)
+      and pg_get_userbyid(r.relowner)='postgres'
+    union all select jsonb_build_array('function',p.oid::regprocedure::text,role_name,
+      pg_get_function_identity_arguments(p.oid),l.lanname)
+    from routines p join pg_language l on l.oid=p.prolang
+    cross join unnest(array['authenticated','anon']) role_name
+    where p.name like 'public.%' and p.prosecdef and pg_get_userbyid(p.proowner)='postgres'
+      and p.proconfig=array['search_path=""'] and has_function_privilege(role_name,p.oid,'EXECUTE')
+      and not exists (select 1 from aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+        where a.grantee=0 or a.is_grantable)
+  ) expected), 'records',
+  jsonb_agg(jsonb_build_array(kind,identity,encode(sha256(convert_to(jsonb_build_array(definition,(
+  select jsonb_agg(jsonb_build_array(pg_get_userbyid(a.grantor),
+    case when a.grantee=0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end,
+    a.privilege_type,a.is_grantable) order by pg_get_userbyid(a.grantor),
+    case when a.grantee=0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end,a.privilege_type)
+  from aclexplode(acl) a))::text,'UTF8')),'hex')) order by kind,identity)) as snapshot from records;`;
+}
+
+const creatorCatalogPlans = new WeakMap();
+const creatorCatalogStates = new WeakMap();
+const creatorCatalogReadbacks = new WeakMap();
+// Premium F1 keeps the original five-argument feed wrapper. Stories B1 and
+// Creator C1 replace only the six-argument reservation routine.
+const streamReservationSignatures = Object.freeze([
+  'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text)',
+  'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text,text)',
+]);
+
+function rejectCreatorCatalog() {
+  fail('INVALID_CREATOR_STUDIO_CATALOG', 'Creator Studio catalog is outside the reviewed scope');
+}
+
+/** Resolve the exact reviewed Git blobs, independently of checkout line endings.
+ * The query and its scope are capabilities minted locally, never caller SQL. */
+export function prepareCreatorStudioCatalog({ repositoryRoot, approvedSha, migrations }) {
+  if (typeof repositoryRoot !== 'string' || !repositoryRoot
+    || typeof approvedSha !== 'string' || !/^[0-9a-f]{40}$/u.test(approvedSha)
+    || !Array.isArray(migrations) || migrations.length !== CREATOR_STUDIO_MIGRATION_NAMES.length) {
+    rejectCreatorCatalog();
+  }
+  const git = (...args) => {
+    try {
+      return execFileSync('git', ['--no-replace-objects', ...args], {
+        cwd: repositoryRoot, windowsHide: true, timeout: 15_000, maxBuffer: 2 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+      });
+    } catch { rejectCreatorCatalog(); }
+  };
+  if (git('rev-parse', approvedSha + '^{commit}').toString('utf8').trim() !== approvedSha) rejectCreatorCatalog();
+  const sources = CREATOR_STUDIO_MIGRATION_NAMES.map((name, index) => {
+    const path = 'supabase/migrations/' + name + '.sql';
+    const migration = migrations[index];
+    exactKeys(migration, ['path', 'version', 'sha256'], 'INVALID_CREATOR_STUDIO_CATALOG');
+    if (migration.path !== path || migration.version !== CREATOR_STUDIO_MIGRATION_VERSIONS[index]
+      || typeof migration.sha256 !== 'string' || !HASH_PATTERN.test(migration.sha256)) rejectCreatorCatalog();
+    const bytes = git('show', approvedSha + ':' + path);
+    if (bytes.includes(13) || sha256(bytes) !== migration.sha256) rejectCreatorCatalog();
+    return { path, version: migration.version, sha256: migration.sha256, source: bytes.toString('utf8') };
+  });
+  const scope = creatorStudioCatalogScope(sources);
+  const queries = [creatorStudioCatalogSql(scope, false), creatorStudioCatalogSql(scope, true)];
+  for (const query of queries) assertReadOnlySql(query.replace(/'(?:''|[^'])*'/gu, "''"));
+  const material = sources.map(({ path, version, sha256 }) => Object.freeze({ path, version, sha256 }));
+  const catalog = Object.freeze({ approvedSha, migrations: Object.freeze(material),
+    scopeSha256: sha256(canonicalJson(scope)), querySha256: sha256(canonicalJson(queries)) });
+  const activation = sources.at(-1).source.match(/evidence_digest='([0-9a-f]{64})'/u)?.[1];
+  if (!activation) rejectCreatorCatalog();
+  creatorCatalogPlans.set(catalog, { scope, queries, activation });
+  return catalog;
+}
+
+export function creatorStudioCatalogQuery(catalog, index) {
+  const plan = creatorCatalogPlans.get(catalog);
+  if (!plan || !Number.isSafeInteger(index) || index < 0 || index > catalog.migrations.length) rejectCreatorCatalog();
+  return plan.queries[index < 2 ? 0 : 1];
+}
+
+export function readCreatorStudioCatalogSnapshot({ catalog, index, body }) {
+  creatorStudioCatalogQuery(catalog, index);
+  const { scope, activation } = creatorCatalogPlans.get(catalog);
+  const { records, policy, advisor } = singleSnapshot(body, snapshot => {
+    exactKeys(snapshot, ['records', 'policy', 'advisor'], 'INVALID_CREATOR_STUDIO_CATALOG');
+    return snapshot;
+  }, 'Creator Studio catalog');
+  if (!Array.isArray(records) || records.length === 0) rejectCreatorCatalog();
+  const identities = new Set();
+  const routines = new Set();
+  for (const row of records) {
+    if (!Array.isArray(row) || row.length !== 3) rejectCreatorCatalog();
+    const [kind, identity, digest] = row;
+    if (typeof identity !== 'string' || typeof digest !== 'string' || !HASH_PATTERN.test(digest)
+      || identities.has(kind + ':' + identity)) rejectCreatorCatalog();
+    identities.add(kind + ':' + identity);
+    if (kind === 'function') {
+      const name = identity.split('(')[0];
+      if (!scope.functions.includes(name) || !identity.endsWith(')')) rejectCreatorCatalog();
+      if (name === 'public.reserve_stream_upload_asset') {
+        if (!streamReservationSignatures.includes(identity)) rejectCreatorCatalog();
+      } else if (routines.has(name)) rejectCreatorCatalog();
+      routines.add(name);
+    } else if (kind === 'relation') {
+      if (!scope.relations.includes(identity)) rejectCreatorCatalog();
+    } else if (!['index', 'policy', 'trigger'].includes(kind)
+      || !scope.relations.includes(identity.slice(0, identity.lastIndexOf('.')))) rejectCreatorCatalog();
+  }
+  if (streamReservationSignatures.some(signature => !identities.has('function:' + signature))) rejectCreatorCatalog();
+  const enabled = index === catalog.migrations.length;
+  const policyInstalled = identities.has('relation:private.publication_reel_schedule_policy');
+  if (policyInstalled !== (index >= 2)) rejectCreatorCatalog();
+  const expectedPolicy = index < 2 ? null : [enabled ? 'proven' : 'not_proven', enabled,
+    index === 2 ? 'stream_require_signed_urls_transition' : 'signed_post_authorization_v1',
+    1, enabled ? activation : '0'.repeat(64), 5, 5];
+  if (canonicalJson(policy) !== canonicalJson(expectedPolicy)) rejectCreatorCatalog();
+  if (enabled && (scope.relations.some(name => !identities.has('relation:' + name))
+    || scope.functions.some(name => !routines.has(name)))) rejectCreatorCatalog();
+  if (!Array.isArray(advisor)) rejectCreatorCatalog();
+  const lints = advisor.map(row => {
+    if (!Array.isArray(row) || !identities.has(row[0] + ':' + row[1])) rejectCreatorCatalog();
+    const [kind, identity, role, args, language] = row;
+    const common = { facing: 'EXTERNAL', categories: ['SECURITY'] };
+    if (kind === 'relation' && row.length === 2 && identity.startsWith('private.')) {
+      return { ...common, name: 'rls_enabled_no_policy', level: 'INFO',
+        metadata: { schema: 'private', name: identity.slice(8), type: 'table' } };
+    }
+    if (kind !== 'function' || row.length !== 5 || !identity.startsWith('public.')
+      || !['authenticated', 'anon'].includes(role) || typeof args !== 'string'
+      || !['sql', 'plpgsql'].includes(language)) rejectCreatorCatalog();
+    return { ...common, name: role + '_security_definer_function_executable', level: 'WARN',
+      metadata: { schema: 'public', name: identity.split('(')[0].slice(7), arguments: args, language, security_definer: true } };
+  });
+  const findings = normalizeSecurityAdvisors({ lints }).items;
+  const migration = catalog.migrations[index - 1];
+  const state = Object.freeze({ index, version: migration?.version ?? null, migrationSha256: migration?.sha256 ?? null,
+    catalogSha256: sha256(canonicalJson({ records, policy, advisor })), recordCount: records.length, activation: policy?.[0] ?? null });
+  creatorCatalogStates.set(state, { catalog, findings, lints });
+  return state;
+}
+
+/** Only states from the same Git-derived plan are admissible. These are
+ * disposable expectations and must still be matched by independent readback. */
+export function prepareCreatorStudioCatalogEvidence({ catalog, states }) {
+  if (!creatorCatalogPlans.has(catalog) || !Array.isArray(states)
+    || states.length !== catalog.migrations.length + 1) rejectCreatorCatalog();
+  const values = Array.from(states, (state, index) => {
+    if (creatorCatalogStates.get(state)?.catalog !== catalog || state.index !== index) rejectCreatorCatalog();
+    return state.catalogSha256;
+  });
+  if (new Set(values).size !== values.length) rejectCreatorCatalog();
+  return Object.freeze(values);
+}
+
+export async function captureCreatorStudioCatalog({ token, fetchImpl, catalog, index, expectedSha256 }) {
+  if (typeof token !== 'string' || !/^[\x21-\x7e]{1,2048}$/u.test(token) || typeof fetchImpl !== 'function'
+    || (expectedSha256 !== undefined && (typeof expectedSha256 !== 'string' || !HASH_PATTERN.test(expectedSha256)))) {
+    rejectCreatorCatalog();
+  }
+  const query = creatorStudioCatalogQuery(catalog, index);
+  const { body } = await fixedRequest({ token, fetchImpl, method: 'POST',
+    path: '/v1/projects/' + PRODUCTION_PROJECT_REF + '/database/query/read-only',
+    body: { query }, timeoutMs: SQL_TIMEOUT_MS, expectedStatus: 201, label: 'Creator Studio catalog', sensitive: true });
+  const state = readCreatorStudioCatalogSnapshot({ catalog, index, body });
+  const result = Object.freeze({ index, catalogSha256: state.catalogSha256, recordCount: state.recordCount,
+    activation: state.activation, matches: expectedSha256 === undefined ? null : state.catalogSha256 === expectedSha256 });
+  if (result.matches) creatorCatalogReadbacks.set(result, creatorCatalogStates.get(state));
+  return result;
+}
+
+export async function verifyCreatorStudioCatalog(options) {
+  const observed = await captureCreatorStudioCatalog(options);
+  if (observed.matches !== true) fail('REMOTE_BASELINE_MISMATCH', 'Creator Studio catalog differs from the reviewed fingerprint');
+  return observed.catalogSha256;
+}
+
+/** Only a matched provider read of the reviewed catalog may attest the
+ * Creator-specific Advisor projection at closure. Keep the receipt compact. */
+export function creatorStudioCatalogReceipt(observed) {
+  const evidence = creatorCatalogReadbacks.get(observed);
+  if (!evidence) rejectCreatorCatalog();
+  const receipt = Object.freeze({ count: observed.recordCount, sha256: observed.catalogSha256 });
+  creatorCatalogReadbacks.set(receipt, { ...evidence, index: observed.index });
+  return receipt;
+}
+
+// These two existing readers switch language, not signature or privileges.
+// Bind the prior finding to the independently matched index-zero catalog.
+const creatorReadFunctions = ['list_my_publication_drafts_v1', 'list_my_publication_schedules_v1'];
+
+export function creatorStudioAdvisorPredecessor(observed) {
+  const proof = creatorCatalogReadbacks.get(observed);
+  if (!proof || observed.index !== 0) rejectCreatorCatalog();
+  const readers = creatorReadFunctions.map(name => {
+    const lint = proof.lints.find(row => row.name === 'authenticated_security_definer_function_executable'
+      && row.metadata.name === name && row.metadata.language === 'plpgsql');
+    if (!lint) rejectCreatorCatalog();
+    return { name, arguments: lint.metadata.arguments, fingerprint: sha256(canonicalJson(stableAdvisorValue(lint))) };
+  });
+  return { catalogSha256: observed.catalogSha256, readers };
+}
+
+function creatorReplacedFindings(authority, lints) {
+  const prior = authority.advisorPredecessor;
+  if (prior?.catalogSha256 !== authority.successorCatalog[0] || !Array.isArray(prior.readers)
+    || prior.readers.length !== creatorReadFunctions.length) rejectCreatorCatalog();
+  return creatorReadFunctions.map((name, i) => {
+    const reader = prior.readers[i];
+    const replacement = lints.find(row => row.name === 'authenticated_security_definer_function_executable'
+      && row.metadata.name === name && row.metadata.language === 'sql' && row.metadata.arguments === reader.arguments);
+    if (!replacement || reader.name !== name) rejectCreatorCatalog();
+    const expected = { ...replacement, metadata: { ...replacement.metadata, language: 'plpgsql' } };
+    if (reader.fingerprint !== sha256(canonicalJson(stableAdvisorValue(expected)))) rejectCreatorCatalog();
+    const finding = authority.securityAdvisor.baselineItems.find(item => item.fingerprint === reader.fingerprint);
+    if (!finding) rejectCreatorCatalog();
+    return finding;
+  });
+}
+
+/** Observe a verified B2 predecessor plus an exact prefix of the reviewed
+ * Creator Studio migrations. The caller binds the complete cron digest across
+ * checkpoints. A provider ledger identifies rows, not the executed SQL bytes. */
+export async function captureCreatorStudioMigrationProgress({ token, fetchImpl, baseline, migrations,
+  predecessorSha256, includeInventory = false }) {
+  const rejectLedger = () => fail('INVALID_REMOTE_INVENTORY', 'Creator Studio migration history differs from the reviewed scope');
+  if (typeof includeInventory !== 'boolean' || baseline?.latest_migration !== B2_INSTALLED_MIGRATION
+    || !Number.isSafeInteger(baseline.migration_count) || baseline.migration_count < 1
+    || typeof predecessorSha256 !== 'string' || !HASH_PATTERN.test(predecessorSha256)
+    || !Array.isArray(migrations) || migrations.length !== CREATOR_STUDIO_MIGRATION_VERSIONS.length) rejectLedger();
+  for (const [index, version] of CREATOR_STUDIO_MIGRATION_VERSIONS.entries()) {
+    const migration = migrations[index];
+    exactKeys(migration, ['path', 'version', 'sha256'], 'INVALID_REMOTE_INVENTORY');
+    if (migration.version !== version || migration.path !== 'supabase/migrations/' + CREATOR_STUDIO_MIGRATION_NAMES[index] + '.sql'
+      || typeof migration.sha256 !== 'string' || !HASH_PATTERN.test(migration.sha256)) rejectLedger();
+  }
+  const ledger = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  const prefix = ledger.items.slice(0, baseline.migration_count);
+  const index = ledger.count - baseline.migration_count;
+  if (index < 0 || index > migrations.length
+    || !isB2MigrationBaseline({ count: prefix.length, latest: prefix.at(-1), items: prefix }, baseline)
+    || sha256(canonicalJson(prefix)) !== predecessorSha256
+    || ledger.items.slice(baseline.migration_count).some((row, i) => baselineMigrationName(row) !== CREATOR_STUDIO_MIGRATION_NAMES[i])) {
+    rejectLedger();
+  }
+  const cron = await readB2ReleaseCron({ token, fetchImpl });
+  const transition = B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION;
+  const job = transition.cron_job;
+  const otherJobs = cron.items.filter(row => row.jobname !== job.jobname);
+  if (otherJobs.some(row => row.command_sha256 === cronCommandSha256(job.command)
+    || row.legacy_normalized_command_sha256 === job.normalized_command_sha256)) {
+    fail('REMOTE_POSTCHECK_FAILED', 'Duplicate B2 cron wake command');
+  }
+  // Reuse the existing B2 job contract to validate the already installed row.
+  verifyCronSnapshotTransition({ ...cron, count: otherJobs.length, items: otherJobs }, cron, transition);
+  const confirmed = await readB2ReleaseMigrationLedger({ token, fetchImpl });
+  if (confirmed.sha256 !== ledger.sha256) rejectLedger();
+  return Object.freeze({ index, ledgerSha256: ledger.sha256, cronSha256: sha256(canonicalJson(cron)),
+    ...(includeInventory ? { ledger, cron } : {}) });
+}
+
 function verifyB2ReleaseCronBaseline(cron, baseline, advisorBaselineItems) {
   validateCronSnapshot(cron);
   const jobname = B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job.jobname;
   const cronSecurity = { complete: true, cron: projectCronBaselineItems(cron.items, true),
     security_findings: advisorBaselineItems };
-  if (!Array.isArray(advisorBaselineItems) || cron.items.some(item => item.jobname === jobname)
+  const installed = baseline?.latest_migration === B2_INSTALLED_MIGRATION;
+  if (!Array.isArray(advisorBaselineItems) || cron.items.some(item => item.jobname === jobname) !== installed
     || sha256(canonicalJson(cronSecurity)) !== baseline?.evidence_digests?.cron_security) {
     fail('REMOTE_BASELINE_MISMATCH', 'B2 cron and Security Advisor history must match the reviewed baseline');
   }
 }
 
 /** Record the reviewed predecessor before the migration can create its cron job. */
-export async function captureB2ReleaseMigrationPrestate({ token, fetchImpl, policy, advisorBaselineItems }) {
+export async function captureB2ReleaseMigrationPrestate({ token, fetchImpl, policy, advisorBaselineItems,
+  creatorCatalog, installedB2Baseline }) {
   const { baseline } = policy;
   const ledger = await captureB2ReleaseMigrationLedger({ token, fetchImpl, baseline });
   const cron = await readB2ReleaseCron({ token, fetchImpl });
   const effectiveExceptions = advisorExceptionsForPhase(policy, null, 'post', { migrations: ledger });
   const identities = rpcIdentitiesFromExceptions(effectiveExceptions);
   const attestedRpcIdentities = new Set();
+  const installed = creatorCatalog ? verifyInstalledB2Baseline(policy, installedB2Baseline) : null;
+  if (creatorCatalog && (!installed || !creatorCatalogPlans.has(creatorCatalog))) rejectCreatorCatalog();
+  let rpcSha256;
   if (identities.length > 0) {
     assertReadOnlySql(RPC_SECURITY_ATTESTATION_SQL);
     const { body } = await fixedRequest({ fetchImpl, token,
@@ -7686,7 +8035,9 @@ export async function captureB2ReleaseMigrationPrestate({ token, fetchImpl, poli
       method: 'POST', body: { query: RPC_SECURITY_ATTESTATION_SQL, parameters: [JSON.stringify(identities)] },
       expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 predecessor RPC authority' });
     const attestation = normalizeRpcSecurityAttestations(body);
-    validateRpcSecurityAttestations(attestation, effectiveExceptions);
+    validateRpcSecurityAttestations(attestation, installed
+      ? rpcExceptionsWithB2Successors(effectiveExceptions, installed.records, 'post') : effectiveExceptions);
+    if (creatorCatalog) rpcSha256 = creatorRpcCommitment(attestation, creatorCatalog);
     for (const item of attestation.items) attestedRpcIdentities.add(rpcIdentity(item));
   }
   const storiesInstalled = ledger.items.some(item => baselineMigrationName(item) === STORIES_B1_MIGRATION);
@@ -7698,7 +8049,9 @@ export async function captureB2ReleaseMigrationPrestate({ token, fetchImpl, poli
     attestedRpcIdentities, effectiveExceptions, removedFindings });
   const historicalAdvisorItems = cronSecurity.security_findings;
   verifyB2ReleaseCronBaseline(cron, baseline, historicalAdvisorItems);
-  return Object.freeze({ ledgerSha256: ledger.sha256, cron, historicalAdvisorItems });
+  return Object.freeze({ ledgerSha256: ledger.sha256, cron, historicalAdvisorItems,
+    ...(creatorCatalog ? { rpcSha256: rpcSha256 ?? sha256(canonicalJson([])) } : {}),
+    ...(baseline.latest_migration === B2_INSTALLED_MIGRATION ? { cronSha256: sha256(canonicalJson(cron)) } : {}) });
 }
 
 /** Reconcile the database portion of a dispatched B2 release. An unchanged
@@ -7878,9 +8231,75 @@ export function projectB2ReleaseAdvisorBaseline({ authority, database, advisorBo
   return successorProjection;
 }
 
-export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, database, authority, policy }) {
-  if (database?.state !== 'VERIFIED' || database.ledger.sha256 !== database.ledgerSha256) b2SnapshotReject();
-  const { records } = requireB2AdvisorCatalog(authority, database);
+function requireCreatorStudioClosure({ authority, database, policy }) {
+  const evidence = creatorCatalogReadbacks.get(database?.catalog);
+  const { migrationPrestate: before, successorCatalog: digests } = authority;
+  const count = CREATOR_STUDIO_MIGRATION_NAMES.length;
+  const baseline = policy.baseline;
+  if (!evidence || evidence.index !== count || evidence.catalog.approvedSha !== authority.approvedSha
+    || baseline.latest_migration !== B2_INSTALLED_MIGRATION || !Array.isArray(digests)
+    || digests.length !== count + 1 || database.catalog.sha256 !== digests.at(-1)
+    || database.index !== count || !database.ledger || !database.cron || database.ledger.sha256 !== database.ledgerSha256
+    || database.ledgerSha256 !== sha256(canonicalJson(database.ledger.items))
+    || database.ledger.items.length !== baseline.migration_count + count
+    || sha256(canonicalJson(database.ledger.items.slice(0, baseline.migration_count))) !== before.ledgerSha256
+    || database.ledger.items.slice(baseline.migration_count).some((row, index) =>
+      baselineMigrationName(row) !== CREATOR_STUDIO_MIGRATION_NAMES[index])
+    || database.cronSha256 !== before.cronSha256 || sha256(canonicalJson(database.cron)) !== before.cronSha256) {
+    fail('REMOTE_POSTCHECK_FAILED', 'Creator Studio must match the reviewed catalog, ledger and installed cron');
+  }
+  validateNormalizedMigrations(database.ledger);
+  verifyB2ReleaseCronBaseline(database.cron, baseline, before.historicalAdvisorItems);
+  return evidence;
+}
+
+// For inherited RPCs, only definitions inside the independently verified
+// catalog can change. The same arguments, grants and owner must still match.
+function creatorRpcCommitment(attestation, catalog) {
+  const scope = creatorCatalogPlans.get(catalog)?.scope;
+  if (!scope) rejectCreatorCatalog();
+  const items = attestation.items.map(item => {
+    if (!scope.functions.includes(item.schema + '.' + item.name)) return item;
+    const { definition_sha256, ...security } = item;
+    return security;
+  });
+  return sha256(canonicalJson(items));
+}
+
+export function projectCreatorStudioAdvisorBaseline({ authority, database, policy, advisorBody,
+  attestedRpcIdentities, effectiveExceptions, removedFindings }) {
+  const { findings, lints } = requireCreatorStudioClosure({ authority, database, policy });
+  const pre = verifyB2AuthoritySecurityAdvisor(authority.securityAdvisor);
+  const items = normalizeSecurityAdvisors(advisorBody).items;
+  const existing = new Set(pre.baselineItems.map(item => item.fingerprint));
+  const additions = findings.filter(item => !existing.has(item.fingerprint));
+  const replaced = creatorReplacedFindings(authority, lints);
+  const retained = item => !replaced.some(row => row.fingerprint === item.fingerprint);
+  validateSecurityAdvisorDelta(pre.baselineItems, items, additions.map(item => ({ advisor_fingerprint: item.fingerprint })), replaced);
+  const expected = [...pre.baselineItems.filter(retained), ...additions].sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
+  if (canonicalJson(items) !== canonicalJson(expected)) {
+    fail('REMOTE_POSTCHECK_FAILED', 'Creator Studio Advisor findings differ from the reviewed catalog');
+  }
+  const project = advisorItems => projectProductionBaselineCronSecurity({ cron: database.cron, advisorItems,
+    attestedRpcIdentities, effectiveExceptions, removedFindings });
+  if (canonicalJson(project(pre.baselineItems).security_findings) !== canonicalJson(authority.migrationPrestate.historicalAdvisorItems)) {
+    fail('REMOTE_BASELINE_MISMATCH', 'Creator Studio inherited Advisor evidence changed');
+  }
+  const successor = project(items);
+  const reviewed = [...authority.migrationPrestate.historicalAdvisorItems.filter(retained), ...additions]
+    .sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
+  if (canonicalJson(successor.security_findings) !== canonicalJson(reviewed)) {
+    fail('REMOTE_POSTCHECK_FAILED', 'Creator Studio must retain all new Advisor findings');
+  }
+  return successor;
+}
+
+export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, database, authority, policy, profile }) {
+  const creator = profile === CREATOR_STUDIO_PROFILE;
+  if (!creator && (profile !== undefined || database?.state !== 'VERIFIED' || database.ledger.sha256 !== database.ledgerSha256)) {
+    b2SnapshotReject();
+  }
+  const evidence = creator ? requireCreatorStudioClosure({ authority, database, policy }) : requireB2AdvisorCatalog(authority, database);
   const base = `/v1/projects/${PRODUCTION_PROJECT_REF}`;
   const [advisor, health] = await Promise.all([
     fixedRequest({ fetchImpl, token, path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
@@ -7897,12 +8316,19 @@ export async function captureB2ReleaseClosureInfrastructure({ token, fetchImpl, 
       body: { query: RPC_SECURITY_ATTESTATION_SQL, parameters: [JSON.stringify(identities)] },
       expectedStatus: 201, timeoutMs: SQL_TIMEOUT_MS, label: 'B2 postcheck inherited RPC authority' });
     const attestation = normalizeRpcSecurityAttestations(body);
-    validateRpcSecurityAttestations(attestation, rpcExceptionsWithB2Successors(exceptions, records, 'post'));
+    if (creator) {
+      validateRpcIdentitySet(attestation, exceptions);
+      if (creatorRpcCommitment(attestation, evidence.catalog) !== authority.migrationPrestate.rpcSha256) b2SnapshotReject();
+    } else {
+      validateRpcSecurityAttestations(attestation, rpcExceptionsWithB2Successors(exceptions, evidence.records, 'post'));
+    }
     for (const item of attestation.items) attestedRpcIdentities.add(rpcIdentity(item));
   }
   const removedFindings = database.ledger.items.some(item => baselineMigrationName(item) === STORIES_B1_MIGRATION)
     ? policy.stories_b1_transition?.security_advisor?.removed_findings : null;
-  const cron_security = projectB2ReleaseAdvisorBaseline({ authority, database, advisorBody: advisor.body,
+  if (creator && !identities.length && authority.migrationPrestate.rpcSha256 !== sha256(canonicalJson([]))) b2SnapshotReject();
+  const project = creator ? projectCreatorStudioAdvisorBaseline : projectB2ReleaseAdvisorBaseline;
+  const cron_security = project({ authority, database, policy, advisorBody: advisor.body,
     attestedRpcIdentities, effectiveExceptions: exceptions, removedFindings });
   return {
     migrations: { complete: true, items: database.ledger.items.map(baselineMigrationName),
@@ -8245,7 +8671,7 @@ function authorityObservationUnsigned(observation) {
   return unsigned;
 }
 
-export function verifyB2AuthorityObservation(observation) {
+export function verifyB2AuthorityObservation(observation, profile) {
   exactKeys(observation, [
     'schemaVersion', 'kind', 'projectRef', 'repository', 'approvedSha', 'approvedTreeSha',
     'startedAt', 'completedObservedAt', 'backup', 'functionInventory', 'securityAdvisor',
@@ -8261,7 +8687,7 @@ export function verifyB2AuthorityObservation(observation) {
   const completed = canonicalObservationTimestamp(observation.completedObservedAt);
   if (completed < started) fail('INVALID_AUTHORITY_OBSERVATION', 'authority observation ordering is invalid');
 
-  verifyB2AuthorityFunctionInventory(observation.functionInventory);
+  verifyB2AuthorityFunctionInventory(observation.functionInventory, profile);
   verifyB2AuthoritySecurityAdvisor(observation.securityAdvisor);
 
   const backup = observation.backup;
@@ -8471,14 +8897,14 @@ export async function captureB2AuthorityObservation(options) {
       path: `${base}/advisors/security`, expectedStatus: 200, timeoutMs: GET_TIMEOUT_MS,
       label: 'Security Advisor inventory' }));
     const functionInventory = await authorityObservationStage('FUNCTION_NORMALIZE',
-      () => normalizeB2AuthorityFunctionInventory(functionsResponse.body));
+      () => normalizeB2AuthorityFunctionInventory(functionsResponse.body, options.profile));
     const securityAdvisor = await authorityObservationStage('ADVISOR_NORMALIZE',
       () => normalizeB2AuthoritySecurityAdvisor(advisorsResponse.body));
     return { functionInventory, securityAdvisor };
   });
   const unsigned = { schemaVersion: 1, kind: AUTHORITY_OBSERVATION_KIND, ...observed };
   const observation = { ...unsigned, observationSha256: sha256(canonicalJson(unsigned)) };
-  return authorityObservationStage('OBSERVATION_VERIFY', () => verifyB2AuthorityObservation(observation));
+  return authorityObservationStage('OBSERVATION_VERIFY', () => verifyB2AuthorityObservation(observation, options.profile));
 }
 
 const b2TechnicalEvidence = new WeakSet();

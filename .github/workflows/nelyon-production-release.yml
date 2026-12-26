@@ -31,6 +31,7 @@ on:
           - release_v2_authority
           - release_v2_migrations
           - release_v2_functions
+          - release_v2_web
           - release_v2_postcheck
           - release_v2_baseline
           - release_v2_final_plan
@@ -63,6 +64,10 @@ on:
         description: Exact reviewed B2 integration-base SHA, only for authority_observe or authority_issue
         required: false
         type: string
+      creator_web_artifact_sha256:
+        description: SHA-256 of the reviewed Creator Studio build for its V2 release only
+        required: false
+        type: string
       consent_review_run_id:
         description: Completed native owner review run, only for release_v2_record
         required: false
@@ -83,10 +88,10 @@ env:
 
 jobs:
   release-v2-consent:
-    name: ${{ inputs.mode == 'release_v2_journal_initialize' && 'Initialize protected B2 journal genesis' || inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || inputs.mode == 'release_v2_authority' && 'Prepare B2 technical authority with persistent consent' || inputs.mode == 'release_v2_migrations' && 'Apply reviewed B2 migration with persistent consent' || inputs.mode == 'release_v2_functions' && 'Deploy reviewed B2 functions with persistent consent' || inputs.mode == 'release_v2_postcheck' && 'Verify B2 production postcheck with persistent consent' || inputs.mode == 'release_v2_baseline' && 'Reconcile protected B2 baseline with persistent consent' || inputs.mode == 'release_v2_final_plan' && 'Verify final B2 plan with persistent consent' || 'Register protected B2 owner decision' }}
-    if: ${{ (inputs.mode == 'release_v2_journal_initialize' || inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' || inputs.mode == 'release_v2_postcheck' || inputs.mode == 'release_v2_baseline' || inputs.mode == 'release_v2_final_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
+    name: ${{ inputs.mode == 'release_v2_journal_initialize' && 'Initialize protected B2 journal genesis' || inputs.mode == 'release_v2_plan' && 'Plan reviewed B2 material with persistent consent' || inputs.mode == 'release_v2_gate' && 'Verify B2 admission with persistent consent' || inputs.mode == 'release_v2_authority' && 'Prepare B2 technical authority with persistent consent' || inputs.mode == 'release_v2_migrations' && 'Apply reviewed B2 migration with persistent consent' || inputs.mode == 'release_v2_functions' && 'Deploy reviewed B2 functions with persistent consent' || inputs.mode == 'release_v2_web' && 'Verify and publish Creator Studio web with persistent consent' || inputs.mode == 'release_v2_postcheck' && 'Verify B2 production postcheck with persistent consent' || inputs.mode == 'release_v2_baseline' && 'Reconcile protected B2 baseline with persistent consent' || inputs.mode == 'release_v2_final_plan' && 'Verify final B2 plan with persistent consent' || 'Register protected B2 owner decision' }}
+    if: ${{ (inputs.mode == 'release_v2_journal_initialize' || inputs.mode == 'release_v2_record' || inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' || inputs.mode == 'release_v2_web' || inputs.mode == 'release_v2_postcheck' || inputs.mode == 'release_v2_baseline' || inputs.mode == 'release_v2_final_plan') && github.repository == 'andressan101989/ClipDAG-9bh0w4-26004-20260525' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.actor_id == vars.NELYON_RELEASE_DISPATCHER_ID }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_functions') && 25 || 10 }}
+    timeout-minutes: ${{ (inputs.creator_web_artifact_sha256 != '' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_functions') && 25 || 10 }}
     environment: production
     concurrency:
       group: ${{ inputs.mode == 'release_v2_record' && format('nelyon-owner-decision-{0}', github.run_id) || 'nelyon-supabase-production' }}
@@ -112,6 +117,7 @@ jobs:
         env:
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           INPUT_MODE: ${{ inputs.mode }}
+          INPUT_CREATOR_WEB_ARTIFACT_SHA256: ${{ inputs.creator_web_artifact_sha256 }}
           INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
           INPUT_PREFLIGHT_ONLY: ${{ toJSON(inputs.preflight_only) }}
           INPUT_RECOVERY_RUN: ${{ inputs.recovery_source_run_id }}
@@ -123,6 +129,11 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
           [[ "$INPUT_APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          if [[ -n "$INPUT_CREATOR_WEB_ARTIFACT_SHA256" ]]; then
+            [[ "$INPUT_CREATOR_WEB_ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ && "$INPUT_MODE" != release_v2_journal_initialize ]]
+          elif [[ "$INPUT_MODE" == release_v2_web ]]; then
+            exit 2
+          fi
           if [[ "$INPUT_APPROVED_SHA" != "$GITHUB_SHA" ]]; then
             is_runtime_candidate() {
               local candidate="$1" predecessor ancestor
@@ -195,6 +206,26 @@ jobs:
           }
           NODE
           npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify the reviewed Creator Studio build with public configuration only
+        if: ${{ inputs.creator_web_artifact_sha256 != '' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_journal_initialize' }}
+        shell: bash
+        env:
+          INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
+          INPUT_CREATOR_WEB_ARTIFACT_SHA256: ${{ inputs.creator_web_artifact_sha256 }}
+          VITE_SUPABASE_URL: https://${{ env.NELYON_PROJECT_REF }}.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set -euo pipefail
+          npm ci --prefix apps/public-web --ignore-scripts --no-audit --no-fund
+          npm ci --prefix apps/business-web --ignore-scripts --no-audit --no-fund
+          node --input-type=module <<'NODE'
+          import { prepareProtectedB2ReleaseMaterial } from './scripts/nelyon-private-authority-issuer.mjs';
+          import { verifyCreatorStudioWebBuild } from './scripts/nelyon-private-authority-cli.mjs';
+          const repositoryRoot = process.cwd();
+          const material = prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha: process.env.INPUT_APPROVED_SHA,
+            webArtifactSha256: process.env.INPUT_CREATOR_WEB_ARTIFACT_SHA256 });
+          await verifyCreatorStudioWebBuild({ material, repositoryRoot, environment: process.env });
+          NODE
       - name: Initialize only the protected B2 journal genesis
         if: ${{ inputs.mode == 'release_v2_journal_initialize' }}
         shell: bash
@@ -229,6 +260,7 @@ jobs:
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
           INPUT_REVIEW_RUN: ${{ inputs.consent_review_run_id }}
           INPUT_MATERIAL_SHA: ${{ inputs.consent_material_sha }}
+          INPUT_CREATOR_WEB_ARTIFACT_SHA256: ${{ inputs.creator_web_artifact_sha256 }}
           INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
           OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
           NELYON_RELEASE_DISPATCHER_ID: ${{ vars.NELYON_RELEASE_DISPATCHER_ID }}
@@ -245,9 +277,9 @@ jobs:
           set -euo pipefail
           node --input-type=module <<'NODE'
           import { execFileSync } from 'node:child_process';
-          import { B2_AUTHORITY_INTEGRATION_BASE_SHA, createB2ReleaseConsentControl,
+          import { createB2ReleaseConsentControl,
             authenticateArchivedB2PersistentOwnerDecision, createB2AuthorityIssuanceGithubObserver,
-            prepareB2ReleaseMaterialScope, signB2PersistentOwnerDecision } from './scripts/nelyon-private-authority-issuer.mjs';
+            prepareProtectedB2ReleaseMaterial, signB2PersistentOwnerDecision } from './scripts/nelyon-private-authority-issuer.mjs';
           import { createProtectedB2JournalStore, prepareProtectedB2RuntimeCorrection } from './scripts/nelyon-private-authority-cli.mjs';
           const env = { ...process.env };
           delete process.env.NELYON_RELEASE_OWNER_EVIDENCE_SIGNER;
@@ -265,8 +297,9 @@ jobs:
           const scopeInput = ({ schemaVersion, kind, owner, branch, operations, ...input }) => input;
           const corrected = correction ? prepareProtectedB2RuntimeCorrection({ repositoryRoot: process.cwd(),
             approvedSha: env.INPUT_APPROVED_SHA, correctionSha: approvedSha }) : null;
-          const material = corrected?.correctedMaterial ?? prepareB2ReleaseMaterialScope({ repositoryRoot: process.cwd(), approvedSha,
-            approvedTreeSha: git('rev-parse', approvedSha + '^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+          if (correction && env.INPUT_CREATOR_WEB_ARTIFACT_SHA256) throw new Error('Invalid correction scope');
+          const material = corrected?.correctedMaterial ?? prepareProtectedB2ReleaseMaterial({
+            repositoryRoot: process.cwd(), approvedSha, webArtifactSha256: env.INPUT_CREATOR_WEB_ARTIFACT_SHA256 });
           if ((corrected?.material ?? material).releaseId !== env.INPUT_RELEASE_ID) throw new Error('B2 owner review material differs');
           const materialInput = scopeInput(material.scope);
           const observer = createB2AuthorityIssuanceGithubObserver({ fetchImpl: fetch, githubToken: env.GITHUB_TOKEN,
@@ -467,13 +500,15 @@ jobs:
 
       - name: Verify exact B2 migration plan with persistent consent
         id: release-v2-stage
-        if: ${{ inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' || inputs.mode == 'release_v2_postcheck' || inputs.mode == 'release_v2_baseline' || inputs.mode == 'release_v2_final_plan' }}
+        if: ${{ inputs.mode == 'release_v2_plan' || inputs.mode == 'release_v2_gate' || inputs.mode == 'release_v2_authority' || inputs.mode == 'release_v2_migrations' || inputs.mode == 'release_v2_functions' || inputs.mode == 'release_v2_web' || inputs.mode == 'release_v2_postcheck' || inputs.mode == 'release_v2_baseline' || inputs.mode == 'release_v2_final_plan' }}
         shell: bash
         env:
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
           INPUT_CONFIRMATION: ${{ inputs.scope_confirmation }}
           INPUT_MODE: ${{ inputs.mode }}
+          INPUT_CREATOR_WEB_ARTIFACT_SHA256: ${{ inputs.creator_web_artifact_sha256 }}
+          CLOUDFLARE_API_TOKEN: ${{ inputs.creator_web_artifact_sha256 != '' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && secrets.CLOUDFLARE_API_TOKEN || '' }}
           NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID: ${{ vars.NELYON_RELEASE_OWNER_CONSENT_ENVIRONMENT_ID }}
           NELYON_RELEASE_DISPATCHER_ID: ${{ vars.NELYON_RELEASE_DISPATCHER_ID }}
           NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY: ${{ vars.NELYON_RELEASE_OWNER_EVIDENCE_PUBLIC_KEY }}
@@ -499,13 +534,15 @@ jobs:
           import { writeFileSync } from 'node:fs';
           import { join } from 'node:path';
           import { executeProtectedB2PersistentPlan, executeProtectedB2PersistentGate, executeProtectedB2PersistentAuthority,
-            executeProtectedB2PersistentMigrations, executeProtectedB2PersistentFunctions, executeProtectedB2PersistentPostcheck,
+            executeProtectedB2PersistentMigrations, executeProtectedB2PersistentFunctions, executeProtectedB2PersistentWeb,
+            executeProtectedB2PersistentPostcheck,
             executeProtectedB2PersistentBaseline, executeProtectedB2PersistentFinalPlan } from './scripts/nelyon-private-authority-cli.mjs';
           const execute = new Map([['release_v2_plan', executeProtectedB2PersistentPlan],
             ['release_v2_gate', executeProtectedB2PersistentGate],
             ['release_v2_authority', executeProtectedB2PersistentAuthority],
             ['release_v2_migrations', executeProtectedB2PersistentMigrations],
             ['release_v2_functions', executeProtectedB2PersistentFunctions],
+            ['release_v2_web', executeProtectedB2PersistentWeb],
             ['release_v2_postcheck', executeProtectedB2PersistentPostcheck],
             ['release_v2_baseline', executeProtectedB2PersistentBaseline],
             ['release_v2_final_plan', executeProtectedB2PersistentFinalPlan]]).get(process.env.INPUT_MODE);
@@ -578,23 +615,42 @@ jobs:
             *) exit 2 ;;
           esac
           if [[ "$INPUT_MODE" != release_v2_revoke ]]; then npm ci --ignore-scripts; fi
+      - name: Verify the reviewed Creator Studio build with public configuration only
+        if: ${{ inputs.creator_web_artifact_sha256 != '' && inputs.mode != 'release_v2_revoke' }}
+        shell: bash
+        env:
+          INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
+          INPUT_CREATOR_WEB_ARTIFACT_SHA256: ${{ inputs.creator_web_artifact_sha256 }}
+          VITE_SUPABASE_URL: https://${{ env.NELYON_PROJECT_REF }}.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set -euo pipefail
+          npm ci --prefix apps/public-web --ignore-scripts --no-audit --no-fund
+          npm ci --prefix apps/business-web --ignore-scripts --no-audit --no-fund
+          node --input-type=module <<'NODE'
+          import { prepareProtectedB2ReleaseMaterial } from './scripts/nelyon-private-authority-issuer.mjs';
+          import { verifyCreatorStudioWebBuild } from './scripts/nelyon-private-authority-cli.mjs';
+          const repositoryRoot = process.cwd();
+          const material = prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha: process.env.INPUT_APPROVED_SHA,
+            webArtifactSha256: process.env.INPUT_CREATOR_WEB_ARTIFACT_SHA256 });
+          const environment = process.env;
+          await verifyCreatorStudioWebBuild({ material, repositoryRoot, environment });
+          NODE
       - name: Derive immutable material from reviewed Git bytes
         if: ${{ inputs.mode != 'release_v2_revoke' }}
         shell: bash
         env:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_CREATOR_WEB_ARTIFACT_SHA256: ${{ inputs.creator_web_artifact_sha256 }}
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
-          import { execFileSync } from 'node:child_process';
           import { writeFileSync } from 'node:fs';
           import path from 'node:path';
-          import { B2_AUTHORITY_INTEGRATION_BASE_SHA, prepareB2ReleaseMaterialScope } from './scripts/nelyon-private-authority-issuer.mjs';
-          const approvedSha = process.env.GITHUB_SHA;
-          const approvedTreeSha = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
-          const material = prepareB2ReleaseMaterialScope({ repositoryRoot: process.cwd(), approvedSha,
-            approvedTreeSha, integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+          import { prepareProtectedB2ReleaseMaterial } from './scripts/nelyon-private-authority-issuer.mjs';
+          const material = prepareProtectedB2ReleaseMaterial({ repositoryRoot: process.cwd(), approvedSha: process.env.GITHUB_SHA,
+            webArtifactSha256: process.env.INPUT_CREATOR_WEB_ARTIFACT_SHA256 });
           if (process.env.INPUT_MODE === 'release_v2_approve' && process.env.INPUT_RELEASE_ID !== material.releaseId) {
             throw new Error('Owner review release identity does not match reviewed material');
           }
@@ -1270,7 +1326,7 @@ jobs:
 
   plan:
     name: Build immutable release plan
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_journal_initialize' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && inputs.mode != 'release_v2_authority' && inputs.mode != 'release_v2_migrations' && inputs.mode != 'release_v2_functions' && inputs.mode != 'release_v2_postcheck' && inputs.mode != 'release_v2_baseline' && inputs.mode != 'release_v2_final_plan' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'r2_access_probe' && inputs.mode != 'authority_observe' && inputs.mode != 'authority_issue' && inputs.mode != 'release_v2_journal_initialize' && inputs.mode != 'release_v2_material' && inputs.mode != 'release_v2_approve' && inputs.mode != 'release_v2_revoke' && inputs.mode != 'release_v2_record' && inputs.mode != 'release_v2_plan' && inputs.mode != 'release_v2_gate' && inputs.mode != 'release_v2_authority' && inputs.mode != 'release_v2_migrations' && inputs.mode != 'release_v2_functions' && inputs.mode != 'release_v2_web' && inputs.mode != 'release_v2_postcheck' && inputs.mode != 'release_v2_baseline' && inputs.mode != 'release_v2_final_plan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -28,6 +28,8 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 
 export function classifyRoute(pathname) {
   if (pathname === `${businessBasePath}/`) return { surface: 'redirect', destination: businessBasePath };
+  if (pathname === paths.creatorStudioPath + '/') return { surface: 'redirect', destination: paths.creatorStudioPath };
+  if (pathname === paths.creatorStudioPath) return { surface: 'creator' };
   if (publicRoutes.includes(pathname)) return { surface: 'public' };
   if (pathname.startsWith(`${businessBasePath}/`)) return { surface: 'business' };
   if (pathname.startsWith('/store/') && pathname.length > '/store/'.length) return { surface: 'reserved-public' };

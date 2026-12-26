@@ -62,7 +62,10 @@ test('V2 material preparation is a terminal read-only path in the canonical rele
   assert.match(workflow, /\n\s+- release_v2_material\n/u);
   const material = job('release-v2-material', 'release-v2-owner-review');
   assert.match(material, /if:\s*\$\{\{ inputs\.mode == 'release_v2_material'/u);
-  assert.match(material, /prepareB2ReleaseMaterialScope/u);
+  assert.match(material, /prepareProtectedB2ReleaseMaterial/u);
+  assert.match(material, /webArtifactSha256: process\.env\.INPUT_CREATOR_WEB_ARTIFACT_SHA256/u);
+  assert.match(material, /verifyCreatorStudioWebBuild\(\{ material, repositoryRoot, environment \}\)/u);
+  assert.match(material, /VITE_SUPABASE_PUBLISHABLE_KEY: \$\{\{ vars\.VITE_SUPABASE_PUBLISHABLE_KEY \}\}/u);
   assert.match(material, /GITHUB_SHA/u);
   assert.match(material, /persist-credentials:\s*false/u);
   assert.match(material, /node-version:\s*'24\.21\.0'/u);
@@ -96,7 +99,8 @@ test('V2 registration authenticates an already completed review and cannot enter
   assert.match(registrar, /authenticatePersistentOwnerDecision/u);
   assert.match(registrar, /dispatcherId:\s*env\.NELYON_RELEASE_DISPATCHER_ID/u);
   assert.match(registrar, /createProtectedB2JournalStore/u);
-  assert.match(registrar, /prepareB2ReleaseMaterialScope/u);
+  assert.match(registrar, /prepareProtectedB2ReleaseMaterial/u);
+  assert.match(registrar, /webArtifactSha256: (?:process\.)?env\.INPUT_CREATOR_WEB_ARTIFACT_SHA256/u);
   const planBoundary = registrar.indexOf('- name: Verify exact B2 migration plan with persistent consent');
   assert.ok(planBoundary > 0);
   const steps = registrar.split('\n      - name: ');
@@ -105,7 +109,17 @@ test('V2 registration authenticates an already completed review and cannot enter
     'Authenticate and record completed B2 review',
     'Verify exact B2 migration plan with persistent consent',
   ];
-  const [initialize, record] = journalStepNames.map(name => steps.find(step => step.startsWith(name + '\n')));
+  const [initialize, record, deployment] = journalStepNames.map(name => steps.find(step => step.startsWith(name + '\n')));
+  const build = steps.find(step => step.startsWith('Verify the reviewed Creator Studio build with public configuration only\n'));
+  assert.ok(build && steps.indexOf(build) < steps.indexOf(deployment));
+  assert.doesNotMatch(build, /secrets\.|CLOUDFLARE_API_TOKEN|SUPABASE_ACCESS_TOKEN/u);
+  assert.match(build, /inputs\.mode != 'release_v2_record'/u);
+  assert.match(deployment, /\['release_v2_web', executeProtectedB2PersistentWeb\]/u);
+  assert.match(deployment, /CLOUDFLARE_API_TOKEN: .*inputs\.creator_web_artifact_sha256 != '' .*inputs\.mode != 'release_v2_plan' .*inputs\.mode != 'release_v2_gate'/u);
+  assert.match(registrar, /\[\[ "\$INPUT_CREATOR_WEB_ARTIFACT_SHA256" =~ \^\[0-9a-f\]\{64\}\$ && "\$INPUT_MODE" != release_v2_journal_initialize/u);
+  assert.match(registrar, /elif \[\[ "\$INPUT_MODE" == release_v2_web \]\]; then\s+exit 2/u);
+  assert.doesNotMatch(record, /CLOUDFLARE_API_TOKEN|executeProtectedB2PersistentWeb/u);
+  assert.match(job('plan', 'private-authority-check'), /inputs\.mode != 'release_v2_web'/u);
   assert.ok(initialize && record);
   assert.match(initialize, /if:.*inputs\.mode == 'release_v2_journal_initialize' \}\}/u);
   assert.match(initialize, /initializeProtectedB2JournalGenesis\(\{ environment: process\.env \}\)/u);

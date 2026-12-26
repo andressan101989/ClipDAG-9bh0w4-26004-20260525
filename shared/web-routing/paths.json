@@ -1,3 +1,4 @@
 {
-  "businessBasePath": "/business"
+  "businessBasePath": "/business",
+  "creatorStudioPath": "/creators/studio"
 }

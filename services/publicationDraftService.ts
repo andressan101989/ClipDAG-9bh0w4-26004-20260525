@@ -7,42 +7,10 @@ import {
   type MediaAssetDescriptor,
 } from '@/services/mediaService';
 
-export type PublicationDraftKind = 'photo' | 'carousel';
-export type PublicationDraftState = 'draft' | 'published' | 'deleted';
-export type PublicationDraftComposition = Record<string, unknown>;
-
-export interface PublicationDraft {
-  id: string;
-  clientRequestId: string;
-  kind: PublicationDraftKind;
-  caption: string;
-  music: string;
-  composition: PublicationDraftComposition;
-  state: PublicationDraftState;
-  revision: number;
-  assetIds: string[];
-  publishedPostId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  publishedAt: string | null;
-  deletedAt: string | null;
-}
-
-export interface PublicationDraftPage {
-  items: PublicationDraft[];
-  nextCursor: { updatedAt: string; id: string } | null;
-}
-
-export interface PublicationDraftContent {
-  kind: PublicationDraftKind;
-  caption: string;
-  music?: string;
-  composition?: PublicationDraftComposition;
-}
+import { createPublicationDraftRpcService, requireDraftUuid as requireUuid, type PublicationDraftKind, type PublicationDraft } from '@/shared/publication/draftRpc';
+export type { PublicationDraftKind, PublicationDraftState, PublicationDraftComposition, PublicationDraftVideoStatus, PublicationDraft, PublicationDraftPage, PublicationDraftContent } from '@/shared/publication/draftRpc';
 
 const supabase = getSupabaseClient();
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const MAX_COMPOSITION_BYTES = 65_536;
 const preparedDraftPublications = new Map<string, {
   draftId: string;
   revision: number;
@@ -67,77 +35,13 @@ function isAmbiguousDraftPublishError(error:unknown):boolean {
   return !code;
 }
 
-function requireUuid(value: string, field: string): string {
-  if (!UUID_PATTERN.test(value)) throw new Error(`invalid_${field}`);
-  return value;
-}
-
-function normalizeComposition(value: PublicationDraftComposition | undefined): PublicationDraftComposition {
-  const composition = value ?? {};
-  if (!composition || Array.isArray(composition) || typeof composition !== 'object') {
-    throw new Error('invalid_draft_composition');
-  }
-  const encoded = JSON.stringify(composition);
-  if (new TextEncoder().encode(encoded).byteLength > MAX_COMPOSITION_BYTES) {
-    throw new Error('draft_composition_too_large');
-  }
-  if (/(?:file|content|ph|blob|data):|https?:\/\/|bucket_name|object_key|signed_url|public_url/i.test(encoded)) {
-    throw new Error('draft_composition_contains_media_location');
-  }
-  return composition;
-}
-
-function requireAssetSet(kind: PublicationDraftKind, assetIds: string[]): string[] {
-  const expected = kind === 'photo'
-    ? assetIds.length === 1
-    : assetIds.length >= 2 && assetIds.length <= 10;
-  if (!expected || new Set(assetIds).size !== assetIds.length) {
-    throw new Error('invalid_draft_asset_set');
-  }
-  return assetIds.map((id) => requireUuid(id, 'asset_id'));
-}
-
-function parseDraft(value: unknown): PublicationDraft {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid_draft_response');
-  const row = value as Record<string, unknown>;
-  const kind = row.kind;
-  const state = row.state;
-  if (kind !== 'photo' && kind !== 'carousel') throw new Error('invalid_draft_kind');
-  if (state !== 'draft' && state !== 'published' && state !== 'deleted') throw new Error('invalid_draft_state');
-  const assetIds = Array.isArray(row.asset_ids) ? row.asset_ids : [];
-  const revision = Number(row.revision);
-  if (!Number.isSafeInteger(revision) || revision < 1) throw new Error('invalid_draft_revision');
-  return {
-    id: requireUuid(String(row.id ?? ''), 'draft_id'),
-    clientRequestId: requireUuid(String(row.client_request_id ?? ''), 'client_request_id'),
-    kind,
-    caption: String(row.caption ?? ''),
-    music: String(row.music ?? 'Sin musica'),
-    composition: normalizeComposition((row.composition ?? {}) as PublicationDraftComposition),
-    state,
-    revision,
-    assetIds: assetIds.map((id) => requireUuid(String(id), 'asset_id')),
-    publishedPostId: row.published_post_id == null ? null : requireUuid(String(row.published_post_id), 'post_id'),
-    createdAt: String(row.created_at ?? ''),
-    updatedAt: String(row.updated_at ?? ''),
-    publishedAt: row.published_at == null ? null : String(row.published_at),
-    deletedAt: row.deleted_at == null ? null : String(row.deleted_at),
-  };
-}
-
-async function rpcDraft(name: string, args: Record<string, unknown>): Promise<PublicationDraft> {
-  const { data, error } = await supabase.rpc(name, args);
-  if (error) throw error;
-  return parseDraft(data);
-}
-
 export async function uploadPublicationDraftSources(
   kind: PublicationDraftKind,
   sources: CanonicalUploadSource[],
   signal?: AbortSignal,
   onProgress?:(assets:readonly MediaAssetDescriptor[])=>Promise<void>|void,
 ): Promise<MediaAssetDescriptor[]> {
-  if ((kind === 'photo' && sources.length !== 1) || (kind === 'carousel' && (sources.length < 2 || sources.length > 10))) {
+  if (kind === 'reel' || (kind === 'photo' && sources.length !== 1) || (kind === 'carousel' && (sources.length < 2 || sources.length > 10))) {
     throw new Error('invalid_draft_source_set');
   }
   const uploaded: MediaAssetDescriptor[] = [];
@@ -154,80 +58,14 @@ export async function uploadPublicationDraftSource(
   source:CanonicalUploadSource,
   signal?:AbortSignal,
 ):Promise<MediaAssetDescriptor> {
+  if (kind === 'reel') throw new Error('reel_draft_uses_stream_upload');
   return uploadMediaFromSource({
     source,purpose:kind==='photo'?'post_image':'carousel_image',
     visibility:'private',signal,
   });
 }
 
-export async function createPublicationDraft(input: PublicationDraftContent & {
-  clientRequestId: string;
-  assetIds: string[];
-}): Promise<PublicationDraft> {
-  const assetIds = requireAssetSet(input.kind, input.assetIds);
-  return rpcDraft('create_my_publication_draft_v1', {
-    p_client_request_id: requireUuid(input.clientRequestId, 'client_request_id'),
-    p_kind: input.kind,
-    p_caption: input.caption,
-    p_music: input.music ?? 'Sin musica',
-    p_composition: normalizeComposition(input.composition),
-    p_asset_ids: assetIds,
-  });
-}
-
-export async function getPublicationDraft(draftId: string): Promise<PublicationDraft> {
-  return rpcDraft('get_my_publication_draft_v1', { p_draft_id: requireUuid(draftId, 'draft_id') });
-}
-
-export async function listPublicationDrafts(input: {
-  limit?: number;
-  cursor?: { updatedAt: string; id: string } | null;
-} = {}): Promise<PublicationDraftPage> {
-  const limit = Math.max(1, Math.min(input.limit ?? 20, 50));
-  const { data, error } = await supabase.rpc('list_my_publication_drafts_v1', {
-    p_limit: limit,
-    p_cursor_updated_at: input.cursor?.updatedAt ?? null,
-    p_cursor_id: input.cursor ? requireUuid(input.cursor.id, 'cursor_id') : null,
-  });
-  if (error) throw error;
-  if (!Array.isArray(data)) throw new Error('invalid_draft_list_response');
-  const items = data.map(parseDraft);
-  const last = items.at(-1);
-  return {
-    items,
-    nextCursor: items.length === limit && last ? { updatedAt: last.updatedAt, id: last.id } : null,
-  };
-}
-
-export async function updatePublicationDraft(input: PublicationDraftContent & {
-  draftId: string;
-  expectedRevision: number;
-  clientMutationId: string;
-  assetIds: string[];
-}): Promise<PublicationDraft> {
-  return rpcDraft('update_my_publication_draft_v1', {
-    p_draft_id: requireUuid(input.draftId, 'draft_id'),
-    p_expected_revision: input.expectedRevision,
-    p_client_mutation_id: requireUuid(input.clientMutationId, 'client_mutation_id'),
-    p_kind: input.kind,
-    p_caption: input.caption,
-    p_music: input.music ?? 'Sin musica',
-    p_composition: normalizeComposition(input.composition),
-    p_asset_ids: requireAssetSet(input.kind, input.assetIds),
-  });
-}
-
-export async function deletePublicationDraft(input: {
-  draftId: string;
-  expectedRevision: number;
-  clientMutationId: string;
-}): Promise<PublicationDraft> {
-  return rpcDraft('delete_my_publication_draft_v1', {
-    p_draft_id: requireUuid(input.draftId, 'draft_id'),
-    p_expected_revision: input.expectedRevision,
-    p_client_mutation_id: requireUuid(input.clientMutationId, 'client_mutation_id'),
-  });
-}
+export const { createPublicationDraft, getPublicationDraft, listPublicationDrafts, updatePublicationDraft, deletePublicationDraft } = createPublicationDraftRpcService(supabase);
 
 async function materializePrivateDraftAsset(input: {
   assetId: string;
@@ -255,6 +93,7 @@ export async function publishPublicationDraft(input: {
   clientCommandId: string;
   signal?: AbortSignal;
 }): Promise<string> {
+  if (input.draft.kind === 'reel') throw new Error('reel_draft_publication_not_supported');
   const commandId = requireUuid(input.clientCommandId, 'client_command_id');
   if (input.draft.state === 'published' && input.draft.publishedPostId) {
     preparedDraftPublications.delete(commandId);

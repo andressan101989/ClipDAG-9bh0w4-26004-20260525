@@ -3389,6 +3389,286 @@ test('protected B2 plan rejects drift in earlier migration names with the same c
   await assert.rejects(capture([...rows, rows[1]]), /INVALID_REMOTE_INVENTORY/u);
 });
 
+function creatorMigrationFixture(adapter) {
+  const names = [
+    '20261108105027_web_control_centers_c1_reel_private_drafts',
+    '20261108123459_web_control_centers_c2_reel_scheduling_adapter',
+    '20261221194946_web_control_centers_signed_reel_publication_candidate',
+    '20261221195114_web_control_centers_signed_reel_content_analysis',
+    '20261221195604_web_control_centers_creator_read_compatibility',
+    '20261225053554_web_control_centers_signed_reel_activation',
+  ];
+  const migrations = names.map(name => ({
+    path: 'supabase/migrations/' + name + '.sql', version: name.slice(0, 14), sha256: sha256(name),
+  }));
+  const pending = names.map(name => ({ version: name.slice(0, 14), name: name.slice(15) }));
+  const earlier = Array.from({ length: 367 }, (_, index) => ({
+    version: '2026' + String(index).padStart(10, '0'), name: 'historical_' + index,
+  }));
+  const previous = [...earlier, { version: '20261108061946', name: 'web_control_centers_b2_scheduled_publishing' }];
+  const baseline = { migration_count: previous.length, latest_migration: '20261108061946_web_control_centers_b2_scheduled_publishing',
+    evidence_digests: { migrations: sha256(canonicalJson(previous.map(row => row.version + '_' + row.name))) } };
+  const contract = adapter.B2_SCHEDULED_PUBLICATIONS_CRON_TRANSITION.cron_job;
+  const job = { jobid: '57', jobname: contract.jobname, schedule: contract.schedule,
+    database: contract.database, username: contract.username, active: true, nodename: 'localhost', nodeport: 5432,
+    command_sha256: adapter.cronCommandSha256(contract.command),
+    legacy_normalized_command_sha256: contract.normalized_command_sha256 };
+  const cron = { ...cronSnapshot(), count: 1, items: [job] };
+  const predecessorSha256 = sha256(canonicalJson(previous));
+  const capture = ({ rows = previous, jobs = cron.items, confirmed = rows, ...overrides } = {}) => {
+    let reads = 0;
+    return adapter.captureCreatorStudioMigrationProgress({
+      token: 'fixture-secret', baseline, migrations, predecessorSha256, ...overrides,
+      fetchImpl: async (url, init) => {
+        assert.equal(url.origin, 'https://api.supabase.com');
+        assert.equal(init.redirect, 'error');
+        if (init.method === 'GET') {
+          assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/migrations');
+          return jsonResponse(reads++ === 0 ? rows : confirmed);
+        }
+        assert.equal(init.method, 'POST');
+        assert.equal(url.pathname, '/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+        assert.deepEqual(JSON.parse(init.body), { query: adapter.CRON_SNAPSHOT_SQL });
+        return jsonResponse([{ snapshot: { ...cron, count: jobs.length, items: jobs } }], 201);
+      },
+    });
+  };
+  return { capture, previous, pending, migrations, baseline, job, cron };
+}
+
+test('Creator Studio migration progress accepts every exact prefix and binds the ledger and installed cron', async () => {
+  const adapter = await loadAdapter();
+  const { capture, previous, pending, cron } = creatorMigrationFixture(adapter);
+  for (let index = 0; index <= pending.length; index++) {
+    const rows = [...previous, ...pending.slice(0, index)];
+    assert.deepEqual(await capture({ rows }), {
+      index, ledgerSha256: sha256(canonicalJson(rows)), cronSha256: sha256(canonicalJson(cron)),
+    });
+  }
+  const complete = await capture({ rows: [...previous, ...pending], includeInventory: true });
+  assert.equal(complete.index, pending.length);
+  assert.equal(complete.ledger.sha256, complete.ledgerSha256);
+  assert.deepEqual(complete.cron, cron);
+  assert.equal(complete.cronSha256, sha256(canonicalJson(complete.cron)));
+  await assert.rejects(capture({ includeInventory: 'yes' }));
+  const unrelated = { ...cron.items[0], jobid: '58', jobname: 'other', command_sha256: sha256('other'),
+    legacy_normalized_command_sha256: sha256('other') };
+  const changed = await capture({ jobs: [...cron.items, unrelated] });
+  assert.notEqual(changed.cronSha256, sha256(canonicalJson(cron)));
+});
+
+test('Creator Studio migration progress rejects predecessor drift, gaps, unknown rows and concurrent changes', async () => {
+  const { capture, previous, pending, migrations, baseline } = creatorMigrationFixture(await loadAdapter());
+  const divergent = [{ ...previous[0], name: 'changed' }, ...previous.slice(1)];
+  for (const input of [
+    { predecessorSha256: 'f'.repeat(64) },
+    { rows: divergent, predecessorSha256: sha256(canonicalJson(divergent)) },
+    { baseline: { ...baseline, latest_migration: '20261108061946_other' } },
+    { rows: [...previous, pending[1]] },
+    { rows: [...previous, { ...pending[0], name: 'changed' }] },
+    { rows: [...previous, { ...pending[0], version: '20261108105028' }] },
+    { rows: [...previous, pending[0], pending[0]] },
+    { rows: [...previous, ...pending, { version: '20261225053555', name: 'unknown' }] },
+    { confirmed: [...previous, pending[0]] },
+    { migrations: migrations.slice(1) },
+    { migrations: [...migrations].reverse() },
+    { migrations: [{ ...migrations[0], path: migrations[0].path.replace('drafts', 'other') }, ...migrations.slice(1)] },
+    { migrations: [{ ...migrations[0], sha256: 'invalid' }, ...migrations.slice(1)] },
+  ]) await assert.rejects(capture(input), { code: 'INVALID_REMOTE_INVENTORY' });
+});
+
+test('Creator Studio migration progress requires one exact active B2 cron with no duplicate wake command', async () => {
+  const { capture, job } = creatorMigrationFixture(await loadAdapter());
+  const cases = [[], [job, { ...job, jobid: '58' }], [job, { ...job, jobid: '58', jobname: 'duplicate' }]];
+  for (const change of [{ active: false }, { username: 'unexpected' }, { schedule: '*/2 * * * *' },
+    { database: 'wrong' }, { command_sha256: sha256('other') }, { legacy_normalized_command_sha256: sha256('other') }]) {
+    cases.push([{ ...job, ...change }]);
+  }
+  for (const jobs of cases) await assert.rejects(capture({ jobs }), { code: 'REMOTE_POSTCHECK_FAILED' });
+});
+
+function creatorCatalogFixture(adapter) {
+  const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
+  const approvedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repositoryRoot, encoding: 'utf8' }).trim();
+  const migrations = creatorMigrationFixture(adapter).migrations.map(item => ({ ...item, sha256: sha256(gitSql(item.path)) }));
+  const input = { repositoryRoot, approvedSha, migrations };
+  const catalog = adapter.prepareCreatorStudioCatalog(input);
+  const records = [
+    ['function', 'private.guard_publication_draft_media_v1()', sha256('fixture-function')],
+    ['function', 'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text)', sha256('fixture-feed-wrapper')],
+    ['function', 'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text,text)', sha256('fixture-stream-reservation')],
+    ['relation', 'private.publication_drafts', sha256('fixture-owner-and-grants')],
+  ];
+  const before = { records, policy: null, advisor: [] };
+  const installed = {
+    records: [...records, ['relation', 'private.publication_reel_schedule_policy', sha256('fixture-policy')]],
+    advisor: [['relation', 'private.publication_reel_schedule_policy']],
+    policy: ['not_proven', false, 'stream_require_signed_urls_transition', 1, '0'.repeat(64), 5, 5],
+  };
+  return { input, catalog, before, installed };
+}
+
+test('Creator Studio closure accepts only the exact matched catalog and its independently derived Advisor delta', async () => {
+  const adapter = await loadAdapter();
+  const { catalog, installed } = creatorCatalogFixture(adapter);
+  const { capture, previous, pending, baseline, cron } = creatorMigrationFixture(adapter);
+  const sql = adapter.creatorStudioCatalogQuery(catalog, 6);
+  const names = pattern => [...sql.match(pattern)[1].matchAll(/'([^']+)'/gu)].map(match => match[1]);
+  const relations = names(/relname in \(([^)]+)\)/u);
+  const routines = names(/proname in \(([^)]+)\)/u);
+  const records = [...installed.records];
+  for (const identity of relations) {
+    if (!records.some(row => row[1] === identity)) records.push(['relation', identity, sha256(identity)]);
+  }
+  for (const name of routines) {
+    if (!records.some(row => row[1].startsWith(name + '('))) records.push(['function', name + '()', sha256(name)]);
+  }
+  const activation = gitSql(catalog.migrations.at(-1).path).toString().match(/evidence_digest='([a-f0-9]{64})'/u)[1];
+  const readers = ['list_my_publication_drafts_v1', 'list_my_publication_schedules_v1'];
+  const args = 'p_limit integer, p_before_created_at timestamp with time zone, p_before_id uuid';
+  const rpc = language => readers.map(name => ['function', 'public.' + name + '()', 'authenticated', args, language]);
+  const rpcLints = language => readers.map(name => ({ name: 'authenticated_security_definer_function_executable',
+    level: 'WARN', facing: 'EXTERNAL', categories: ['SECURITY'],
+    metadata: { schema: 'public', name, arguments: args, language, security_definer: true } }));
+  const predecessor = { records: records.filter(row => row[1] !== 'private.publication_reel_schedule_policy'),
+    advisor: rpc('plpgsql'), policy: null };
+  const beforeBody = [{ snapshot: predecessor }];
+  const beforeDigest = adapter.readCreatorStudioCatalogSnapshot({ catalog, index: 0, body: beforeBody }).catalogSha256;
+  const before = await adapter.captureCreatorStudioCatalog({ catalog, index: 0, expectedSha256: beforeDigest,
+    token: 'fixture-secret', fetchImpl: async () => jsonResponse(beforeBody, 201) });
+  const advisorPredecessor = adapter.creatorStudioAdvisorPredecessor(before);
+  assert.throws(() => adapter.creatorStudioAdvisorPredecessor({ ...before }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  const snapshot = { records, advisor: [...installed.advisor, ...rpc('sql')],
+    policy: ['proven', true, 'signed_post_authorization_v1', 1, activation, 5, 5] };
+  const body = [{ snapshot }];
+  const expectedSha256 = adapter.readCreatorStudioCatalogSnapshot({ catalog, index: 6, body }).catalogSha256;
+  const readback = await adapter.captureCreatorStudioCatalog({ catalog, index: 6, expectedSha256, token: 'fixture-secret',
+    fetchImpl: async () => jsonResponse(body, 201) });
+  const progress = await capture({ rows: [...previous, ...pending], includeInventory: true });
+  const database = { ...progress, catalog: adapter.creatorStudioCatalogReceipt(readback) };
+  const pre = { name: 'auth_mfa', level: 'WARN', facing: 'EXTERNAL', categories: ['SECURITY'],
+    metadata: { type: 'auth', entity: 'mfa' } };
+  const added = { name: 'rls_enabled_no_policy', level: 'INFO', facing: 'EXTERNAL', categories: ['SECURITY'],
+    metadata: { schema: 'private', name: 'publication_reel_schedule_policy', type: 'table' } };
+  const securityAdvisor = adapter.normalizeB2AuthoritySecurityAdvisor({ lints: [pre, ...rpcLints('plpgsql')] });
+  const historicalAdvisorItems = securityAdvisor.baselineItems;
+  baseline.evidence_digests.cron_security = sha256(canonicalJson({ complete: true,
+    cron: adapter.projectCronBaselineItems(cron.items, true), security_findings: historicalAdvisorItems }));
+  const authority = { approvedSha: catalog.approvedSha, securityAdvisor, advisorPredecessor,
+    successorCatalog: [beforeDigest, ...pending.slice(1).map(row => sha256(row.version)), expectedSha256],
+    migrationPrestate: { ledgerSha256: sha256(canonicalJson(previous)), historicalAdvisorItems, cronSha256: progress.cronSha256 } };
+  const input = { authority, database, policy: { baseline }, advisorBody: { lints: [added, pre, ...rpcLints('sql')] },
+    effectiveExceptions: [], attestedRpcIdentities: new Set() };
+  const project = changes => adapter.projectCreatorStudioAdvisorBaseline({ ...input, ...changes });
+  assert.deepEqual(project({}).security_findings, adapter.normalizeSecurityAdvisors(input.advisorBody).items);
+  const final = rpcLints('sql');
+  for (const lints of [[pre, ...final], [added, ...final], [pre, added, ...final, { ...pre, name: 'unexpected' }],
+    [pre, added, ...rpcLints('plpgsql')], [pre, added, final[0]],
+    [pre, ...final, { ...added, metadata: { ...added.metadata, name: 'unreviewed' } }]]) {
+    assert.throws(() => project({ advisorBody: { lints } }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  }
+  assert.throws(() => project({ advisorBody: { lints: [pre, added, ...final, ...rpcLints('plpgsql')] } }),
+    { code: 'INVALID_REMOTE_INVENTORY' });
+  for (const change of [{ catalog: { ...database.catalog } }, { index: 5 }, { cronSha256: sha256('other') },
+    { ledgerSha256: sha256('other') }]) {
+    assert.throws(() => project({ database: { ...database, ...change } }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  }
+  assert.throws(() => project({ authority: { ...authority, approvedSha: 'a'.repeat(40) } }), { code: 'REMOTE_POSTCHECK_FAILED' });
+  const stale = structuredClone(authority);
+  stale.advisorPredecessor.readers[0].fingerprint = sha256('unrelated warning');
+  assert.throws(() => project({ authority: stale }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+});
+
+test('Creator Studio catalog preparation binds the exact Git blobs and only the two fixed SQL forms', async () => {
+  const adapter = await loadAdapter();
+  const { input, catalog } = creatorCatalogFixture(adapter);
+  assert.deepEqual(catalog.migrations, input.migrations);
+  const before = adapter.creatorStudioCatalogQuery(catalog, 0);
+  const installed = adapter.creatorStudioCatalogQuery(catalog, 2);
+  assert.equal(catalog.querySha256, sha256(canonicalJson([before, installed])));
+  assert.doesNotMatch(before, /from private\.publication_reel_schedule_policy/);
+  assert.match(installed, /from private\.publication_reel_schedule_policy where singleton/);
+  assert.match(installed, /pg_get_functiondef[\s\S]*aclexplode/);
+  for (const index of [1, 2, 3, 4, 5, 6]) {
+    assert.equal(adapter.creatorStudioCatalogQuery(catalog, index), index < 2 ? before : installed);
+  }
+  for (const index of [-1, 7, 0.5, '0']) assert.throws(() => adapter.creatorStudioCatalogQuery(catalog, index),
+    { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  assert.throws(() => adapter.creatorStudioCatalogQuery({ ...catalog }, 0), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  for (const change of [
+    { approvedSha: '0'.repeat(40) }, { migrations: input.migrations.slice(0, 5) },
+    { migrations: [...input.migrations].reverse() },
+    { migrations: [{ ...input.migrations[0], sha256: 'a'.repeat(64) }, ...input.migrations.slice(1)] },
+  ]) assert.throws(() => adapter.prepareCreatorStudioCatalog({ ...input, ...change }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+});
+
+test('Creator Studio readback compares the same local fingerprint using only the fixed read-only endpoint', async () => {
+  const adapter = await loadAdapter();
+  const { catalog, before, installed } = creatorCatalogFixture(adapter);
+  for (const [index, snapshot] of [[0, before], [2, installed]]) {
+    const body = [{ snapshot }];
+    const expectedSha256 = adapter.readCreatorStudioCatalogSnapshot({ catalog, index, body }).catalogSha256;
+    const options = { catalog, index, expectedSha256, token: 'fixture-secret',
+      fetchImpl: async (url, init) => {
+        assert.equal(url.href, 'https://api.supabase.com/v1/projects/aewwdlvbwpczqyvkwvvj/database/query/read-only');
+        assert.equal(init.method, 'POST');
+        assert.equal(init.redirect, 'error');
+        assert.equal(init.headers.Authorization, 'Bearer fixture-secret');
+        assert.deepEqual(JSON.parse(init.body), { query: adapter.creatorStudioCatalogQuery(catalog, index) });
+        return jsonResponse(body, 201);
+      } };
+    const captured = await adapter.captureCreatorStudioCatalog(options);
+    assert.deepEqual(captured, { index, catalogSha256: expectedSha256, recordCount: snapshot.records.length,
+      activation: snapshot.policy?.[0] ?? null, matches: true });
+    assert.equal(await adapter.verifyCreatorStudioCatalog(options), expectedSha256);
+    assert.deepEqual(adapter.creatorStudioCatalogReceipt(captured), { count: snapshot.records.length, sha256: expectedSha256 });
+    assert.throws(() => adapter.creatorStudioCatalogReceipt({ ...captured }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+    const other = { ...snapshot, advisor: [['relation', 'private.publication_drafts']] };
+    const mismatched = await adapter.captureCreatorStudioCatalog({ ...options, fetchImpl: async () => jsonResponse([{ snapshot: other }], 201) });
+    assert.equal(mismatched.matches, false);
+    assert.throws(() => adapter.creatorStudioCatalogReceipt(mismatched), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+    const changed = structuredClone(snapshot);
+    changed.records[0][2] = sha256('changed ACL or definition');
+    const drift = { ...options, fetchImpl: async () => jsonResponse([{ snapshot: changed }], 201) };
+    assert.equal((await adapter.captureCreatorStudioCatalog(drift)).matches, false);
+    await assert.rejects(adapter.verifyCreatorStudioCatalog(drift), { code: 'REMOTE_BASELINE_MISMATCH' });
+    await assert.rejects(adapter.verifyCreatorStudioCatalog({ ...options, expectedSha256: undefined }),
+      { code: 'REMOTE_BASELINE_MISMATCH' });
+    assert.doesNotMatch(JSON.stringify(captured), /fixture-secret|pg_get_functiondef|publication_drafts/);
+  }
+});
+
+test('Creator Studio catalog fails closed for ambiguous identities, activation drift and fabricated states', async () => {
+  const adapter = await loadAdapter();
+  const { catalog, installed } = creatorCatalogFixture(adapter);
+  const read = (snapshot, index = 2) => adapter.readCreatorStudioCatalogSnapshot({ catalog, index, body: [{ snapshot }] });
+  for (const change of [
+    { records: [...installed.records, installed.records[0]] },
+    { records: [...installed.records, ['relation', 'private.unknown', sha256('unknown')]] },
+    { records: [...installed.records, ['function', 'private.guard_publication_draft_media_v1(text)', sha256('overload')]] },
+    { records: installed.records.slice(0, -1) }, { records: [] }, { policy: null },
+    { policy: ['proven', true, 'signed_post_authorization_v1', 1, 'a'.repeat(64), 5, 5] },
+    { policy: [...installed.policy.slice(0, 6), 10] },
+  ]) assert.throws(() => read({ ...installed, ...change }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  const signatures = installed.records.filter(([, name]) => name.startsWith('public.reserve_stream_upload_asset('));
+  for (const signature of signatures) {
+    const missing = installed.records.filter(row => row !== signature);
+    assert.throws(() => read({ ...installed, records: missing }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  }
+  const unexpected = ['function', 'public.reserve_stream_upload_asset(uuid,uuid,text,bigint,text,text,integer)', sha256('unexpected')];
+  assert.throws(() => read({ ...installed, records: [...installed.records, unexpected] }),
+    { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  assert.throws(() => read(installed, 1), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  assert.throws(() => read(installed, 6), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  const states = Array.from({ length: 7 }, (_, index) => ({ index, catalogSha256: sha256(String(index)) }));
+  assert.throws(() => adapter.prepareCreatorStudioCatalogEvidence({ catalog, states }), { code: 'INVALID_CREATOR_STUDIO_CATALOG' });
+  await assert.rejects(adapter.captureCreatorStudioCatalog({ catalog, token: 'fixture-secret', index: 2,
+    fetchImpl: async () => jsonResponse([{ snapshot: installed }, { snapshot: installed }], 201) }), { code: 'INVALID_SNAPSHOT' });
+  await assert.rejects(adapter.captureCreatorStudioCatalog({ catalog, token: 'fixture-secret', index: 2,
+    fetchImpl: async () => { throw new Error('fixture-secret'); } }), error =>
+    error.code === 'REMOTE_READ_FAILED' && !error.message.includes('fixture-secret'));
+});
+
 function b2FinanceInputFixture(adapter) {
   const controlled = structuredClone(installedPolicy);
   const functions = new Map(controlled.finance_authority.f3_foundation.functions.map(row => [row.identity, row]));
@@ -3485,6 +3765,14 @@ test('V2 Finance integral postcheck classifies legitimate concurrent transfer an
   assert.deepEqual(result.verification.countGrowth,{transactions:1,ledger_entries:2});
   assert.equal(result.verification.concurrentActivity,true);
   assert.deepEqual(result.finance,finance);
+  const baseline = adapter.projectB2ReleaseFinancePoststate(result, input.policy.baseline.latest_migration);
+  assert.equal(baseline.schema_sha256, finance.schema_sha256);
+  assert.deepEqual(baseline.reconciliation, finance.reconciliation);
+  assert.equal(baseline.premium_transaction_count, finance.premium_transaction_count);
+  assert.doesNotMatch(JSON.stringify(baseline), /90000000|11111111|5\.00000000/u);
+  const changedSnapshot = structuredClone(result);
+  changedSnapshot.finance.schema_sha256 = '0'.repeat(64);
+  assert.throws(() => adapter.projectB2ReleaseFinancePoststate(changedSnapshot, input.policy.baseline.latest_migration));
   assert.doesNotMatch(JSON.stringify(result.verification),/90000000|11111111|5\.00000000/u);
   const changed=structuredClone(predecessor);
   changed.privateEvidence.finance.ledger_accounts.items[0].account_type='platform';

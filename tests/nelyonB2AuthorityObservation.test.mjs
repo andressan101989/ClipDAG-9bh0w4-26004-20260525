@@ -14,7 +14,7 @@ import {
   selectRecentCompletedBackup,
   verifyB2AuthorityObservation,
 } from '../scripts/nelyon-production-snapshot-adapter.mjs';
-import { canonicalJson } from '../scripts/nelyon-production-release.mjs';
+import { canonicalJson, CREATOR_STUDIO_PROFILE } from '../scripts/nelyon-production-release.mjs';
 
 const PROJECT_REF = 'aewwdlvbwpczqyvkwvvj';
 const REPOSITORY = 'andressan101989/ClipDAG-9bh0w4-26004-20260525';
@@ -110,6 +110,24 @@ function captureOptions(overrides = {}) {
     calls,
   };
 }
+
+test('Creator Studio observes the installed scheduler, but never admits a pre-existing playback deployment', async () => {
+  const observe = slugs => {
+    const options = captureOptions({ profile: CREATOR_STUDIO_PROFILE });
+    const original = options.fetchImpl;
+    options.fetchImpl = (url, init) => url.pathname.endsWith('/functions')
+      ? response([...functionRows(), ...slugs.map(slug => ({ ...functionRows()[0], slug }))])
+      : original(url, init);
+    return captureB2AuthorityObservation(options);
+  };
+  const worker = 'process-scheduled-publications';
+  const observation = await observe([worker]);
+  assert.equal(verifyB2AuthorityObservation(observation, CREATOR_STUDIO_PROFILE).functionInventory.count, 35);
+  assert.throws(() => verifyB2AuthorityObservation(observation));
+  assert.throws(() => verifyB2AuthorityObservation(observation, 'unknown'));
+  await assert.rejects(observe([]));
+  await assert.rejects(observe([worker, 'get-published-reel-playback']));
+});
 
 async function rejectsWithoutSensitiveSurface(options) {
   await assert.rejects(() => captureB2AuthorityObservation(options), error => {
