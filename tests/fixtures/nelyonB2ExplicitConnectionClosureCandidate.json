@@ -21,7 +21,7 @@
       },
       {
         "path": "scripts/nelyon-admin-production-release.mjs",
-        "sha256": "e32cf25b52ffec833d0925a9f6b4698093228f3d428f9787c895dec38bdc1ff9"
+        "sha256": "acdb59febba7ade2cddebc09115887ea2adcb6afa740722a406d69e62a14bf19"
       },
       {
         "path": "scripts/nelyon-b2-authority-preparation.mjs",
@@ -112,7 +112,7 @@
       "wrangler": "4.135.0",
       "supabase_setup_action": "45a513f8c64c0bc8e0e3dfe572b5c95be85f6359"
     },
-    "closure_sha256": "cd16d89532329aa1ee5e3e07661ee16335dbe0105535b29da51b4fef4708205c"
+    "closure_sha256": "565512909ac528a4a24ad52ae2959d8155b1b7bff0b44ff53d98aa4579d7488a"
   },
   "proposed_members": [
     {

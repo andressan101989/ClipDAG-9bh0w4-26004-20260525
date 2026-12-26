@@ -47,8 +47,9 @@ function creatorWebReadFixture() {
     assert.match(parsed.pathname, /^\/client\/v4\/accounts\/24a176456cf57435119db8caf3af61dd\/workers\/(?:scripts|workers)\/nelyon-web\//);
     let result, result_info;
     if (parsed.pathname.endsWith('/versions')) {
-      result = [version(old), ...(state.uploaded ? [version(next)] : [])];
-      if (!state.pageMissing) result_info = { page: 1, total_pages: 1 };
+      const page = state.pages?.[Number(parsed.searchParams.get('page')) - 1];
+      result = page ? page.ids.map(version) : [version(old), ...(state.uploaded ? [version(next)] : [])];
+      if (!state.pageMissing) result_info = page?.info ?? { page: 1, total_pages: 1 };
     } else if (parsed.pathname.endsWith('/deployments')) {
       result = { deployments: [{ id: 'deployment', versions: [{ version_id: state.active, percentage: 100 }] }] };
     } else result = version(next);
@@ -72,6 +73,40 @@ test('Creator web adapter captures authenticated served prestate and blocks unpr
   assert.equal(observed.activeArtifactSha256, f.previousArtifact.sha256);
   assert.equal(observed.uploadedArtifactSha256, undefined, 'annotations must never substitute for unread inactive assets');
   assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('Creator web adapter accepts the five-version Cloudflare inventory with exact counts and no total_pages', async () => {
+  const f = creatorWebReadFixture();
+  const ids = [f.old, f.next, ...[3, 4, 5].map(n => '00000000-0000-4000-8000-00000000000' + n)];
+  f.state.pages = [{ ids, info: { count: 5, page: 1, per_page: 100, total_count: 5 } }];
+  const before = await f.adapter.captureWebPrestate();
+  assert.deepEqual(before.versionIds, [...ids].sort());
+  assert.equal(before.activeVersion, f.old);
+  assert.equal(f.calls.filter(call => new URL(call.url).pathname.endsWith('/versions')).length, 2);
+});
+
+test('Creator web adapter reads every counted page and rejects inconsistent, truncated or duplicate pages', async () => {
+  const f = creatorWebReadFixture();
+  const first = { ids: [f.old], info: { count: 1, page: 1, per_page: 1, total_count: 2 } };
+  const last = { ids: [f.next], info: { ...first.info, page: 2 } };
+  f.state.pages = [first, last];
+  assert.deepEqual((await f.adapter.captureWebPrestate()).versionIds, [f.old, f.next]);
+  for (const change of [
+    { count: 2 }, { page: 2 }, { per_page: 0 }, { per_page: 101 }, { total_count: 0 },
+    { total_count: 51 }, { total_pages: 1 }, { total_count: 3, per_page: 2 },
+    { total_count: undefined }, { count: undefined }, { per_page: undefined },
+  ]) {
+    f.state.pages = [{ ...first, info: { ...first.info, ...change } }, last];
+    await assert.rejects(f.adapter.captureWebPrestate(), /creator_web_versions_incomplete/u);
+  }
+  for (const change of [{ page: 1 }, { total_count: 3 }, { per_page: 2 }, { total_pages: 3 }, { total_count: undefined }]) {
+    f.state.pages = [first, { ...last, info: { ...last.info, ...change } }];
+    await assert.rejects(f.adapter.captureWebPrestate(), /creator_web_versions_incomplete/u);
+  }
+  f.state.pages = [first, { ...last, ids: [] }];
+  await assert.rejects(f.adapter.captureWebPrestate(), /creator_web_versions_incomplete/u);
+  f.state.pages = [first, { ...last, ids: [f.old] }];
+  await assert.rejects(f.adapter.captureWebPrestate(), /creator_web_versions_invalid/u);
 });
 
 test('Creator web adapter verifies promoted bytes and rejects divergence or observations spanning deployment drift', async () => {

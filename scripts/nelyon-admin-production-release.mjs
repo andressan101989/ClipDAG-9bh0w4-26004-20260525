@@ -714,15 +714,33 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
   };
   const snapshot = async () => {
     const versions = [];
+    let pagination;
     for (let page = 1; ; page++) {
-      if (page > 50) blocked('creator_web_versions_incomplete');
       const body = await api(versionsPath + `?page=${page}&per_page=100`);
       const rows = Array.isArray(body.result) ? body.result : body.result.items;
       const info = body.result_info ?? body.result.result_info;
-      if (!Array.isArray(rows) || rows.length > 100 || !Number.isSafeInteger(info?.total_pages)
-        || info.total_pages < 1 || info.page !== page) blocked('creator_web_versions_incomplete');
+      if (!Array.isArray(rows) || rows.length > 100 || info?.page !== page) {
+        blocked('creator_web_versions_incomplete');
+      }
+      // Cloudflare can return exact counts without total_pages. Verify every
+      // page against the same inventory, including the last partial page.
+      const { count, per_page: pageSize, total_count: totalCount, total_pages: reportedPages } = info;
+      let pages = reportedPages;
+      if (totalCount !== undefined || pageSize !== undefined || count !== undefined) {
+        if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100
+          || !Number.isSafeInteger(totalCount) || totalCount < 1 || count !== rows.length
+          || count !== Math.min(pageSize, totalCount - versions.length)) {
+          blocked('creator_web_versions_incomplete');
+        }
+        pages = Math.ceil(totalCount / pageSize);
+        if (reportedPages !== undefined && reportedPages !== pages) blocked('creator_web_versions_incomplete');
+      }
+      if (!Number.isSafeInteger(pages) || pages < page || pages > 50
+        || (pagination && (pagination.pages !== pages || pagination.pageSize !== pageSize
+          || pagination.totalCount !== totalCount))) blocked('creator_web_versions_incomplete');
+      pagination = { pages, pageSize, totalCount };
       versions.push(...rows);
-      if (page === info.total_pages) break;
+      if (page === pages) break;
     }
     const ids = versions.map(row => row?.id ?? row?.version_id);
     if (ids.some(id => !UUID_PATTERN.test(id ?? '')) || new Set(ids).size !== ids.length) blocked('creator_web_versions_invalid');
