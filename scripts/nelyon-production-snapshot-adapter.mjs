@@ -673,7 +673,7 @@ function verifyB2AuthorityFunctionInventory(inventory, profile) {
   let previous = '';
   for (const item of inventory.items) {
     exactKeys(item, ['slug', 'status', 'version', 'verify_jwt', 'ezbr_sha256'], 'INVALID_AUTHORITY_OBSERVATION');
-    if (typeof item.slug !== 'string' || item.slug.length === 0 || item.slug <= previous || names.has(item.slug)
+    if (typeof item.slug !== 'string' || item.slug.length === 0 || item.slug.localeCompare(previous) <= 0 || names.has(item.slug)
       || item.status !== 'ACTIVE' || !Number.isSafeInteger(item.version) || item.version < 1
       || typeof item.verify_jwt !== 'boolean' || !HASH_PATTERN.test(item.ezbr_sha256 ?? '')) {
       fail('INVALID_AUTHORITY_OBSERVATION', 'authority Edge function inventory row is invalid');

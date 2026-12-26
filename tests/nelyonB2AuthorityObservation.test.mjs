@@ -121,8 +121,12 @@ test('Creator Studio observes the installed scheduler, but never admits a pre-ex
     return captureB2AuthorityObservation(options);
   };
   const worker = 'process-scheduled-publications';
-  const observation = await observe([worker]);
-  assert.equal(verifyB2AuthorityObservation(observation, CREATOR_STUDIO_PROFILE).functionInventory.count, 35);
+  const reward = 'process_dag_reward';
+  const observation = await observe([worker, reward]);
+  const reordered = await observe([reward, worker]);
+  assert.deepEqual(reordered.functionInventory, observation.functionInventory);
+  await assert.rejects(observe([worker, reward, reward]));
+  assert.equal(verifyB2AuthorityObservation(observation, CREATOR_STUDIO_PROFILE).functionInventory.count, 36);
   assert.throws(() => verifyB2AuthorityObservation(observation));
   assert.throws(() => verifyB2AuthorityObservation(observation, 'unknown'));
   await assert.rejects(observe([]));
