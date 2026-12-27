@@ -229,6 +229,9 @@ test('V2 closure modes use the protected dispatcher, journal and exact checkout'
   assert.match(closure, /"\$INPUT_CONFIRMATION" == RELEASE_V2_RECORD_RUNTIME_CORRECTION \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);
   assert.match(closure, /"\$parent" == "\$INPUT_APPROVED_SHA" \]\] \|\| is_runtime_candidate "\$parent"/u);
   assert.match(closure, /"\$INPUT_MODE" == release_v2_baseline \]\]\s+is_runtime_candidate "\$GITHUB_SHA"/u);
+  assert.match(closure, /release_v2_web\)\s*\[\[ -n "\$INPUT_CREATOR_WEB_ARTIFACT_SHA256" \]\]\s*\[\[ "\$parent" == "\$INPUT_APPROVED_SHA" \]\] \|\| is_runtime_candidate "\$GITHUB_SHA"/u);
+  assert.ok(closure.indexOf('observer.verifyCreatorWebUploadFailure') > 0);
+  assert.ok(closure.indexOf('observer.verifyCreatorWebUploadFailure') < closure.indexOf('control.recordRuntimeSuccessor('));
   assert.match(closure, /release_v2_migrations\|release_v2_functions\)/u);
   assert.match(closure, /release_v2_postcheck\)/u);
   assert.match(closure, /git diff --name-only "\$parent" "\$GITHUB_SHA"\)" == \.github\/nelyon-production-release-policy\.json/u);

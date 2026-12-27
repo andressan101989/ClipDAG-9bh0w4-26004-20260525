@@ -877,7 +877,18 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
           method: 'POST', headers, body: payload, redirect: 'manual', signal: AbortSignal.timeout(ADMIN_HTTP_TIMEOUT_MS),
         });
       } catch { blocked('creator_web_provider_confirmation_missing'); }
-      if (response.status !== expectedStatus) blocked('creator_web_provider_confirmation_missing');
+      if (response.status !== expectedStatus) {
+        // Only provider status and numeric error codes may leave the protected job.
+        let code;
+        try {
+          const error = JSON.parse((await boundedBytes(response, 8 * 1024 * 1024)).toString('utf8'));
+          code = error?.errors?.[0]?.code;
+        } catch { /* A non-JSON error must still fail closed. */ }
+        const suffix = Number.isSafeInteger(code) && code > 0 && code < 1000000 ? '_cf_' + code : '';
+        const operation = path === versionsPath + '?deploy=false' ? 'version'
+          : path.endsWith('/deployments') ? 'promotion' : 'assets';
+        blocked('creator_web_' + operation + '_http_' + response.status + suffix);
+      }
       let body;
       try { body = JSON.parse((await boundedBytes(response, 8 * 1024 * 1024)).toString('utf8')); }
       catch { blocked('creator_web_provider_confirmation_missing'); }
@@ -886,9 +897,11 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
       }
       return { result: body.result, evidence: { status: response.status, sha256: sha256(canonicalJson(body)) } };
     };
-    const prepareUpload = async (request, { verifyMutation, intentId, artifact }) => {
+    const prepareUpload = async (request, { verifyMutation, verifyBeforeAttachment, intentId, artifact }) => {
       checkRequest(request);
-      if (typeof verifyMutation !== 'function') blocked('creator_web_dispatch_invalid');
+      if (typeof verifyMutation !== 'function' || typeof verifyBeforeAttachment !== 'function') {
+        blocked('creator_web_dispatch_invalid');
+      }
       const manifest = creatorAssetManifest(candidate.files, intentId);
       const files = await direct.readFiles(artifact);
       if (!(files instanceof Map) || files.size !== candidate.files.length) blocked('creator_web_upload_bytes_mismatch');
@@ -925,14 +938,13 @@ export function createCreatorStudioWebReadAdapter({ fetchImpl = fetch, token, pr
           responses.push(batch.evidence);
         }
         if (!/^[\x21-\x7e]{1,16384}$/.test(completion ?? '')) blocked('creator_web_provider_confirmation_missing');
-        const form = new FormData();
         const metadata = creatorVersionMetadata(request, modules[0].name, completion);
-        form.append('metadata', new Blob([canonicalJson(metadata)], { type: 'application/json' }), 'metadata.json');
-        for (const module of modules) {
-          form.append(module.name, new Blob([Buffer.from(module.content_base64, 'base64')],
-            { type: module.content_type }), module.name);
-        }
-        const attached = await post(prefix + '/versions', form, verifyMutation);
+        // The Workers Versions API accepts JSON. Never combine version creation with traffic promotion.
+        const attached = await post(versionsPath + '?deploy=false', canonicalJson({ ...metadata, modules }), async () => {
+          await verifyMutation();
+          await verifyBeforeAttachment();
+          await verifyMutation();
+        });
         responses.push(attached.evidence);
         const receipt = { intentId, versionId: attached.result.id, manifestSha256: sha256(canonicalJson(manifest)),
           inventorySha256: sha256(canonicalJson(candidate.files)), moduleSha256: sha256(canonicalJson(modules)),

@@ -825,12 +825,22 @@ async function creatorFixture({ nativeRollback = false, runtimeRepair = false } 
   };
   const { approval, bytes } = await review(materialInput, '9020');
   await control.record(approval, bytes);
+  let firstApproval;
   const correction = async (overrides = {}) => {
     const input = { ...materialInput, reviewedSourceSha: '9'.repeat(40), reviewedSourceTreeSha: 'a'.repeat(40),
       runtimeClosureSha256: 'b'.repeat(64), publicContractSha256: 'c'.repeat(64), ...overrides };
     const next = await review(input, '9050', new Date(Date.now() + 60_000).toISOString());
     const result = await control.recordRuntimeCorrection(approval, next.approval, next.bytes);
     assert.deepEqual(await control.verifyRuntimeCorrection(approval, next.approval), result);
+    firstApproval = next.approval;
+    return result;
+  };
+  const webSuccessor = async (overrides = {}) => {
+    const next = await review({ ...materialInput, reviewedSourceSha: '5'.repeat(40), reviewedSourceTreeSha: '6'.repeat(40),
+      runtimeClosureSha256: 'e'.repeat(64), publicContractSha256: '8'.repeat(64), ...overrides },
+    '9060', new Date(Date.now() + 120_000).toISOString());
+    const result = await control.recordRuntimeSuccessor(approval, firstApproval, next.approval, next.bytes);
+    assert.deepEqual(await control.verifyRuntimeSuccessor(approval, firstApproval, next.approval), result);
     return result;
   };
   const bytesByDigest = new Map();
@@ -886,7 +896,7 @@ async function creatorFixture({ nativeRollback = false, runtimeRepair = false } 
     migrationPrestate, successorCatalog, functionPrestate, webPrestate,
   }) });
   return { material, approval, network, renewal, options, ledger, cronSha256, successorCatalog, functionPrestate, webPrestate,
-    correction, progress: () => control.readReleaseProgress(approval) };
+    correction, webSuccessor, progress: () => control.readReleaseProgress(approval) };
 }
 
 test('Creator Studio pins the exact bundled npm bytes for each supported platform', () => {
@@ -933,7 +943,8 @@ test('Creator Studio fixes its profile at consent and rejects legacy, skipped or
   assert.deepEqual(await fixture.progress(), progress);
 });
 
-async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = false, runtimeRepair = false }) {
+async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = false, runtimeRepair = false,
+  recoverWeb = false, loseRetry = false }) {
   const fixture = await creatorFixture({ nativeRollback, runtimeRepair });
   let runtimeAnchorSha;
   const { material } = fixture;
@@ -1110,6 +1121,7 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   const { web } = fixture.material.manifest;
   const versionId = '33333333-3333-4333-8333-333333333333';
   let uploaded = false;
+  let rejectedUpload = recoverWeb;
   let active = before.activeVersion;
   let liveSha = before.artifactSha256;
   let uploadedSha = web.artifactSha256;
@@ -1139,8 +1151,12 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
       assert.equal(previousVersion, before.activeVersion);
       assert.equal(artifactSha256, web.artifactSha256);
       launches.push('web:upload');
+      if (rejectedUpload) {
+        rejectedUpload = false;
+        throw new Error('version request rejected');
+      }
       uploaded = true;
-      if (loseUploadReceipt) throw new Error('lost upload acknowledgement');
+      if (loseUploadReceipt || loseRetry) throw new Error('lost upload acknowledgement');
       return { versionId, intentId, proof: sha256Hex('provider receipt') };
     },
     preparePromotion: async (request, { verifyMutation }) => async () => {
@@ -1169,8 +1185,35 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   await assert.rejects(publish);
   assert.equal(uploaded, false);
   localSha = web.artifactSha256;
+  if (recoverWeb) {
+    await assert.rejects(fixture.webSuccessor());
+    await assert.rejects(publish, /version request rejected/u);
+    const pending = (await fixture.progress()).checkpoints.at(-1);
+    assert.equal((await publish()).checkpoint.status, 'PENDING');
+    await assert.rejects(fixture.webSuccessor({ manifestSha256: 'd'.repeat(64) }));
+    await assert.rejects(fixture.webSuccessor({ runtimeClosureSha256: material.scope.runtimeClosureSha256 }));
+    const successor = await fixture.webSuccessor();
+    assert.equal(successor.webIntentId, pending.intentId);
+    assert.equal(successor.webFence, pending.fence);
+    assert.equal(successor.webRunId, pending.runId);
+    assert.equal(successor.webExpectedPostStateSha256, pending.expectedPostStateSha256);
+    runtimeAnchorSha = successor.reviewedSourceSha;
+    rollbackDrift = true;
+    await assert.rejects(publish);
+    rollbackDrift = false;
+    assert.deepEqual((await fixture.progress()).checkpoints.at(-1), pending);
+    if (loseRetry) {
+      await assert.rejects(publish, /lost upload acknowledgement/u);
+      await assert.rejects(publish);
+      assert.equal((await fixture.progress()).checkpoints.at(-1).status, 'PENDING');
+      assert.equal(launches.filter(stage => stage === 'web:upload').length, 2);
+      assert.equal(active, before.activeVersion);
+      return;
+    }
+  }
   if (loseUploadReceipt) {
     await assert.rejects(publish, /lost upload acknowledgement/u);
+    if (runtimeRepair) await fixture.webSuccessor();
     await assert.rejects(publish);
     await assert.rejects(readPostcheck);
     assert.equal((await fixture.progress()).checkpoints.at(-1).status, 'PENDING');
@@ -1178,7 +1221,11 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
     assert.equal(active, before.activeVersion);
     return;
   }
-  await verified(publish, 'web:upload');
+  if (recoverWeb) {
+    const attempts = await Promise.allSettled([publish(), publish()]);
+    assert.equal(attempts.filter(attempt => attempt.value?.checkpoint?.status === 'VERIFIED').length, 1);
+    assert.equal(launches.filter(stage => stage === 'web:upload').length, 2);
+  } else await verified(publish, 'web:upload');
   await assert.rejects(closePostcheck);
   assert.equal((await fixture.progress()).checkpoints.at(-1).stage, 'web:upload');
   if (nativeRollback) {
@@ -1197,9 +1244,10 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   liveSha = web.artifactSha256;
   await verified(publish, 'web:promote');
   await verified(publish, 'web:promote');
-  assert.deepEqual(launches, [...beforeActivation, sqlStages.at(-1), 'web:upload', 'web:promote']);
+  assert.deepEqual(launches, [...beforeActivation, sqlStages.at(-1), ...(recoverWeb ? ['web:upload'] : []),
+    'web:upload', 'web:promote']);
   const progress = await fixture.progress();
-  assert.deepEqual(progress.checkpoints.map(entry => entry.stage), ['plan', 'gate', 'authority', ...launches]);
+  assert.deepEqual(progress.checkpoints.map(entry => entry.stage), ['plan', 'gate', 'authority', ...new Set(launches)]);
   assert.ok(progress.checkpoints.every(entry => entry.status === 'VERIFIED'));
   assert.equal(progress.status, 'OPEN');
   assert.equal(progress.approvalReference.runId, '9020');
@@ -1227,7 +1275,13 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   assert.equal(proof.ledgerSha256, ledger(6));
   assert.equal(proof.catalogSha256, successorCatalog[6]);
   assert.deepEqual(proof.database.catalog, { count: 104, sha256: proof.catalogSha256 });
-  assert.equal(proof.mutationRunIds.length, 16);
+  assert.equal(proof.mutationRunIds.length, recoverWeb ? 17 : 16);
+  if (recoverWeb) {
+    const upload = progress.checkpoints.find(entry => entry.stage === 'web:upload');
+    assert.ok(upload.webRecovery.fence > upload.fence);
+    assert.ok(proof.mutationRunIds.includes(upload.webRecovery.runId));
+    assert.ok(proof.mutationRunIds.includes(upload.runId));
+  }
   if (nativeRollback) {
     rollbackDrift = true;
     await assert.rejects(readPostcheck, /creator_web_rollback_drift/u);
@@ -1266,3 +1320,12 @@ test('Creator Studio reconciles a signed scheduler correction without repeating 
 
 test('Creator Studio blocks missing Cloudflare acknowledgements even with a matching tag and refuses replay',
   () => exerciseCreatorRelease({ loseUploadReceipt: true }));
+
+test('Creator Studio recovers a rejected web upload once following the signed successor and verified predecessor',
+  () => exerciseCreatorRelease({ nativeRollback: true, runtimeRepair: true, recoverWeb: true }));
+
+test('Creator Studio refuses another attempt after a lost recovery acknowledgement',
+  () => exerciseCreatorRelease({ nativeRollback: true, runtimeRepair: true, recoverWeb: true, loseRetry: true }));
+
+test('Creator Studio refuses a matching existing version without a receipt even with a signed successor',
+  () => exerciseCreatorRelease({ nativeRollback: true, runtimeRepair: true, loseUploadReceipt: true }));
