@@ -524,6 +524,26 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
   const fetchImpl = options.fetchImpl;
   const token = options.githubToken;
   return Object.freeze({
+    async verifyCreatorWebUploadFailure({ releaseId, dispatcherId, runId, sourceSha }) {
+      if (runId !== '52063131908' || !MATERIAL_RELEASE_ID.test(releaseId)
+        || sourceSha !== '00803276b62e927ee507b60611120a0d2ad13c21') reject();
+      const url = base + '/actions/runs/' + runId + '/attempts/1';
+      const run = await jsonRequest(fetchImpl, token, url);
+      if (positiveIntegerString(run.id) !== runId || run.run_attempt !== 1 || run.status !== 'completed'
+        || run.conclusion !== 'failure' || run.path !== WORKFLOW || run.event !== 'workflow_dispatch'
+        || run.head_branch !== 'main' || run.head_sha !== sourceSha || run.repository?.full_name !== REPOSITORY
+        || positiveIntegerString(run.actor?.id) !== dispatcherId || positiveIntegerString(run.triggering_actor?.id) !== dispatcherId
+        || run.display_title !== 'Nelyon production release | release_v2_web | ' + releaseId) reject();
+      const jobs = await paginate({ fetchImpl, token, url: url + '/jobs', field: 'jobs' });
+      const executed = jobs.filter(item => item.conclusion !== 'skipped');
+      const [job] = executed;
+      if (executed.length !== 1 || !job
+        || positiveIntegerString(job.id) !== '160980564954' || positiveIntegerString(job.run_id) !== runId
+        || job.name !== 'Verify and publish Creator Studio web with persistent consent'
+        || job.run_attempt !== 1 || job.head_sha !== sourceSha || job.status !== 'completed' || job.conclusion !== 'failure'
+        || !job.steps?.some(step => step.name === 'Verify exact B2 migration plan with persistent consent'
+          && step.status === 'completed' && step.conclusion === 'failure')) reject();
+    },
     async verifyPersistentExecutionRun(input) {
       const keys = ['materialInput', 'runId', 'dispatcherId', 'stage'];
       if (Object.hasOwn(plain(input), 'closureCommitSha')) keys.push('closureCommitSha');
@@ -1004,9 +1024,16 @@ function validateDecisionReference(value) {
   }
 }
 
-// A Creator correction can only reconcile the already dispatched scheduler.
-// Other profiles keep the historical migration and successor chain.
+// The first Creator correction remains bound to the scheduler. A subsequent
+// review can cover only the already dispatched upload of this same release.
 const CREATOR_READBACK_STAGE = 'function:process-scheduled-publications';
+
+function canRegisterRuntimeSuccessor(row) {
+  const last = row.checkpoints.at(-1);
+  return row.profile === CREATOR_STUDIO_PROFILE
+    ? last?.stage === 'web:upload' && last.status === 'PENDING' && last.dispatchedAt !== null
+    : last?.stage === 'migrations' && last.status === 'VERIFIED';
+}
 
 function runtimeCorrectionStage(row) {
   return row.profile === CREATOR_STUDIO_PROFILE ? CREATOR_READBACK_STAGE : 'migrations';
@@ -1014,12 +1041,14 @@ function runtimeCorrectionStage(row) {
 
 function validateRuntimeCorrection(row, correction = row.runtimeCorrection, predecessor = null) {
   const creator = row.profile === CREATOR_STUDIO_PROFILE;
-  if (creator && predecessor) reject();
+  const webSuccessor = creator && predecessor !== null;
   const keys = ['materialSha256', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'runtimeClosureSha256',
     'approvalSha256', 'approvalReference'];
   if (creator) keys.push('functionStage', 'functionIntentId', 'functionFence', 'functionExpectedPostStateSha256', 'functionDispatchedAt');
   else keys.push('migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256');
-  if (predecessor) keys.push('predecessorMaterialSha256', 'predecessorReviewedSourceSha', 'migrationVerifiedAt');
+  if (predecessor) keys.push('predecessorMaterialSha256', 'predecessorReviewedSourceSha');
+  if (webSuccessor) keys.push('webIntentId', 'webFence', 'webExpectedPostStateSha256', 'webDispatchedAt', 'webRunId');
+  else if (predecessor) keys.push('migrationVerifiedAt');
   exact(correction, keys);
   if ([correction.materialSha256, correction.runtimeClosureSha256, correction.approvalSha256,
     ...(creator ? [correction.functionIntentId, correction.functionExpectedPostStateSha256]
@@ -1039,6 +1068,16 @@ function validateRuntimeCorrection(row, correction = row.runtimeCorrection, pred
       || correction.functionIntentId !== target.intentId || correction.functionFence !== target.fence
       || correction.functionExpectedPostStateSha256 !== target.expectedPostStateSha256
       || correction.functionDispatchedAt !== target.dispatchedAt) reject();
+    if (webSuccessor) {
+      const upload = row.checkpoints.find(entry => entry.stage === 'web:upload');
+      if (target.status !== 'VERIFIED' || !upload || upload.dispatchedAt === null
+        || correction.predecessorMaterialSha256 !== predecessor.materialSha256
+        || correction.predecessorReviewedSourceSha !== predecessor.reviewedSourceSha
+        || runtimeReferencesOverlap(correction, predecessor)
+        || correction.webRunId !== upload.runId || correction.webIntentId !== upload.intentId
+        || correction.webFence !== upload.fence || correction.webDispatchedAt !== upload.dispatchedAt
+        || correction.webExpectedPostStateSha256 !== upload.expectedPostStateSha256) reject();
+    }
     return;
   }
   const migration = row.checkpoints.find(entry => entry.stage === 'migrations');
@@ -1153,6 +1192,17 @@ function validateReleaseCheckpoints(row, revision, fences) {
       'dispatchedAt', 'intentId', 'evidenceSha256', 'expectedPostStateSha256'];
     const recordsReceipt = requiresB2ProviderReceipt(stages[index]) && entry?.status === 'VERIFIED';
     if (recordsReceipt) keys.push('providerReceiptSha256');
+    if (Object.hasOwn(entry, 'webRecovery')) {
+      keys.push('webRecovery');
+      const { webRecovery: retry } = entry;
+      exact(retry, ['runId', 'fence', 'dispatchedAt', 'evidenceSha256']);
+      if (row.profile !== CREATOR_STUDIO_PROFILE || entry.stage !== 'web:upload' || !row.runtimeSuccessor
+        || entry.dispatchedAt === null || positiveIntegerString(retry.runId) !== retry.runId
+        || retry.runId === entry.runId || !Number.isSafeInteger(retry.fence) || retry.fence <= entry.fence
+        || retry.fence > revision || fences.has(retry.fence) || githubTime(retry.dispatchedAt) !== retry.dispatchedAt
+        || retry.dispatchedAt <= entry.dispatchedAt || (entry.verifiedAt && retry.dispatchedAt > entry.verifiedAt)
+        || typeof retry.evidenceSha256 !== 'string' || !HEX64.test(retry.evidenceSha256)) reject();
+    }
     exact(entry, keys);
     if (recordsReceipt && (typeof entry.providerReceiptSha256 !== 'string' || !HEX64.test(entry.providerReceiptSha256))) reject();
     if (entry.stage !== stages[index] || !Number.isSafeInteger(entry.fence)
@@ -1168,9 +1218,10 @@ function validateReleaseCheckpoints(row, revision, fences) {
       if (index !== row.checkpoints.length - 1 || entry.verifiedAt !== null || row.status === 'COMPLETED') reject();
     } else if (entry.status !== 'VERIFIED' || entry.dispatchedAt === null
       || githubTime(entry.verifiedAt) !== entry.verifiedAt || entry.verifiedAt < entry.dispatchedAt) reject();
-    priorFence = entry.fence;
+    priorFence = entry.webRecovery?.fence ?? entry.fence;
     priorVerifiedAt = entry.verifiedAt;
     fences.add(entry.fence);
+    if (entry.webRecovery) fences.add(entry.webRecovery.fence);
   }
   const finished = row.checkpoints.length === stages.length
     && row.checkpoints.at(-1)?.status === 'VERIFIED';
@@ -1211,7 +1262,8 @@ function validateConsentState(state) {
     if (Object.hasOwn(row, 'runtimePostcheckRpcRepair')) keys.push('runtimePostcheckRpcRepair');
     if (Object.hasOwn(row, 'runtimeBaselineProviderRepair')) keys.push('runtimeBaselineProviderRepair');
     exact(row, keys);
-    if (row.profile === CREATOR_STUDIO_PROFILE && keys.some(key => key.startsWith('runtime') && key !== 'runtimeCorrection')) reject();
+    if (row.profile === CREATOR_STUDIO_PROFILE && keys.some(key => key.startsWith('runtime')
+      && !['runtimeCorrection', 'runtimeSuccessor'].includes(key))) reject();
     if (typeof row.releaseId !== 'string' || typeof row.materialSha256 !== 'string'
       || !MATERIAL_RELEASE_ID.test(row.releaseId) || row.releaseId !== `nelyon-b2-v2-${row.materialSha256}`
       || ids.has(row.releaseId) || typeof row.reviewerId !== 'string'
@@ -1357,9 +1409,8 @@ export function validateB2JournalTransition(previous, next) {
       return true;
     }
     if (!Object.hasOwn(prior, 'runtimeSuccessor') && Object.hasOwn(current, 'runtimeSuccessor')) {
-      const migration = prior.checkpoints.at(-1);
-      if (prior.status !== 'OPEN' || !prior.runtimeCorrection || migration?.stage !== 'migrations'
-        || migration.status !== 'VERIFIED' || !same(prior, except(current, ['runtimeSuccessor']))) reject();
+      if (prior.status !== 'OPEN' || !prior.runtimeCorrection || !canRegisterRuntimeSuccessor(prior)
+        || !same(prior, except(current, ['runtimeSuccessor']))) reject();
       return true;
     }
     if (!Object.hasOwn(prior, 'runtimeReadbackSuccessor') && Object.hasOwn(current, 'runtimeReadbackSuccessor')) {
@@ -1439,6 +1490,11 @@ export function validateB2JournalTransition(previous, next) {
       if (prior.status !== 'OPEN' || current.status !== 'OPEN' || entry.status !== 'PENDING'
         || entry.dispatchedAt === null
         || !same(except(oldEntry, ['dispatchedAt', 'evidenceSha256']), except(entry, ['dispatchedAt', 'evidenceSha256']))) reject();
+      return true;
+    }
+    if (!oldEntry.webRecovery && entry.webRecovery) {
+      if (prior.status !== 'OPEN' || current.status !== 'OPEN' || !prior.runtimeSuccessor
+        || entry.webRecovery.fence !== next.revision || !same(oldEntry, except(entry, ['webRecovery']))) reject();
       return true;
     }
     if (entry.status !== 'VERIFIED'
@@ -1532,6 +1588,16 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     const next = runtimeCorrectionFor(row, oldCapability, nextCapability, evidence);
     const firstDecision = capabilityState(persistentDecisionCapabilities, firstCapability).decision;
     const nextDecision = capabilityState(persistentDecisionCapabilities, nextCapability).decision;
+    if (row.profile === CREATOR_STUDIO_PROFILE) {
+      const upload = row.checkpoints.find(entry => entry.stage === 'web:upload');
+      if (!upload?.dispatchedAt || nextDecision.recordedAt <= upload.dispatchedAt
+        || nextDecision.recordedAt <= firstDecision.recordedAt || runtimeReferencesOverlap(next, first)) reject();
+      const successor = Object.freeze({ ...next, predecessorMaterialSha256: first.materialSha256,
+        predecessorReviewedSourceSha: first.reviewedSourceSha, webIntentId: upload.intentId, webFence: upload.fence,
+        webExpectedPostStateSha256: upload.expectedPostStateSha256, webDispatchedAt: upload.dispatchedAt, webRunId: upload.runId });
+      validateRuntimeCorrection(row, successor, first);
+      return successor;
+    }
     const migration = row.checkpoints.find(entry => entry.stage === 'migrations');
     if (migration?.status !== 'VERIFIED' || nextDecision.recordedAt <= migration.verifiedAt
       || nextDecision.recordedAt <= firstDecision.recordedAt
@@ -1733,6 +1799,9 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       || pending.intentId !== permit.intentId || pending.fence !== permit.fence
       || pending.stage !== permit.stage || pending.dispatchedAt !== admission.dispatchedAt
       || pending.expectedPostStateSha256 !== permit.expectedPostStateSha256) reject();
+    if (admission.recoveryRunId && (!row.runtimeSuccessor
+      || (admission.webRecovery ? canonicalJson(pending.webRecovery) !== canonicalJson(admission.webRecovery)
+        : pending.webRecovery !== undefined))) reject();
     verifyFreshB2ReleaseEvidence(evidence, { ...admission.window, minimumValidityMs: minimum, requestedAt: checkedTime() });
     admission.evidence = evidence;
     admission.minimumValidityMs = Math.max(admission.minimumValidityMs ?? admission.window.minimumValidityMs, minimum);
@@ -1763,6 +1832,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
     if (row.profile === CREATOR_STUDIO_PROFILE && !B2_READINESS_STAGES.includes(input.stage)
       && !B2_CLOSURE_STAGES.includes(input.stage) && !prepareProvider) reject();
     const checkpoint = row.checkpoints.find(item => item.stage === input.stage);
+    let recoveringUpload = false;
     if (checkpoint) {
       if (checkpoint.expectedPostStateSha256 !== input.expectedPostStateSha256) reject();
       if (checkpoint.status === 'VERIFIED') {
@@ -1770,12 +1840,29 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         verifiedEffect(verified, await verifyEffect(verified, scope));
         return verified;
       }
-      if (checkpoint.dispatchedAt !== null) return control.reconcile(capability, checkpoint);
-      if (!await control.releaseReservation(capability, checkpoint)) reject();
+      if (checkpoint.dispatchedAt !== null) {
+        const observed = await control.reconcile(capability, checkpoint);
+        // Only a separately reviewed successor may recover a failed upload after the
+        // provider has proved the complete original inventory is still in place.
+        if (observed.status !== 'PENDING' || row.profile !== CREATOR_STUDIO_PROFILE
+          || providerStage !== 'web' || input.stage !== 'web:upload' || !row.runtimeSuccessor
+          || checkpoint.webRecovery || observed.webRecovery) return observed;
+        recoveringUpload = true;
+      } else if (!await control.releaseReservation(capability, checkpoint)) reject();
     }
     if (row.status !== 'OPEN') reject();
     const evidence = await renewal.current(input.minimumValidityMs);
-    const permit = await control.admit(capability, { ...input, evidence });
+    let permit;
+    if (recoveringUpload) {
+      if (positiveIntegerString(input.runId) !== input.runId || input.runId === checkpoint.runId || input.runAttempt !== 1) reject();
+      const window = { releaseId: row.releaseId, approvedSha: scope.reviewedSourceSha,
+        approvedTreeSha: scope.reviewedSourceTreeSha, minimumValidityMs: input.minimumValidityMs };
+      const checkedAt = now();
+      verifyFreshB2ReleaseEvidence(evidence, { ...window, requestedAt: checkedAt });
+      permit = Object.freeze({ releaseId: row.releaseId, ...checkpoint });
+      permits.set(permit, { capability, evidence, window, checkedAt, dispatchedAt: checkpoint.dispatchedAt,
+        recoveryRunId: input.runId });
+    } else permit = await control.admit(capability, { ...input, evidence });
     if (prepareReadinessReceipt) await prepareReadinessReceipt(permit);
     if (prepareProvider) {
       let dispatch;
@@ -1790,7 +1877,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
               if (typeof launch !== 'function' || types.isProxy(launch)) reject();
             } catch (error) {
               permits.delete(permit);
-              await discardUndispatched(capability, permit.intentId);
+              if (!recoveringUpload) await discardUndispatched(capability, permit.intentId);
               throw error;
             }
             return control.dispatch(permit, launch);
@@ -1876,8 +1963,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         if (canonicalJson(row.runtimeSuccessor) !== canonicalJson(successor)) reject();
         return Object.freeze(row.runtimeSuccessor);
       }
-      const migration = row.checkpoints.at(-1);
-      if (migration?.stage !== 'migrations' || migration.status !== 'VERIFIED'
+      if (!canRegisterRuntimeSuccessor(row)
         || state.consents.some(item => item.materialSha256 === successor.materialSha256
           || item.runtimeCorrection?.materialSha256 === successor.materialSha256
           || item.runtimeSuccessor?.materialSha256 === successor.materialSha256
@@ -2182,14 +2268,20 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       const minimumValidityMs = admission.minimumValidityMs ?? window.minimumValidityMs;
       const { current, state, row } = await readApproval(capability, ['OPEN']);
       const pending = row.checkpoints.at(-1);
-      if (pending?.intentId !== permit.intentId || pending.fence !== permit.fence || pending.dispatchedAt !== null) reject();
+      if (pending?.intentId !== permit.intentId || pending.fence !== permit.fence
+        || pending.dispatchedAt !== admission.dispatchedAt || pending.status !== 'PENDING'
+        || pending.expectedPostStateSha256 !== permit.expectedPostStateSha256 || pending.webRecovery) reject();
+      if (admission.recoveryRunId && (!row.runtimeSuccessor || pending.stage !== 'web:upload'
+        || row.runtimeSuccessor.webIntentId !== pending.intentId)) reject();
       const dispatchedAt = now();
       if (dispatchedAt < admission.checkedAt || dispatchedAt < pending.enteredAt) reject();
       verifyFreshB2ReleaseEvidence(evidence, { ...window, minimumValidityMs, requestedAt: dispatchedAt });
       // Once this claim might have persisted, only provider reconciliation may advance the intent.
-      await writeRow(current, state, { ...row,
-        checkpoints: [...row.checkpoints.slice(0, -1), { ...pending, dispatchedAt, evidenceSha256: evidence.evidenceSha256 }] });
-      activeDispatches.set(permit, { ...admission, dispatchedAt, checkedAt: dispatchedAt });
+      const webRecovery = admission.recoveryRunId ? { runId: admission.recoveryRunId,
+        fence: state.revision + 1, dispatchedAt, evidenceSha256: evidence.evidenceSha256 } : null;
+      const stamped = webRecovery ? { ...pending, webRecovery } : { ...pending, dispatchedAt, evidenceSha256: evidence.evidenceSha256 };
+      await writeRow(current, state, { ...row, checkpoints: [...row.checkpoints.slice(0, -1), stamped] });
+      activeDispatches.set(permit, { ...admission, dispatchedAt: stamped.dispatchedAt, webRecovery, checkedAt: dispatchedAt });
       try {
         await verifyLivePermit(activeDispatches, permit, { current: () => evidence }, minimumValidityMs);
         return await effect(permit);

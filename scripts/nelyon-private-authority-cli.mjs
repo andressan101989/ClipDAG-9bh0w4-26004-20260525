@@ -2601,7 +2601,8 @@ export async function readCreatorStudioPostcheckInputs(options) {
   const web = { worker: receipt.worker, route: receipt.route, versionId: receipt.versionId,
     artifactSha256: receipt.artifactSha256 };
   const lastMutationAt = prior.verifiedAt;
-  const mutationRunIds = [...new Set(mutations.map(entry => entry.runId))];
+  const mutationRunIds = [...new Set(mutations.flatMap(entry =>
+    entry.webRecovery ? [entry.runId, entry.webRecovery.runId] : [entry.runId]))];
   if (!edge.database || edge.database.index !== sql.verified.length
     || edge.database.ledgerSha256 !== sql.previous.ledgerSha256
     || edge.database.cronSha256 !== sql.previous.cronSha256
@@ -2659,6 +2660,9 @@ export async function executeB2PersistentWebCheckpoint(options) {
     const observed = await inspect();
     if (stage === 'web:upload' ? observed !== null : !observed || observed.activeVersion) throw new Error('blocked');
     const context = Object.freeze({ intentId: permit.intentId, artifact, confirmation: observed?.confirmation,
+      verifyBeforeAttachment: async () => {
+        if (stage !== 'web:upload' || await inspect() !== null) throw new Error('creator_web_version_inventory_changed');
+      },
       verifyMutation: async () => {
         await verifyB2PersistentRun(material, execution, verifyExecution);
         await control.verifyActiveDispatch(permit, renewal, minimumValidityMs);
@@ -2742,7 +2746,8 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
   const release = await readControl.readReleaseProgress(approval);
   if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256
     || sha256Hex(canonicalJson(material.manifest)) !== scope.manifestSha256) throw new Error('blocked');
-  if (release.profile !== scope.profile || (creator && release.runtimeCorrection?.reviewedSourceSha !== runtimeAnchorSha)) {
+  if (release.profile !== scope.profile
+    || (creator && (release.runtimeSuccessor ?? release.runtimeCorrection)?.reviewedSourceSha !== runtimeAnchorSha)) {
     throw new Error('blocked');
   }
   const chain = creator
@@ -3121,8 +3126,8 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
   const lineage = [approvedSha, ...revisions];
   const creator = webArtifactSha256 !== undefined && webArtifactSha256 !== '';
   if (creator) {
-    if (revisions.length !== 1 || !/^[0-9a-f]{64}$/u.test(webArtifactSha256)) throw new Error('blocked');
-    verifyChangedPaths(approvedSha, correctionSha, new Set([
+    if (revisions.length > 2 || !/^[0-9a-f]{64}$/u.test(webArtifactSha256)) throw new Error('blocked');
+    verifyChangedPaths(approvedSha, revisions[0], new Set([
       '.github/workflows/nelyon-production-release.yml',
       'scripts/nelyon-private-authority-cli.mjs', 'scripts/nelyon-private-authority-issuer.mjs',
       'scripts/nelyon-production-snapshot-adapter.mjs', 'scripts/nelyon-production-release.mjs',
@@ -3130,6 +3135,16 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
       'tests/nelyonB2JournalHistory.test.mjs', 'tests/nelyonB2Compiler.test.mjs',
       'tests/nelyonProductionReleaseGate.test.mjs', 'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
     ]));
+    if (revisions.length === 2) {
+      if (approvedSha !== '62c1190d5cab14bcd575136ce7efe52f360c386d'
+        || revisions[0] !== '00803276b62e927ee507b60611120a0d2ad13c21') throw new Error('blocked');
+      verifyChangedPaths(revisions[0], revisions[1], new Set([
+        '.github/workflows/nelyon-production-release.yml', 'scripts/nelyon-admin-production-release.mjs',
+        'scripts/nelyon-private-authority-cli.mjs', 'scripts/nelyon-private-authority-issuer.mjs',
+        'tests/nelyonAdminWebProtectedRelease.test.mjs', 'tests/nelyonB2AuthorityObservationWorkflow.test.mjs',
+        'tests/nelyonB2JournalHistory.test.mjs', 'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
+      ]));
+    }
   } else {
     for (const [index, revision] of revisions.entries()) verifyChangedPaths(lineage[index], revision, allowedLinks[index]);
   }
@@ -3306,6 +3321,12 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
       const successorApproval = authenticateTechnicalReview(correction.secondCorrectedMaterial ?? correction.correctedMaterial,
         successorReference);
       await control.verifyRuntimeSuccessor(approval, firstApproval, successorApproval);
+      if (creator) {
+        if (successorReference.webRunId !== '52063131908'
+          || !['web', 'postcheck', 'baseline', 'final-plan'].includes(stage)) throw new Error('blocked');
+        if (stage === 'web') await observer.verifyCreatorWebUploadFailure({ releaseId,
+          dispatcherId: executionInput.dispatcherId, runId: successorReference.webRunId, sourceSha: correctionReference.reviewedSourceSha });
+      }
       if (correction.secondCorrectedMaterial) {
         const readbackApproval = authenticateTechnicalReview(correction.thirdCorrectedMaterial ?? correction.correctedMaterial, readbackSuccessorReference);
         await control.verifyRuntimeReadbackSuccessor(approval, firstApproval, successorApproval, readbackApproval,

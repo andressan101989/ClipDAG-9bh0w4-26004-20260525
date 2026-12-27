@@ -230,7 +230,8 @@ test('Creator web adapter refuses an unavailable or mismatched rollback target a
   }
 });
 
-async function exerciseDirectUpload({ missing = false, dedup = false, revoked = false, badBucket = false } = {}) {
+async function exerciseDirectUpload({ missing = false, dedup = false, revoked = false, badBucket = false,
+  lateVersion = false, denied = false } = {}) {
   const f = creatorWebReadFixture();
   const files = new Map([['business/shell.html', Buffer.from('new studio')], ['login.html', Buffer.from('hidden')]]);
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -305,11 +306,17 @@ async function exerciseDirectUpload({ missing = false, dedup = false, revoked = 
     }
     if (parsed.pathname.endsWith('/versions')) {
       calls.push('attach');
-      const metadata = JSON.parse(await options.body.get('metadata').text());
+      assert.match(parsed.pathname, /\/workers\/workers\/nelyon-web\/versions$/);
+      assert.equal(parsed.search, '?deploy=false');
+      assert.equal(options.headers['Content-Type'], 'application/json');
+      const metadata = JSON.parse(options.body);
+      assert.deepEqual(metadata.modules, modules);
       assert.equal(metadata.assets.jwt, completed);
       assert.deepEqual(metadata.assets.config, config);
       assert.equal(metadata.main_module, modules[0].name);
-      assert.equal((await options.body.get(modules[0].name).text()), 'export default {};');
+      assert.deepEqual(metadata.annotations, version.annotations);
+      assert.deepEqual(metadata.bindings, version.bindings);
+      if (denied) return Response.json({ success: false, errors: [{ code: 10001, message: temporary }] }, { status: 403 });
       state.attached = true;
       return reply({ id: f.next });
     }
@@ -324,7 +331,11 @@ async function exerciseDirectUpload({ missing = false, dedup = false, revoked = 
   };
   const adapter = createCreatorStudioWebReadAdapter({ fetchImpl, token, previousArtifact: f.previousArtifact,
     candidateArtifact: candidate, direct: { modules, readFiles: async () => files } });
-  const upload = await adapter.prepareUpload(request, { verifyMutation: guard, intentId: '1'.repeat(64) });
+  const upload = await adapter.prepareUpload(request, { verifyMutation: guard, intentId: '1'.repeat(64),
+    verifyBeforeAttachment: async () => {
+      if (lateVersion) state.attached = true;
+      await adapter.readWeb(request);
+    } });
   assert.deepEqual(calls, []);
   if (missing || revoked || badBucket) {
     await assert.rejects(upload, /creator_web_provider_confirmation_missing|revoked|creator_web_session_invalid/u);
@@ -332,9 +343,15 @@ async function exerciseDirectUpload({ missing = false, dedup = false, revoked = 
     assert.equal(calls.includes('promote'), false);
     return;
   }
+  if (lateVersion || denied) {
+    await assert.rejects(upload, { message: lateVersion ? 'creator_web_upload_receipt_required' : 'creator_web_version_http_403_cf_10001' });
+    assert.equal(calls.filter(call => call === 'attach').length, lateVersion ? 0 : 1);
+    assert.equal(calls.includes('promote'), false);
+    return;
+  }
   const acknowledgement = await upload();
-  assert.deepEqual(calls, dedup ? ['guard', 'session', 'guard', 'attach']
-    : ['guard', 'session', 'guard', 'part', 'guard', 'complete', 'guard', 'attach']);
+  assert.deepEqual(calls, dedup ? ['guard', 'session', 'guard', 'guard', 'attach']
+    : ['guard', 'session', 'guard', 'part', 'guard', 'complete', 'guard', 'guard', 'attach']);
   assert.equal(acknowledgement.versionId, f.next);
   assert.doesNotMatch(JSON.stringify(acknowledgement), /synthetic|token-00000/u);
   await assert.rejects(adapter.readWeb(request), /creator_web_upload_receipt_required/u);
@@ -368,6 +385,11 @@ test('Creator web adapter verifies the complete upload receipt before accepting 
 
 test('Creator web adapter accepts a provider-confirmed deduplicated manifest without reuploading assets',
   () => exerciseDirectUpload({ dedup: true }));
+
+test('Creator web adapter blocks late versions and reports only sanitized provider codes', async () => {
+  await exerciseDirectUpload({ lateVersion: true });
+  await exerciseDirectUpload({ denied: true });
+});
 
 test('Creator web adapter blocks unknown buckets, missing completion and revoked dispatch before attachment', async () => {
   await exerciseDirectUpload({ badBucket: true });

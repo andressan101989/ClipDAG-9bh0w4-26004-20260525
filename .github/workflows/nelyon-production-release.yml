@@ -178,7 +178,8 @@ jobs:
                 [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_web)
-                [[ -n "$INPUT_CREATOR_WEB_ARTIFACT_SHA256" && "$parent" == "$INPUT_APPROVED_SHA" ]] ;;
+                [[ -n "$INPUT_CREATOR_WEB_ARTIFACT_SHA256" ]]
+                [[ "$parent" == "$INPUT_APPROVED_SHA" ]] || is_runtime_candidate "$GITHUB_SHA" ;;
               release_v2_postcheck)
                 [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
@@ -487,6 +488,12 @@ jobs:
                     corrected.functionAdoptionSha256);
                 }
               } else {
+                if (corrected.material.scope.profile === 'creator-studio-v1') {
+                  const pending = (await control.readActive(originalApproval)).checkpoints.at(-1);
+                  if (pending?.stage !== 'web:upload' || pending.status !== 'PENDING' || !pending.dispatchedAt) throw new Error('B2 upload state differs');
+                  await observer.verifyCreatorWebUploadFailure({ releaseId: corrected.material.releaseId,
+                    dispatcherId: env.NELYON_RELEASE_DISPATCHER_ID, runId: pending.runId, sourceSha: prior.reviewedSourceSha });
+                }
                 runtime = await control.recordRuntimeSuccessor(originalApproval, firstApproval, attested, evidence);
               }
             } else {
