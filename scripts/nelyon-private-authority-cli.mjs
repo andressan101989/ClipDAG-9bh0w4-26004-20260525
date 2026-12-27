@@ -2333,8 +2333,9 @@ function verifyCreatorStudioGitSource(material, repositoryRoot) {
 
 // The protected job reads the package built in the preceding public-only step.
 // It never executes package scripts with provider credentials in scope.
-async function readProtectedCreatorBuild(material, repositoryRoot) {
-  verifyCreatorStudioGitSource(material, repositoryRoot);
+async function readProtectedCreatorBuild(material, repositoryRoot, runtimeMaterial = material) {
+  if (canonicalJson(runtimeMaterial.manifest) !== canonicalJson(material.manifest)) throw new Error('blocked');
+  verifyCreatorStudioGitSource(runtimeMaterial, repositoryRoot);
   const { verifyCreatorWebArtifact } = await import('../apps/web-frontdoor/scripts/assemble.mjs');
   const verified = await verifyCreatorWebArtifact({ expectedSha256: material.manifest.web.artifactSha256,
     includeInventory: true });
@@ -2454,7 +2455,7 @@ async function readCreatorWebChain(options, release) {
 // Use the reviewed git scope and the live read-only APIs to prepare the
 // inputs to the existing postcheck. This does not grant a mutation permit.
 export function createCreatorStudioReadbacks({ material, repositoryRoot, policy, environment, fetchImpl = fetch,
-  previousArtifact, candidateArtifact }) {
+  previousArtifact, candidateArtifact, runtimeMaterial = material }) {
   const { scope, manifest } = material;
   if (scope.profile !== CREATOR_STUDIO_PROFILE || scope.baselineSha !== policy?.baseline?.sha
     || scope.projectRef !== policy?.supabase?.project_ref || candidateArtifact?.sha256 !== manifest.web.artifactSha256
@@ -2526,7 +2527,7 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     const source = functionManifest.resources.function_contracts.find(row => row.name === contract.name);
     if (source?.source_sha256 !== contract.source_sha256 || source.verify_jwt !== contract.verify_jwt) throw new Error('blocked');
     return captureReviewedB2FunctionReadback({ ...target, projectRef: scope.projectRef,
-      contract: source, token, fetchImpl, readArchive: readB2EdgeArchive, providerNativeArchiveProof: true });
+      contract: source, profile: scope.profile, token, fetchImpl, readArchive: readB2EdgeArchive, providerNativeArchiveProof: true });
   };
   async function observePostcheck(options) {
     const { approval, execution, store } = options;
@@ -2559,7 +2560,7 @@ export function createCreatorStudioReadbacks({ material, repositoryRoot, policy,
     ...(web.verifyRestoration ? { verifyRestoration: web.verifyRestoration } : {}) };
   if (!direct) return Object.freeze({ ...readers, preflight: web.preflight });
   const executeWeb = options => executeB2PersistentWebCheckpoint({ ...options, ...readers, material,
-    verifyArtifact: () => readProtectedCreatorBuild(material, root),
+    verifyArtifact: () => readProtectedCreatorBuild(material, root, runtimeMaterial),
     prepareUpload: web.prepareUpload, preparePromotion: web.preparePromotion });
   return Object.freeze({ ...readers, executeWeb });
 }
@@ -2722,7 +2723,7 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
   providerNativeArchiveProof = false, captureProgress, verifyCatalog, readWeb }) {
   const creator = material.scope.profile === CREATOR_STUDIO_PROFILE;
   if ((material.scope.profile !== undefined && !creator)
-    || (creator && (adoption || runtimeAnchorSha !== undefined || !providerNativeArchiveProof
+    || (creator && (adoption || !providerNativeArchiveProof
       || [captureProgress, verifyCatalog, readWeb].some(fn => typeof fn !== 'function' || types.isProxy(fn))))
     || !Object.hasOwn(B2_TERMINAL_RESULTS, stage)
     || ((preview || readOnlyBaseline || prepareBaselineMerge !== undefined) && stage !== 'baseline')
@@ -2741,7 +2742,9 @@ export async function executeB2PersistentTerminalCheckpoint({ stage, material, s
   const release = await readControl.readReleaseProgress(approval);
   if (release.releaseId !== releaseId || release.materialSha256 !== material.sha256
     || sha256Hex(canonicalJson(material.manifest)) !== scope.manifestSha256) throw new Error('blocked');
-  if (release.profile !== scope.profile) throw new Error('blocked');
+  if (release.profile !== scope.profile || (creator && release.runtimeCorrection?.reviewedSourceSha !== runtimeAnchorSha)) {
+    throw new Error('blocked');
+  }
   const chain = creator
     ? await readCreatorStudioPostcheckInputs({ material, store, archive, approval, execution,
       verifyExecution, verifyPrerequisites, readRows, readback, captureProgress, verifyCatalog, readWeb, providerNativeArchiveProof })
@@ -2977,7 +2980,7 @@ async function observeProtectedB2Closure({ stage, material, policy, policyBytes,
 
 /** The recovery successor may change only reviewed release infrastructure.
  * The original product material remains the authority for every provider action. */
-export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSha, correctionSha }) {
+export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSha, correctionSha, webArtifactSha256 }) {
   const root = realpathSync(repositoryRoot);
   const gitBytes = (...args) => execFileSync('git', ['--no-replace-objects', '-C', root, ...args],
     { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -3116,9 +3119,24 @@ export function prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSh
   const allowedLinks = [allowed, successorAllowed, readbackAllowed, adoptionAllowed, repairAllowed,
     archiveTransportAllowed, archiveTransportAllowed, providerArchiveAllowed, archiveTransportAllowed, baselineProviderAllowed];
   const lineage = [approvedSha, ...revisions];
-  for (const [index, revision] of revisions.entries()) verifyChangedPaths(lineage[index], revision, allowedLinks[index]);
-  const prepare = source => prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: source,
-    approvedTreeSha: git('rev-parse', source + '^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
+  const creator = webArtifactSha256 !== undefined && webArtifactSha256 !== '';
+  if (creator) {
+    if (revisions.length !== 1 || !/^[0-9a-f]{64}$/u.test(webArtifactSha256)) throw new Error('blocked');
+    verifyChangedPaths(approvedSha, correctionSha, new Set([
+      '.github/workflows/nelyon-production-release.yml',
+      'scripts/nelyon-private-authority-cli.mjs', 'scripts/nelyon-private-authority-issuer.mjs',
+      'scripts/nelyon-production-snapshot-adapter.mjs', 'scripts/nelyon-production-release.mjs',
+      'tests/nelyonB2AuthorityObservation.test.mjs', 'tests/nelyonB2AuthorityObservationWorkflow.test.mjs',
+      'tests/nelyonB2JournalHistory.test.mjs', 'tests/nelyonB2Compiler.test.mjs',
+      'tests/nelyonProductionReleaseGate.test.mjs', 'tests/fixtures/nelyonB2ExplicitConnectionClosureCandidate.json',
+    ]));
+  } else {
+    for (const [index, revision] of revisions.entries()) verifyChangedPaths(lineage[index], revision, allowedLinks[index]);
+  }
+  const prepare = source => creator
+    ? prepareProtectedB2ReleaseMaterial({ repositoryRoot: root, approvedSha: source, webArtifactSha256 })
+    : prepareB2ReleaseMaterialScope({ repositoryRoot: root, approvedSha: source,
+      approvedTreeSha: git('rev-parse', source + '^{tree}'), integrationBaseSha: B2_AUTHORITY_INTEGRATION_BASE_SHA });
   const [material, ...reviewedMaterials] = lineage.map(prepare);
   const correctedMaterial = reviewedMaterials.at(-1);
   const runtimeFields = new Set(['reviewedSourceSha', 'reviewedSourceTreeSha', 'publicContractSha256', 'runtimeClosureSha256']);
@@ -3182,20 +3200,21 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
       runtimeAnchor = parent;
       hasSuccessor = true;
     } else {
-      if (!['migrations', 'functions', 'postcheck', 'baseline'].includes(stage)) throw new Error('blocked');
+      if (!['migrations', 'functions', 'web', 'postcheck', 'baseline'].includes(stage)) throw new Error('blocked');
       runtimeAnchor = runtimeSha;
     }
   }
   if ((stage === 'final-plan' || readOnlyBaseline) && !hasSuccessor) throw new Error('blocked');
   const correction = runtimeAnchor === sha ? null : prepareProtectedB2RuntimeCorrection({
     repositoryRoot: root, approvedSha: sha, correctionSha: runtimeAnchor,
+    webArtifactSha256: environment.INPUT_CREATOR_WEB_ARTIFACT_SHA256,
   });
   if (correction?.baselineProviderRepair && !['baseline', 'final-plan'].includes(stage)) throw new Error('blocked');
   if (correction?.postcheckRpcRepair && !['postcheck', 'baseline', 'final-plan'].includes(stage)) throw new Error('blocked');
   const material = correction?.material ?? prepareProtectedB2ReleaseMaterial({ repositoryRoot: root,
     approvedSha: sha, webArtifactSha256: environment.INPUT_CREATOR_WEB_ARTIFACT_SHA256 });
   const creator = material.scope.profile === CREATOR_STUDIO_PROFILE;
-  if ((creator && (correction || runtimeAnchor !== sha)) || (stage === 'web' && !creator)) throw new Error('blocked');
+  if (stage === 'web' && !creator) throw new Error('blocked');
   const runtimeClosure = correction?.correctedMaterial.scope.runtimeClosureSha256 ?? material.scope.runtimeClosureSha256;
   if (material.releaseId !== releaseId || runtimeClosure !== env('PROTECTED_CLOSURE', /^[0-9a-f]{64}$/u)) throw new Error('blocked');
   if (ownerPreflight && (realpathSync(fileURLToPath(import.meta.url)) !== realpathSync(path.join(root,
@@ -3363,8 +3382,9 @@ async function executeProtectedB2PersistentStage({ environment, repositoryRoot, 
     if (canonicalJson(await capturePlan()) !== canonicalJson(plan)) throw new Error('blocked');
     return (await inspectGatePolicy()).evidence;
   } });
+  const runtimeMaterial = correction?.correctedMaterial ?? material;
   const creatorReaders = creator ? createCreatorStudioReadbacks({ material, repositoryRoot: root, policy, environment,
-    fetchImpl, candidateArtifact: await readProtectedCreatorBuild(material, root) }) : undefined;
+    fetchImpl, runtimeMaterial, candidateArtifact: await readProtectedCreatorBuild(material, root, runtimeMaterial) }) : undefined;
   if (stage === 'web') {
     const result = await creatorReaders.executeWeb({ ...options, verifyExecution: async () => (await inspectGatePolicy()).verifiedRun });
     if (result.checkpoint.status !== 'VERIFIED') throw new Error('blocked');

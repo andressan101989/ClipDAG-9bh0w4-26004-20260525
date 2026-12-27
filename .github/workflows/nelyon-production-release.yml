@@ -177,6 +177,8 @@ jobs:
                 [[ "$parent" != 609012d130fbe5919eb56bf66750f1cbff97cfeb ]]
                 [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
+              release_v2_web)
+                [[ -n "$INPUT_CREATOR_WEB_ARTIFACT_SHA256" && "$parent" == "$INPUT_APPROVED_SHA" ]] ;;
               release_v2_postcheck)
                 [[ "$parent" != 7e8ab28aed1f619f3791f3a9aa3b18efed5859e2 ]]
                 is_runtime_candidate "$GITHUB_SHA" ;;
@@ -220,10 +222,16 @@ jobs:
           npm ci --prefix apps/business-web --ignore-scripts --no-audit --no-fund
           node --input-type=module <<'NODE'
           import { prepareProtectedB2ReleaseMaterial } from './scripts/nelyon-private-authority-issuer.mjs';
-          import { verifyCreatorStudioWebBuild } from './scripts/nelyon-private-authority-cli.mjs';
+          import { prepareProtectedB2RuntimeCorrection, verifyCreatorStudioWebBuild } from './scripts/nelyon-private-authority-cli.mjs';
+          import { execFileSync } from 'node:child_process';
           const repositoryRoot = process.cwd();
-          const material = prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha: process.env.INPUT_APPROVED_SHA,
-            webArtifactSha256: process.env.INPUT_CREATOR_WEB_ARTIFACT_SHA256 });
+          const { INPUT_APPROVED_SHA: approvedSha, INPUT_CREATOR_WEB_ARTIFACT_SHA256: webArtifactSha256, GITHUB_SHA: head } = process.env;
+          const policyOnly = head !== approvedSha && execFileSync('git',
+            ['diff', '--name-only', head + '^', head], { encoding: 'utf8' }).trim() === '.github/nelyon-production-release-policy.json';
+          const anchor = policyOnly ? execFileSync('git', ['rev-parse', head + '^'], { encoding: 'utf8' }).trim() : head;
+          const material = anchor === approvedSha
+            ? prepareProtectedB2ReleaseMaterial({ repositoryRoot, approvedSha, webArtifactSha256 })
+            : prepareProtectedB2RuntimeCorrection({ repositoryRoot, approvedSha, correctionSha: anchor, webArtifactSha256 }).correctedMaterial;
           await verifyCreatorStudioWebBuild({ material, repositoryRoot, environment: process.env });
           NODE
       - name: Initialize only the protected B2 journal genesis
@@ -296,8 +304,8 @@ jobs:
           git('merge-base', '--is-ancestor', approvedSha, env.GITHUB_SHA);
           const scopeInput = ({ schemaVersion, kind, owner, branch, operations, ...input }) => input;
           const corrected = correction ? prepareProtectedB2RuntimeCorrection({ repositoryRoot: process.cwd(),
-            approvedSha: env.INPUT_APPROVED_SHA, correctionSha: approvedSha }) : null;
-          if (correction && env.INPUT_CREATOR_WEB_ARTIFACT_SHA256) throw new Error('Invalid correction scope');
+            approvedSha: env.INPUT_APPROVED_SHA, correctionSha: approvedSha,
+            webArtifactSha256: env.INPUT_CREATOR_WEB_ARTIFACT_SHA256 }) : null;
           const material = corrected?.correctedMaterial ?? prepareProtectedB2ReleaseMaterial({
             repositoryRoot: process.cwd(), approvedSha, webArtifactSha256: env.INPUT_CREATOR_WEB_ARTIFACT_SHA256 });
           if ((corrected?.material ?? material).releaseId !== env.INPUT_RELEASE_ID) throw new Error('B2 owner review material differs');

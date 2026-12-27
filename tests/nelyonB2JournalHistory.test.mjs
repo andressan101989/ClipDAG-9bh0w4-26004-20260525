@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import * as issuer from '../scripts/nelyon-private-authority-issuer.mjs';
 import { B2_AI_HANDOFF_V42_ADOPTION, B2_AI_HANDOFF_V42_ADOPTION_SHA256 } from '../scripts/nelyon-b2-function-deployment-proof.mjs';
@@ -613,24 +613,23 @@ function materialIdentityInput() {
     runtimeClosureSha256: '7'.repeat(64) };
 }
 
-async function trustedOwnerApproval(materialInput = materialIdentityInput()) {
+async function trustedOwnerApproval(materialInput = materialIdentityInput(), runId = '9020', recordedAt = '2026-12-06T11:32:00Z') {
   const { releaseId } = issuer.computeB2ReleaseMaterialScope(materialInput);
-  const runId = '9020';
   const environment = { name: 'nelyon-release-owner-consent', id: 713 };
   const endpoints = new Map([
     ['', { full_name: TEST_REPOSITORY, owner: { login: 'andressan101989', id: TEST_OWNER_ID } }],
-    [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: 1, head_sha: TEST_SHA, head_branch: 'main',
+    [`/actions/runs/${runId}`, { id: Number(runId), run_attempt: 1, head_sha: materialInput.reviewedSourceSha, head_branch: 'main',
       path: TEST_WORKFLOW, event: 'workflow_dispatch', status: 'completed', conclusion: 'success',
       display_title: `Nelyon B2 consent | approve | ${releaseId}`, actor: { id: 913 },
       triggering_actor: { id: 913 }, repository: { full_name: TEST_REPOSITORY },
-      updated_at: '2026-12-06T11:32:00Z' }],
+      updated_at: recordedAt }],
     [`/actions/runs/${runId}/approvals`, [{ state: 'approved',
       comment: `NELYON_RELEASE_V2_APPROVE ${releaseId}`,
       user: { login: 'andressan101989', id: TEST_OWNER_ID }, environments: [environment] }]],
     [`/actions/runs/${runId}/attempts/1/jobs`, { total_count: 1, jobs: [{ id: 9030,
-      run_id: Number(runId), run_attempt: 1, head_sha: TEST_SHA, status: 'completed', conclusion: 'success',
+      run_id: Number(runId), run_attempt: 1, head_sha: materialInput.reviewedSourceSha, status: 'completed', conclusion: 'success',
       name: 'Record persistent B2 owner consent' }] }],
-    [`/git/commits/${TEST_SHA}`, { sha: TEST_SHA, tree: { sha: TEST_TREE } }],
+    [`/git/commits/${materialInput.reviewedSourceSha}`, { sha: materialInput.reviewedSourceSha, tree: { sha: materialInput.reviewedSourceTreeSha } }],
     [`/environments/${environment.name}`, { ...environment, can_admins_bypass: false,
       deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
       protection_rules: [{ type: 'required_reviewers', prevent_self_review: true,
@@ -646,7 +645,7 @@ async function trustedOwnerApproval(materialInput = materialIdentityInput()) {
       return endpoints.has(key) ? jsonResponse(endpoints.get(key)) : new Response(null, { status: 404 });
     } });
   return Object.freeze({ materialInput,
-    approval: await observer.authenticatePersistentOwnerDecision({ materialInput, runId,
+    approval: await observer.authenticatePersistentOwnerDecision({ materialInput, runId, dispatcherId: '913',
       environmentId: String(environment.id), decision: 'approve' }) });
 }
 
@@ -796,7 +795,7 @@ test('locked-store pre-launch failure retires the unstamped migration reservatio
 
 // This profile shares the locked journal, owner review and renewable evidence
 // with the original B2 release. Only the synthetic provider state is mutable.
-async function creatorFixture({ nativeRollback = false } = {}) {
+async function creatorFixture({ nativeRollback = false, runtimeRepair = false } = {}) {
   const profile = CREATOR_STUDIO_PROFILE;
   const migrations = CREATOR_STUDIO_MIGRATION_NAMES.map(name => ({
     path: 'supabase/migrations/' + name + '.sql', version: name.slice(0, 14), sha256: sha256Hex(name),
@@ -813,10 +812,27 @@ async function creatorFixture({ nativeRollback = false } = {}) {
     manifestSha256: sha256Hex(canonicalJson(manifest)) };
   const material = { ...issuer.computeB2ReleaseMaterialScope(materialInput), manifest };
   const { releaseId } = material;
-  const { approval } = await trustedOwnerApproval(materialInput);
   const network = createLockedB2JournalTransport();
   const control = issuer.createB2ReleaseConsentControl(network.makeStore());
-  await control.record(approval);
+  const keys = runtimeRepair ? generateKeyPairSync('ed25519') : null;
+  const review = async (input, runId, recordedAt) => {
+    const { approval } = await trustedOwnerApproval(input, runId, recordedAt);
+    if (!keys) return { approval };
+    const bytes = issuer.signB2PersistentOwnerDecision(approval, keys.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'));
+    return { bytes, approval: issuer.authenticateArchivedB2PersistentOwnerDecision({ bytes, materialInput: input,
+      runId, dispatcherId: '913', environmentId: '713', decision: 'approve',
+      publicKeyDerBase64: keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') }) };
+  };
+  const { approval, bytes } = await review(materialInput, '9020');
+  await control.record(approval, bytes);
+  const correction = async (overrides = {}) => {
+    const input = { ...materialInput, reviewedSourceSha: '9'.repeat(40), reviewedSourceTreeSha: 'a'.repeat(40),
+      runtimeClosureSha256: 'b'.repeat(64), publicContractSha256: 'c'.repeat(64), ...overrides };
+    const next = await review(input, '9050', new Date(Date.now() + 60_000).toISOString());
+    const result = await control.recordRuntimeCorrection(approval, next.approval, next.bytes);
+    assert.deepEqual(await control.verifyRuntimeCorrection(approval, next.approval), result);
+    return result;
+  };
   const bytesByDigest = new Map();
   const archive = {
     async getBySha256(sha) {
@@ -870,7 +886,7 @@ async function creatorFixture({ nativeRollback = false } = {}) {
     migrationPrestate, successorCatalog, functionPrestate, webPrestate,
   }) });
   return { material, approval, network, renewal, options, ledger, cronSha256, successorCatalog, functionPrestate, webPrestate,
-    progress: () => control.readReleaseProgress(approval) };
+    correction, progress: () => control.readReleaseProgress(approval) };
 }
 
 test('Creator Studio pins the exact bundled npm bytes for each supported platform', () => {
@@ -917,8 +933,9 @@ test('Creator Studio fixes its profile at consent and rejects legacy, skipped or
   assert.deepEqual(await fixture.progress(), progress);
 });
 
-async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = false }) {
-  const fixture = await creatorFixture({ nativeRollback });
+async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = false, runtimeRepair = false }) {
+  const fixture = await creatorFixture({ nativeRollback, runtimeRepair });
+  let runtimeAnchorSha;
   const { material } = fixture;
   const { migrations, functions } = material.manifest;
   const { ledger, cronSha256, successorCatalog, functionPrestate } = fixture;
@@ -1047,7 +1064,25 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   await assert.rejects(migrate);
   const first = await verified(deploy, edgeStages[0]);
   assert.equal(first.intentId, pendingEdge.intentId);
-  for (const stage of edgeStages.slice(1)) await verified(deploy, stage);
+  for (const stage of edgeStages.slice(1)) {
+    if (runtimeRepair && stage === 'function:process-scheduled-publications') {
+      await assert.rejects(fixture.correction());
+      loseFunctionAck = true;
+      await assert.rejects(deploy, /lost Edge acknowledgement/u);
+      const pending = (await fixture.progress()).checkpoints.at(-1);
+      assert.equal(pending.status, 'PENDING');
+      await assert.rejects(fixture.correction({ manifestSha256: 'd'.repeat(64) }));
+      const correction = await fixture.correction();
+      runtimeAnchorSha = correction.reviewedSourceSha;
+      assert.equal(correction.functionStage, stage);
+      assert.equal(correction.functionIntentId, pending.intentId);
+      assert.equal(correction.functionFence, pending.fence);
+      assert.equal(correction.functionDispatchedAt, pending.dispatchedAt);
+      assert.equal(correction.functionExpectedPostStateSha256, pending.expectedPostStateSha256);
+      assert.deepEqual((await fixture.progress()).checkpoints.at(-1), pending);
+    }
+    await verified(deploy, stage);
+  }
   assert.equal((await deploy()).complete, true);
   const beforeActivation = [...sqlStages.slice(0, -1), ...edgeStages];
   assert.deepEqual(launches, beforeActivation);
@@ -1119,7 +1154,7 @@ async function exerciseCreatorRelease({ loseUploadReceipt, nativeRollback = fals
   });
   const publish = () => executeB2PersistentWebCheckpoint(webOptions());
   const readPostcheck = () => readCreatorStudioPostcheckInputs(webOptions());
-  const closePostcheck = () => executeB2PersistentTerminalCheckpoint({ ...webOptions(), stage: 'postcheck',
+  const closePostcheck = () => executeB2PersistentTerminalCheckpoint({ ...webOptions(), stage: 'postcheck', runtimeAnchorSha,
     observe: async ({ binding, lastMutationAt, runIds, web: liveWeb }) => {
       const proof = await readPostcheck();
       assert.deepEqual(binding, { ...proof.binding, previous: {} });
@@ -1225,6 +1260,9 @@ test('Creator Studio resumes SQL and Edge receipts exactly once and activates on
 
 test('Creator Studio binds and rechecks a native Cloudflare rollback before promotion and at postcheck',
   () => exerciseCreatorRelease({ loseUploadReceipt: false, nativeRollback: true }));
+
+test('Creator Studio reconciles a signed scheduler correction without repeating production effects',
+  () => exerciseCreatorRelease({ loseUploadReceipt: false, nativeRollback: true, runtimeRepair: true }));
 
 test('Creator Studio blocks missing Cloudflare acknowledgements even with a matching tag and refuses replay',
   () => exerciseCreatorRelease({ loseUploadReceipt: true }));

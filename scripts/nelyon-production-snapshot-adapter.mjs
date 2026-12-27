@@ -7401,7 +7401,7 @@ async function verifyProviderNativeEdgeArchive(archive, deno2, maximumBytes, exp
 }
 
 /** Read a candidate recovery effect without invoking a function or returning its source. */
-export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow,
+export async function captureReviewedB2FunctionReadback({ token, fetchImpl, contract, inventoryRow, profile,
   projectRef = PRODUCTION_PROJECT_REF, expectedVersion, readArchive, adoption, providerNativeArchiveProof = false }) {
   const reject = () => fail('INVALID_EDGE_SOURCE', 'Edge function readback differs from the reviewed deployment');
   const { name, entrypoint, import_map, source_files, source_sha256, verify_jwt } = contract;
@@ -7519,7 +7519,16 @@ export async function captureReviewedB2FunctionReadback({ token, fetchImpl, cont
       bytes.fill(0);
     }
   }
-  if (expected.size !== 0) reject();
+  // The reviewed scheduler imports reelAdapter.ts only with "import type".
+  // Deno 2 omits it from the deployed modules. Keep all seven files in the
+  // signed source identity and require both native package reads below.
+  if (expected.size !== 0) {
+    const typePath = 'supabase/functions/process-scheduled-publications/reelAdapter.ts';
+    if (profile !== CREATOR_STUDIO_PROFILE || !providerNativeArchiveProof || !deno2
+      || name !== 'process-scheduled-publications' || inventory.version !== 3
+      || source_sha256 !== '0d00325d0904956d8c8fc0a974b265f656ce5e95ae3d8c923ec18d078db01105'
+      || expected.size !== 1 || expected.get(typePath) !== 'f0a163cb34dcbf5ba966f55f641c48647d285fcbcb95aa3827462b1828976b63') reject();
+  }
   let archiveReadback;
   if (readArchive) {
     if (deno2 && (deno2.original_size > MAX_DECODED_EDGE_ARCHIVE_BYTES
