@@ -72,6 +72,20 @@ function streamPredecessor(approvedSha) {
   const final = historical('20261018211327_creator_premium_qa_final_f1');
   const lifecycle = historical('20261023141630_creator_premium_media_lifecycle_c1');
   const stories = historical('20261027042552_stories_v2_interactive_b1');
+  const safety = historical('20261019201914_creator_premium_content_safety_p3_contextual_violence_policy_v2');
+  // The shared fixture already supplies the wrappers. Rebuild
+  // the private routines that Stories B1 renamed, with their original bodies
+  // and the exact revocations from that migration.
+  function storyCore(source, name, args) {
+    const original = 'create or replace function ' + name + '(';
+    const core = 'private.' + name.split('.')[1] + '_b1_core';
+    const definition = extractFunction(source, original).replace(original, 'create function ' + core + '(');
+    const revoke = 'revoke all on function ' + core + '(' + args + ')';
+    const start = stories.indexOf(revoke);
+    const end = stories.indexOf(';', start);
+    assert.ok(start >= 0 && end > start, 'Missing Stories B1 revocation: ' + core);
+    return definition + '\n' + stories.slice(start, end + 1);
+  }
   return [
     historical('20260726110000_create_cloudflare_stream_video_assets'),
     historical('20260726112000_enforce_cloudflare_stream_ready_invariants'),
@@ -93,6 +107,15 @@ function streamPredecessor(approvedSha) {
     section(lifecycle, 'revoke all on function private.guard_ready_video_asset_identity()', 'revoke all on function private.guard_media_asset_link_lifecycle_v1()'),
     section(lifecycle, 'revoke all on function private.guard_video_asset_link_lifecycle_v1()', 'revoke all on function private.schedule_creator_premium_video_deletion_v1('),
     section(lifecycle, 'revoke all on function private.record_media_lifecycle_audit_v1(', 'revoke all on function public.reserve_stream_upload_asset('),
+    storyCore(final, 'private.content_safety_audio_source', 'text,uuid'),
+    storyCore(final, 'private.content_safety_visual_source', 'text,uuid'),
+    storyCore(final, 'public.claim_content_safety_audio_scans', 'integer'),
+    storyCore(safety, 'private.claim_content_safety_visual_scans_for_prompts', 'integer,text[]'),
+    // P3 granted this routine to supabase_admin before Stories renamed it.
+    'create role supabase_admin nologin;',
+    section(safety, 'grant execute on function private.claim_content_safety_visual_scans_for_prompts(integer,text[])',
+      'create or replace function public.claim_content_safety_visual_scans(')
+      .replace('claim_content_safety_visual_scans_for_prompts(', 'claim_content_safety_visual_scans_for_prompts_b1_core('),
     section(stories, 'alter table public.video_assets', '-- One create authority accepts either'),
     section(stories, 'create table private.story_b1_worker_lane_state(', '-- Audio claims use the same public RPC'),
     section(stories, 'alter function public.cleanup_stale_creator_premium_video_records(integer)', 'alter function private.create_story_with_media_core('),
@@ -109,6 +132,14 @@ async function runProof(catalog, liveProvider) {
     const query = creatorStudioCatalogQuery(catalog, index);
     const snapshot = JSON.parse(database.sql(query).stdout);
     if (index === 0) {
+      const safety = snapshot.records.filter(([kind, identity]) =>
+        kind === 'function' && /^private\.(?:claim_)?content_safety_.*_b1_core\(/u.test(identity));
+      assert.deepEqual(safety.map(([, identity]) => identity).sort(), [
+        'private.claim_content_safety_audio_scans_b1_core(integer)',
+        'private.claim_content_safety_visual_scans_for_prompts_b1_core(integer,text[])',
+        'private.content_safety_audio_source_b1_core(text,uuid)',
+        'private.content_safety_visual_source_b1_core(text,uuid)',
+      ]);
       const video = snapshot.records.filter(([, identity]) => /^public\.video_asset(?:s|_links)\./u.test(identity));
       // Five constraint-backed indexes and fourteen explicit secondary indexes.
       assert.equal(video.filter(([kind]) => kind === 'index').length, 19);
