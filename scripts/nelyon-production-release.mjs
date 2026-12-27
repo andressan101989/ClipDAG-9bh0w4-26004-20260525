@@ -8775,7 +8775,7 @@ export function proposeV2VerifiedBaseline({ policy, policyBytes, material, postc
     const enrolled = creator ? CREATOR_STUDIO_PLAYBACK : WEB_CONTROL_CENTERS_B2_FUNCTION;
     const migrationCount = policy.baseline.migration_count + migrations.length;
     const latestMigration = migrations.at(-1);
-    if (creator ? runtimeAnchorSha !== undefined || policy.baseline.latest_migration !== WEB_CONTROL_CENTERS_B2_MIGRATION
+    if (creator ? policy.baseline.latest_migration !== WEB_CONTROL_CENTERS_B2_MIGRATION
       || policy.baseline.migration_count !== CREATOR_STUDIO_PREDECESSOR_COUNT
       || policy.baseline.prior_release?.kind !== 'post-release'
       || !B2_HEX64.test(policy.baseline.prior_release.manifest_sha256 ?? '')

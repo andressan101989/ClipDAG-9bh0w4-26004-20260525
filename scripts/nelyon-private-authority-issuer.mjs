@@ -549,9 +549,10 @@ export function createB2AuthorityIssuanceGithubObserver(options) {
       if (!jobName) reject();
       const { scope, releaseId } = computeB2ReleaseMaterialScope(input.materialInput);
       if (stage === 'web' && scope.profile !== CREATOR_STUDIO_PROFILE) reject();
-      if (scope.profile === CREATOR_STUDIO_PROFILE && keys.includes('runtimeCorrectionSha')) reject();
+      const creatorCorrection = scope.profile === CREATOR_STUDIO_PROFILE && keys.includes('runtimeCorrectionSha');
+      if (creatorCorrection && !['functions', 'migrations', 'web', 'postcheck', 'baseline', 'final-plan'].includes(stage)) reject();
       const runtimeAnchorSha = input.runtimeCorrectionSha ?? scope.reviewedSourceSha;
-      if (keys.includes('runtimeCorrectionSha') && (!['migrations', 'functions', 'postcheck', 'baseline', 'final-plan'].includes(stage)
+      if (keys.includes('runtimeCorrectionSha') && ((!creatorCorrection && !['migrations', 'functions', 'postcheck', 'baseline', 'final-plan'].includes(stage))
         || typeof runtimeAnchorSha !== 'string' || !SHA40.test(runtimeAnchorSha)
         || runtimeAnchorSha === scope.reviewedSourceSha)) reject();
       const headSha = input.closureCommitSha ?? runtimeAnchorSha;
@@ -1003,13 +1004,26 @@ function validateDecisionReference(value) {
   }
 }
 
+// A Creator correction can only reconcile the already dispatched scheduler.
+// Other profiles keep the historical migration and successor chain.
+const CREATOR_READBACK_STAGE = 'function:process-scheduled-publications';
+
+function runtimeCorrectionStage(row) {
+  return row.profile === CREATOR_STUDIO_PROFILE ? CREATOR_READBACK_STAGE : 'migrations';
+}
+
 function validateRuntimeCorrection(row, correction = row.runtimeCorrection, predecessor = null) {
+  const creator = row.profile === CREATOR_STUDIO_PROFILE;
+  if (creator && predecessor) reject();
   const keys = ['materialSha256', 'reviewedSourceSha', 'reviewedSourceTreeSha', 'runtimeClosureSha256',
-    'approvalSha256', 'approvalReference', 'migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256'];
+    'approvalSha256', 'approvalReference'];
+  if (creator) keys.push('functionStage', 'functionIntentId', 'functionFence', 'functionExpectedPostStateSha256', 'functionDispatchedAt');
+  else keys.push('migrationIntentId', 'migrationFence', 'migrationExpectedPostStateSha256');
   if (predecessor) keys.push('predecessorMaterialSha256', 'predecessorReviewedSourceSha', 'migrationVerifiedAt');
   exact(correction, keys);
   if ([correction.materialSha256, correction.runtimeClosureSha256, correction.approvalSha256,
-    correction.migrationIntentId, correction.migrationExpectedPostStateSha256]
+    ...(creator ? [correction.functionIntentId, correction.functionExpectedPostStateSha256]
+      : [correction.migrationIntentId, correction.migrationExpectedPostStateSha256])]
     .some(value => typeof value !== 'string' || !HEX64.test(value))
     || [correction.reviewedSourceSha, correction.reviewedSourceTreeSha]
       .some(value => typeof value !== 'string' || !SHA40.test(value))
@@ -1019,6 +1033,14 @@ function validateRuntimeCorrection(row, correction = row.runtimeCorrection, pred
   if (!Object.hasOwn(correction.approvalReference, 'evidence')
     || correction.approvalReference.environmentId !== row.approvalReference.environmentId
     || correction.approvalReference.runId === row.approvalReference.runId) reject();
+  if (creator) {
+    const target = row.checkpoints.find(entry => entry.stage === CREATOR_READBACK_STAGE);
+    if (!target || target.dispatchedAt === null || correction.functionStage !== target.stage
+      || correction.functionIntentId !== target.intentId || correction.functionFence !== target.fence
+      || correction.functionExpectedPostStateSha256 !== target.expectedPostStateSha256
+      || correction.functionDispatchedAt !== target.dispatchedAt) reject();
+    return;
+  }
   const migration = row.checkpoints.find(entry => entry.stage === 'migrations');
   if (!migration || migration.dispatchedAt === null || migration.intentId !== correction.migrationIntentId
     || migration.fence !== correction.migrationFence
@@ -1189,7 +1211,7 @@ function validateConsentState(state) {
     if (Object.hasOwn(row, 'runtimePostcheckRpcRepair')) keys.push('runtimePostcheckRpcRepair');
     if (Object.hasOwn(row, 'runtimeBaselineProviderRepair')) keys.push('runtimeBaselineProviderRepair');
     exact(row, keys);
-    if (row.profile === CREATOR_STUDIO_PROFILE && keys.some(key => key.startsWith('runtime'))) reject();
+    if (row.profile === CREATOR_STUDIO_PROFILE && keys.some(key => key.startsWith('runtime') && key !== 'runtimeCorrection')) reject();
     if (typeof row.releaseId !== 'string' || typeof row.materialSha256 !== 'string'
       || !MATERIAL_RELEASE_ID.test(row.releaseId) || row.releaseId !== `nelyon-b2-v2-${row.materialSha256}`
       || ids.has(row.releaseId) || typeof row.reviewerId !== 'string'
@@ -1330,7 +1352,7 @@ export function validateB2JournalTransition(previous, next) {
     }
     if (!Object.hasOwn(prior, 'runtimeCorrection') && Object.hasOwn(current, 'runtimeCorrection')) {
       const pending = prior.checkpoints.at(-1);
-      if (prior.status !== 'OPEN' || pending?.stage !== 'migrations' || pending.status !== 'PENDING'
+      if (prior.status !== 'OPEN' || pending?.stage !== runtimeCorrectionStage(prior) || pending.status !== 'PENDING'
         || pending.dispatchedAt === null || !same(prior, except(current, ['runtimeCorrection']))) reject();
       return true;
     }
@@ -1490,15 +1512,18 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
       || scope.runtimeClosureSha256 === oldScope.runtimeClosureSha256
       || canonicalJson(stableScope(oldScope)) !== canonicalJson(stableScope(scope))
       || !Buffer.isBuffer(evidence) || types.isProxy(evidence) || digest(evidence) !== corrected.evidenceSha256) reject();
-    const migration = row.checkpoints.find(entry => entry.stage === 'migrations');
-    if (!migration || migration.dispatchedAt === null || decision.recordedAt <= migration.dispatchedAt
+    const target = row.checkpoints.find(entry => entry.stage === runtimeCorrectionStage(row));
+    if (!target || target.dispatchedAt === null || decision.recordedAt <= target.dispatchedAt
       || decision.recordedAt <= oldDecision.recordedAt) reject();
     return Object.freeze({ materialSha256: decision.materialSha256, reviewedSourceSha: scope.reviewedSourceSha,
       reviewedSourceTreeSha: scope.reviewedSourceTreeSha, runtimeClosureSha256: scope.runtimeClosureSha256,
       approvalSha256: digest(Buffer.from(canonicalJson(decision), 'utf8')),
       approvalReference: ownerDecisionReference(decision, evidence),
-      migrationIntentId: migration.intentId, migrationFence: migration.fence,
-      migrationExpectedPostStateSha256: migration.expectedPostStateSha256 });
+      ...(row.profile === CREATOR_STUDIO_PROFILE ? {
+        functionStage: target.stage, functionIntentId: target.intentId, functionFence: target.fence,
+        functionExpectedPostStateSha256: target.expectedPostStateSha256, functionDispatchedAt: target.dispatchedAt,
+      } : { migrationIntentId: target.intentId, migrationFence: target.fence,
+        migrationExpectedPostStateSha256: target.expectedPostStateSha256 }) });
   }
   function runtimeSuccessorFor(row, oldCapability, firstCapability, nextCapability, evidence) {
     const first = row.runtimeCorrection;
@@ -1819,7 +1844,7 @@ export function createB2ReleaseConsentControl(store, { verifyEffect, now = () =>
         return Object.freeze(row.runtimeCorrection);
       }
       const pending = row.checkpoints.at(-1);
-      if (pending?.stage !== 'migrations' || pending.status !== 'PENDING' || pending.dispatchedAt === null
+      if (pending?.stage !== runtimeCorrectionStage(row) || pending.status !== 'PENDING' || pending.dispatchedAt === null
         || state.consents.some(item => item.materialSha256 === correction.materialSha256
           || item.runtimeCorrection?.materialSha256 === correction.materialSha256
           || item.runtimeSuccessor?.materialSha256 === correction.materialSha256

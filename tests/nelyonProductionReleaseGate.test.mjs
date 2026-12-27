@@ -7056,6 +7056,33 @@ test('Creator Studio baseline preserves B2 and admits only the six SQL and the n
   }
 });
 
+test('Creator Studio preserves the original material across a corrected runtime and policy successor', async () => {
+  const fixture = await creatorBaselineFixture();
+  const { gate, material, postcheck, snapshot } = fixture;
+  const runtimeAnchorSha = 'c'.repeat(40);
+  postcheck.plan.baseline.origin_main_sha = runtimeAnchorSha;
+  const postcheckReceiptSha256 = gate.sha256Hex(gate.canonicalJson(postcheck));
+  snapshot.prior_release.postcheck_evidence_sha256 = postcheckReceiptSha256;
+  const input = { ...fixture, runtimeAnchorSha, postcheckReceiptSha256 };
+  const proposal = gate.proposeV2VerifiedBaseline(input);
+  assert.equal(proposal.policy.baseline.sha, material.scope.reviewedSourceSha);
+  const commit = { sha: 'd'.repeat(40), treeSha: 'e'.repeat(40), parentSha: runtimeAnchorSha,
+    changedPaths: ['.github/nelyon-production-release-policy.json'], protectedBranch: 'main',
+    source: 'owner-control-plane', verified: true };
+  const successor = { ...input, currentBaseline: proposal.policy.baseline, successorPolicyBytes: proposal.bytes, commit };
+  const baselineReceipt = gate.verifyV2BaselineSuccessor(successor);
+  assert.equal(baselineReceipt.runtimeAnchorSha, runtimeAnchorSha);
+  assert.throws(() => gate.verifyV2BaselineSuccessor({ ...successor, commit: { ...commit,
+    parentSha: material.scope.reviewedSourceSha } }));
+  const plan = structuredClone(postcheck.plan);
+  plan.identity.approved_sha = commit.sha;
+  plan.baseline.origin_main_sha = commit.sha;
+  const final = { material, runtimeAnchorSha, postcheckReceiptSha256, baselineReceipt, plan,
+    policySha256: proposal.digest, currentSha: commit.sha, currentTreeSha: commit.treeSha };
+  assert.equal(gate.verifyV2FinalPlan(final).result, 'FINAL_PLAN_VERIFIED');
+  assert.throws(() => gate.verifyV2FinalPlan({ ...final, runtimeAnchorSha: undefined }));
+});
+
 test('Creator Studio accepts a transport successor only through its verified historical B2 receipt', async () => {
   const { b2SyntheticCompleteSuccessorCatalog } = await import('./fixtures/nelyonB2CompleteAuthorityFixture.mjs');
   const { computeB2ReleaseMaterialScope } = await import('../scripts/nelyon-private-authority-issuer.mjs');

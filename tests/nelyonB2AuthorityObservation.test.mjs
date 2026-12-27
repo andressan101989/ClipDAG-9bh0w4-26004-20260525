@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { brotliCompressSync, constants } from 'node:zlib';
 import {
@@ -408,6 +409,55 @@ test('V2 Hosted Edge readback binds Deno 2 relative source files to the deployme
     }
     await assert.rejects(read({ rawArchive: Buffer.from('EZBR divergent archive') }), /INVALID_EDGE_SOURCE/u);
   });
+});
+
+test('Creator Studio verifies the scheduled worker without a runtime module for its type-only adapter', async () => {
+  const name = 'process-scheduled-publications';
+  const root = 'supabase/functions/';
+  const paths = ['_shared/cors.ts', '_shared/mediaAuth.ts', '_shared/messagePush.ts', '_shared/r2.ts',
+    name + '/index.ts', name + '/reelAdapter.ts', name + '/worker.ts'];
+  const files = paths.map(path => [path, readFileSync(new URL('../' + root + path, import.meta.url))]);
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const scope = { entrypoint: root + name + '/index.ts', import_map: null,
+    source_files: files.map(([path, bytes]) => ({ path: root + path, sha256: sha(bytes) })) };
+  const contract = { name, verify_jwt: false, ...scope, source_sha256: sha(canonicalJson(scope)) };
+  const typeFile = name + '/reelAdapter.ts';
+  const runtime = files.filter(([path]) => path !== typeFile);
+  const archive = Buffer.from('ESZIP2.3synthetic provider package for the reviewed scheduler');
+  const row = { id: '01010101-0202-0303-0404-050505050505', slug: name, status: 'ACTIVE',
+    version: 3, verify_jwt: false, import_map: false, ezbr_sha256: 'a'.repeat(64) };
+  const deploymentId = PROJECT_REF + '_' + row.id + '_' + row.version;
+  row.entrypoint_path = '/tmp/user_fn_' + deploymentId + '/source/' + scope.entrypoint;
+  const metadata = { deployment_id: deploymentId, original_size: archive.length, compressed_size: 42,
+    module_count: 6, deno2_entrypoint_path: name + '/index.ts' };
+  const read = (source, overrides = {}, second = archive) => captureReviewedB2FunctionReadback({
+    token: 'fixture', profile: CREATOR_STUDIO_PROFILE, contract, inventoryRow: row, expectedVersion: 3,
+    providerNativeArchiveProof: true, ...overrides,
+    fetchImpl: async url => {
+      if (!url.pathname.endsWith('/body')) return response(row);
+      const form = new FormData();
+      form.append('metadata', JSON.stringify(metadata));
+      for (const [path, bytes] of source) form.append('file', new Blob([bytes]), path);
+      return new Response(form);
+    },
+    readArchive: async () => ({ encoding: 'identity', bytes: Buffer.from(archive),
+      readStoredRepresentation: async () => ({ encoding: 'identity', bytes: Buffer.from(second) }) }),
+  });
+  const receipt = await read(runtime);
+  assert.equal(receipt.sourceSha256, contract.source_sha256);
+  assert.equal(receipt.archiveReadback.decodedSha256, sha(archive));
+  assert.deepEqual(await read(files), receipt);
+  for (const source of [runtime.slice(1), runtime.slice(0, -1), [...runtime, runtime[0]],
+    [...runtime, ['other.ts', 'extra']], [...runtime, [typeFile, 'altered']]]) {
+    await assert.rejects(read(source), /INVALID_EDGE_SOURCE/u);
+  }
+  await assert.rejects(read(runtime, { profile: undefined }), /INVALID_EDGE_SOURCE/u);
+  await assert.rejects(read(runtime, { providerNativeArchiveProof: false }), /INVALID_EDGE_SOURCE/u);
+  await assert.rejects(read(runtime, {}, Buffer.from('ESZIP2.3different bytes')), /INVALID_EDGE_SOURCE/u);
+  const altered = structuredClone(scope);
+  altered.source_files.find(file => file.path === root + typeFile).sha256 = sha('export const active = true;');
+  await assert.rejects(read(runtime, { contract: { name, verify_jwt: false, ...altered,
+    source_sha256: sha(canonicalJson(altered)) } }), /INVALID_EDGE_SOURCE/u);
 });
 
 test('authority observation ignores unrelated secret rotation and zeroes an injected nonce buffer', async () => {
